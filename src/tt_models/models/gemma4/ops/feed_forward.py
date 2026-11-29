@@ -1,0 +1,354 @@
+"""Gated feed-forward (routed experts, or one dense MLP) as a single program.
+
+Each expert is y = (w * gelu_tanh(x @ gate) * (x @ up)) @ down with an intermediate
+dimension of `i_t` tiles on this chip. The weights are stored for streaming:
+
+    gate/up unit (e, c)   [H_T, 2] tiles: column c of gate_proj and of up_proj, interleaved
+    down block (e, q)     [I_T, 4] tiles: output columns 4q .. 4q + 3 of down_proj
+
+Every unit or block is one contiguous shard in one DRAM bank. Each bank has
+`per_bank` worker cores next to it, so weights arrive in long bursts at the
+cores that use them. The program runs in four stages, pipelined per batch of
+experts:
+
+    1. a hub core multicasts x to the whole grid
+    2. workers compute the intermediates h(e, c) of the gate/up units of their bank
+    3. the hub gathers the h tiles and multicasts them to the whole grid
+    4. worker q computes output columns 4q .. 4q + 3 from all h and its down blocks
+
+The dense MLP is the special case of one always-selected expert.
+"""
+
+import torch
+import ttnn
+
+from tt_models.models.gemma4.ops.exchange import Exchange
+from tt_models.models.gemma4.ops.norm import f32_bits
+from tt_models.models.gemma4.ops.placement import Placement
+from tt_models.models.gemma4.ops.prefetch import SLOT
+from tt_models.models.gemma4.ops.program import (
+    TILE_BYTES,
+    accessor_args,
+    cb,
+    compute_config,
+    core_set,
+    kernel,
+    on_hub,
+    tile_rows,
+)
+
+TILE = 32
+DOWN_COLS = 4
+
+
+def _tiles(m: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+    """[E, rows*32, cols*32] -> [E, rows, cols, 32, 32]"""
+    E = m.shape[0]
+    return m.reshape(E, rows, TILE, cols, TILE).permute(0, 1, 3, 2, 4)
+
+
+def _tile_rows(t: torch.Tensor) -> torch.Tensor:
+    """[N, M, 32, 32] tiles -> [1, N*32, M*32] matrix whose tile row n is the tiles (n, 0..M-1)."""
+    n, m = t.shape[:2]
+    return t.permute(0, 2, 1, 3).reshape(1, n * TILE, m * TILE)
+
+
+def gate_up_units(gate_up: torch.Tensor, tp: int) -> torch.Tensor:
+    """[tp, 1, E * I_T * 32, 2 * H] from [E, 2I, H] with the gate rows first (the HF layout)."""
+    E, two_i, H = gate_up.shape
+    inter = two_i // 2
+    n = inter // tp
+    h_t, i_t = H // TILE, n // TILE
+    chips = []
+    for c in range(tp):
+        cols = [
+            _tiles(half[:, c * n : (c + 1) * n].transpose(1, 2), h_t, i_t)
+            for half in (gate_up[:, :inter], gate_up[:, inter:])
+        ]
+        t = torch.stack(cols, dim=3)  # [E, h, i, 2, 32, 32]
+        t = t.permute(0, 2, 1, 3, 4, 5).reshape(E * i_t, 2 * h_t, TILE, TILE)
+        chips.append(_tile_rows(t))
+    return torch.stack(chips)
+
+
+def down_blocks(down: torch.Tensor, tp: int, stride: int) -> torch.Tensor:
+    """[tp, 1, E * stride * 32, I_T * 4 * 32] from [E, H, I]; block slots beyond H/128 stay zero."""
+    E, H, inter = down.shape
+    n = inter // tp
+    h_t, i_t = H // TILE, n // TILE
+    blocks = h_t // DOWN_COLS
+    chips = []
+    for c in range(tp):
+        t = _tiles(down[..., c * n : (c + 1) * n].transpose(1, 2), i_t, h_t)
+        t = t.reshape(E, i_t, blocks, DOWN_COLS, TILE, TILE).permute(0, 2, 1, 3, 4, 5)
+        t = t.reshape(E, blocks, i_t * DOWN_COLS, TILE, TILE)
+        pad = torch.zeros(E, stride - blocks, *t.shape[2:], dtype=t.dtype)
+        t = torch.cat([t, pad], dim=1).reshape(E * stride, i_t * DOWN_COLS, TILE, TILE)
+        chips.append(_tile_rows(t))
+    return torch.stack(chips)
+
+
+class FeedForwardOp:
+    CB_X, CB_GU, CB_RW, CB_CTL, CB_H, CB_HM, CB_D, CB_ACC, CB_ROUTE, CB_LIST = range(10)
+    CB_OUT = 16
+    SEM_X, SEM_CNT, SEM_H, SEM_ACK = range(4)
+
+    def __init__(
+        self,
+        place: Placement,
+        hidden: int,
+        inter_local: int,
+        experts: int,
+        weight_dtype,
+        fidelity,
+        batch: int = 8,
+        routed: bool = True,
+    ):
+        self.place = place
+        self.h_t = hidden // TILE
+        self.i_t = inter_local // TILE
+        self.experts = experts
+        self.batch = batch
+        self.routed = routed
+        self.fidelity = fidelity
+        self.dtype = weight_dtype
+        self.stride = place.stride
+        self.down_workers = self.h_t // DOWN_COLS
+        assert self.h_t % DOWN_COLS == 0
+        assert self.down_workers <= self.stride
+        self.gu_tiles = 2 * self.h_t
+        self.d_tiles = self.i_t * DOWN_COLS
+
+    def __call__(
+        self,
+        x,
+        routing,
+        gate_up,
+        down,
+        first=0,
+        tail=None,
+        router=None,
+        fetch=None,
+        claim=None,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    ):
+        """x [1, 1, T, H] bf16 TILE (T <= 64), or with a tail a `row_tiles` tensor. routing [1, 1,
+        >= T, E] bf16 ROW_MAJOR (zeros where not selected) or None; `first` is the routing row
+        of token 0.
+
+        Returns this chip's partial output [1, 1, T, H] bf16 TILE. With a tail, the partials of
+        both chips are added and the list of the tail's outputs is returned. A `DecodeRouter` runs
+        next to the program, on idle cores. fetch: (prefetcher, item of gate_up, item of down).
+        claim: the `Prefetcher` that must not read while the workers do.
+        """
+        if tail is not None:
+            outs = tail.allocate(self.place, self.h_t, tile_rows(x))
+        else:
+            outs = [
+                ttnn.allocate_tensor_on_device(
+                    x.shape,
+                    ttnn.bfloat16,
+                    ttnn.TILE_LAYOUT,
+                    self.place.mesh,
+                    memory_config,
+                )
+            ]
+        io = [x, gate_up, down] + (tail.io() if tail else [])
+        io += router.io() + [router.out] if router else []
+        io += [fetch[0].ring] if fetch else []
+        io += outs
+        if self.routed:
+            io.insert(1, routing)
+        self.place.run(
+            io,
+            lambda chip, workers, hub: self._program(
+                x,
+                routing,
+                gate_up,
+                down,
+                tail,
+                router,
+                fetch,
+                claim,
+                outs,
+                chip,
+                workers,
+                hub,
+                first,
+            ),
+        )
+        return outs if tail else outs[0]
+
+    def _program(
+        self,
+        x,
+        routing,
+        gate_up,
+        down,
+        tail,
+        router,
+        fetch,
+        claim,
+        outs,
+        chip,
+        workers,
+        hub_core,
+        first,
+    ):
+        out, exchange = outs[0], tail is not None
+        # `rows` tile rows of `height` tokens
+        height = tile_rows(x)
+        tokens = height if exchange else x.shape[2]
+        rows = -(-tokens // height)
+        place = self.place
+        # Every buffer exists on every core at the same address, so multicasts may cover the grid.
+        everywhere = place.everywhere
+        cores = [c for _, _, c in workers]
+        work_set, hub_set = core_set(cores), core_set([hub_core])
+        hub = place.noc(hub_core)
+        bf16 = ttnn.bfloat16
+        # Experts per pass; full tiles of rows take half, which leaves L1 to the prefetcher's rings.
+        batch = self.batch if height < 32 or not self.routed else self.batch // 2
+        k_max = batch * self.i_t
+        depth = 2 if height < 16 else 1  # units of gate/up weights, as L1 permits
+        cbs = [
+            cb(self.CB_X, rows * self.h_t, bf16, everywhere, rows=height),
+            fetch[0].buffer(self.CB_GU)
+            if fetch
+            else cb(self.CB_GU, depth * self.gu_tiles, self.dtype, everywhere),
+            cb(self.CB_RW, 4 * rows, bf16, everywhere, rows=height),
+            cb(self.CB_CTL, 4, ttnn.uint32, everywhere, 32),
+            cb(self.CB_H, 4 * rows, bf16, everywhere, rows=height),
+            cb(self.CB_HM, rows * k_max, bf16, everywhere, rows=height),
+            fetch[0].buffer(self.CB_D)
+            if fetch
+            else cb(self.CB_D, batch * self.d_tiles, self.dtype, everywhere),
+            cb(self.CB_ACC, rows * DOWN_COLS, ttnn.float32, everywhere, rows=height),
+            cb(self.CB_ROUTE, tokens, bf16, everywhere, 2 * max(16, self.experts)),
+            cb(self.CB_LIST, 1, ttnn.uint32, everywhere, 256),
+            cb(self.CB_OUT, max(4, rows) * DOWN_COLS, bf16, everywhere, rows=height),
+        ]
+        sems = [
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, everywhere, 0)
+            for i in range(4)
+        ]
+        gate = [0, 0]
+        ex = None
+        if exchange:
+            ex = Exchange(place, self.down_workers, DOWN_COLS, height)
+            cbs += ex.buffers()
+            sems += ex.semaphores()
+            gate = ex.gateway_args(chip)
+        defines = (
+            (ex.defines() if ex else [])
+            + [
+                ("MM_FIDELITY", f"MathFidelity::{self.fidelity.name}"),
+                ("TILE_H", str(height)),
+            ]
+            + on_hub(x)
+        )
+        if fetch:
+            defines.append(("PREFETCHED", "1"))
+        if claim:
+            defines.append(("CLAIM_DRAM", "1"))
+        tail_ct, tail_rt = [], []
+        if tail is not None:
+            cbs = tail.buffers(place, self.down_workers, DOWN_COLS, height) + cbs
+            sems += tail.semaphores(place)
+            defines += tail.defines()
+            tail_ct, tail_rt = tail.accessors(out), tail.writer_args(outs)
+        if router is not None:
+            cbs += router.buffers(place, chip)
+            sems += router.semaphores(place)
+        program = ttnn.ProgramDescriptor(kernels=[], semaphores=sems, cbs=cbs)
+        common = [
+            rows,
+            self.h_t,
+            self.i_t,
+            self.experts,
+            batch,
+            self.stride,
+            self.down_workers,
+            DOWN_COLS,
+            place.banks,
+            place.per_bank,
+            TILE_BYTES[self.dtype],
+            tokens,
+            int(self.routed),
+            hub.x,
+            hub.y,
+            int(exchange),
+            *gate,
+        ]
+        route = routing if self.routed else x
+        reader_ct = common + accessor_args(route)
+        writer_ct = common + accessor_args(out) + tail_ct
+        hub_ct = common + place.mcast_args() + accessor_args(x, route)
+        reader_rt, writer_rt, compute_rt = {}, {}, {}
+        for q, (bank, w, core) in enumerate(workers):
+            reader_rt[core] = [
+                route.buffer_address(),
+                gate_up.buffer_address(),
+                down.buffer_address(),
+                bank,
+                w,
+                q,
+                first,
+            ]
+            writer_rt[core] = [out.buffer_address(), bank, w, q] + tail_rt
+            compute_rt[core] = [
+                int(q < self.down_workers),
+                f32_bits(tail.scalar if tail else 1.0),
+            ]
+            if claim:
+                reader_rt[core] += claim.bank_args(chip, q)
+            if fetch:
+                prefetcher, gu, d = fetch
+                reader_rt[core] += [gu.slots[q], d.slots[q]]
+                reader_rt[core] += prefetcher.reader_args(gu, chip, q)
+                compute_rt[core] += [
+                    item.first[q] % prefetcher.slots * SLOT for item in (gu, d)
+                ]
+        hub_rt = {hub_core: [x.buffer_address(), route.buffer_address(), first]}
+        kernels = place.stream_kernels(
+            workers,
+            "ff_reader.cpp",
+            "ff_writer.cpp",
+            reader_ct,
+            writer_ct,
+            reader_rt,
+            writer_rt,
+            defines,
+        ) + [
+            kernel(
+                "ff_compute.cpp",
+                work_set,
+                compute_config(
+                    ttnn.MathFidelity.HiFi4,
+                    fp32=True,
+                    full_sync=True,
+                    fp32_cbs=[self.CB_ACC, 11],
+                ),
+                common,
+                compute_rt,
+                defines,
+            ),
+            kernel(
+                "ff_hub.cpp",
+                hub_set,
+                ttnn.WriterConfigDescriptor(),
+                hub_ct,
+                hub_rt,
+                defines,
+            ),
+        ]
+        if tail is not None:
+            kernels.append(
+                tail.hub_kernel(hub_core, self.down_workers, self.h_t * TILE, height)
+            )
+        if router is not None:
+            kernels += router.kernels(place, chip)
+        if ex:
+            kernels += ex.kernels(program, chip)
+        program.kernels = kernels
+        return program

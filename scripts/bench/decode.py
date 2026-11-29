@@ -1,17 +1,23 @@
-"""Model decode latency on the device, outside vLLM.
+"""Standalone traced decode latency, warm-up excluded.
 
-    pixi run python scripts/bench/decode.py --batch 1 --steps 32 [--trace] \\
-        [--out artifacts/decode/x.json]
+    pixi run python scripts/bench/decode.py --batches 1 4 16 --steps 100 [--out x.json]
 
-Prefills every slot with its own random prompt, so the rows route to different
-experts as separate requests do, then times `--steps` decode calls end to end
-(host inputs in, float logits out). The first call per mode is a
-warm-up (compile, or trace capture) and is excluded.
+Prefills every row with its own random prompt, so the rows route to different
+experts as separate requests do. Two loops per batch size:
+
+  fed      every step writes tokens, positions and page tables, runs, and reads
+           the tokens back (what vLLM does without async decode)
+  chained  the device feeds its own tokens; the host only reads them every step
+
+`--kind` selects the step: greedy (no logits), logits (full FP32 logits read to
+the host as well) or sample (the checkpoint's sampling: temperature 1, top-k 64,
+top-p 0.95, seeded per row). Exits 1 when fed and chained tokens differ.
 """
 
 import argparse
 import json
 import statistics
+import sys
 import time
 from pathlib import Path
 
@@ -19,73 +25,94 @@ import torch
 import ttnn
 
 from tt_models.common.mesh import open_n300
-from tt_models.models.gemma4.checkpoint import Checkpoint
 from tt_models.models.gemma4.config import Precision
-from tt_models.models.gemma4.model import Gemma4TT
+from tt_models.models.gemma4.model import GREEDY, LOGITS, SAMPLE, Gemma4TT
+
+KINDS = {"greedy": GREEDY, "logits": LOGITS, "sample": SAMPLE}
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--batch", type=int, default=1)
+    ap.add_argument("--batches", type=int, nargs="+", default=[1, 4])
     ap.add_argument("--prompt-len", type=int, default=128)
-    ap.add_argument("--steps", type=int, default=32)
-    ap.add_argument("--trace", action="store_true")
+    ap.add_argument("--steps", type=int, default=100)
+    ap.add_argument("--warmup", type=int, default=5)
+    ap.add_argument("--kind", choices=KINDS, default="greedy")
     ap.add_argument("--layers", type=int, default=None)
     ap.add_argument("--precision", default="")
-    ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", type=Path)
     args = ap.parse_args()
-    if args.batch < 1 or args.steps < 1:
-        ap.error("--batch and --steps must be positive")
-
-    ckpt = Checkpoint()
-    with open_n300(trace_region_size=300_000_000 if args.trace else 0) as mesh:
-        t0 = time.time()
+    kind = KINDS[args.kind]
+    rows = max(args.batches)
+    results, equal = [], True
+    with open_n300(trace_region_size=100_000_000) as mesh:
         model = Gemma4TT(
             mesh,
-            ckpt,
-            max_batch=args.batch,
+            max_batch=rows,
             num_layers=args.layers,
             precision=Precision.parse(args.precision),
         )
-        print(f"model loaded in {time.time() - t0:.0f}s", flush=True)
-        pts = model.allocate_kv_cache(args.batch, args.prompt_len + args.steps + 1)
-        torch.manual_seed(0)
-        ids = torch.randint(100, 20000, (args.batch, args.prompt_len))
-        tok = torch.tensor(
-            [
-                int(model.prefill(ids[b], 0, pts[:, b]).argmax())
-                for b in range(args.batch)
-            ]
+        length = args.prompt_len + args.steps + args.warmup + 1
+        tables = model.allocate_kv_cache(rows, length)
+        torch.manual_seed(args.seed)
+        prompts = torch.randint(1000, 200000, (rows, args.prompt_len))
+        first = torch.stack(
+            [model.prefill(prompts[b], 0, tables[:, b]).argmax() for b in range(rows)]
         )
-        times = []
-        for step in range(args.steps + 1):
-            pos = torch.full((args.batch,), args.prompt_len + step)
-            t0 = time.perf_counter()
-            logits = model.decode(tok, pos, pts, trace=args.trace)
-            dt = time.perf_counter() - t0
-            tok = logits.argmax(-1)
-            if step:
-                times.append(dt * 1e3)
-        ttnn.synchronize_device(mesh)
+        for batch in args.batches:
+            decoder = model.decoder(batch)
+            if not decoder.traces:
+                decoder.load(
+                    torch.zeros(batch), torch.full((batch,), -1), tables[:, :batch]
+                )
+                decoder.capture()
+            n = args.prompt_len
+            for mode in ("fed", "chained"):
+                tokens, times, produced = first[:batch], [], []
+                decoder.load(tokens, torch.full((batch,), n), tables[:, :batch])
+                if kind == SAMPLE:
+                    decoder.load_sampling(
+                        [1.0] * batch, [64] * batch, [0.95] * batch, list(range(batch))
+                    )
+                ttnn.synchronize_device(mesh)
+                for step in range(args.steps + args.warmup):
+                    t0 = time.perf_counter()
+                    if mode == "fed":
+                        decoder.load(
+                            tokens, torch.full((batch,), n + step), tables[:, :batch]
+                        )
+                    decoder.step(kind)
+                    if kind == LOGITS:
+                        decoder.read_logits()
+                    tokens = decoder.read_tokens()[:batch]
+                    times.append(time.perf_counter() - t0)
+                    produced.append(tokens.tolist())
+                ms = [t * 1e3 for t in times[args.warmup :]]
+                row = {
+                    "batch": batch,
+                    "kind": args.kind,
+                    "mode": mode,
+                    "mean_ms": round(statistics.mean(ms), 3),
+                    "p50_ms": round(statistics.median(ms), 3),
+                    "p99_ms": round(sorted(ms)[int(len(ms) * 0.99)], 3),
+                    "tok_s_total": round(batch * 1e3 / statistics.mean(ms), 2),
+                    "tokens": produced,
+                }
+                results.append(row)
+                print(
+                    json.dumps({k: v for k, v in row.items() if k != "tokens"}),
+                    flush=True,
+                )
+            a, b = results[-2]["tokens"], results[-1]["tokens"]
+            equal &= a == b
+            print(f"batch {batch}: fed and chained tokens equal: {a == b}", flush=True)
         model.release_traces()
-    med = statistics.median(times)
-    res = {
-        "args": {
-            k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
-        },
-        "median_ms": round(med, 2),
-        "mean_ms": round(statistics.mean(times), 2),
-        "min_ms": round(min(times), 2),
-        "tok_s_per_user": round(1e3 / med, 2),
-        "tok_s_total": round(args.batch * 1e3 / med, 2),
-    }
-    print(json.dumps(res))
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(
-            json.dumps(res | {"times_ms": [round(t, 2) for t in times]}, indent=1)
-        )
+        args.out.write_text(json.dumps(results), newline="\n")
+    return int(not equal)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

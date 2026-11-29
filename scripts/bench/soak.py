@@ -11,7 +11,7 @@ import ttnn
 
 from tt_models.common.mesh import open_n300
 from tt_models.models.gemma4.checkpoint import Checkpoint
-from tt_models.models.gemma4.model import Gemma4TT
+from tt_models.models.gemma4.model import GREEDY, Gemma4TT
 
 
 def used(mesh: ttnn.MeshDevice):
@@ -22,46 +22,37 @@ def used(mesh: ttnn.MeshDevice):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--steps", type=int, default=3000)
-    ap.add_argument("--batch4-steps", type=int, default=1000)
+    ap.add_argument("--batches", type=int, nargs="+", default=[1, 16])
     args = ap.parse_args()
-    if min(args.steps, args.batch4_steps) <= 10:
-        ap.error("--steps and --batch4-steps must be at least 11")
-    with open_n300(trace_region_size=300_000_000) as mesh:
-        m = Gemma4TT(mesh, Checkpoint(), max_batch=4)
-        pts = m.allocate_kv_cache(4, 128 + args.steps + 1)
+    if args.steps <= 10:
+        ap.error("--steps must be at least 11")
+    rows = max(args.batches)
+    with open_n300(trace_region_size=100_000_000) as mesh:
+        m = Gemma4TT(mesh, Checkpoint(), max_batch=rows)
+        pts = m.allocate_kv_cache(rows, 128 + args.steps + 1)
         ids = torch.randint(100, 20000, (128,))
-        for b in range(4):
-            m.prefill(ids, 0, pts[:, b])
-        tok = torch.tensor([5])
-        start = None
-        t0 = time.time()
-        for s in range(args.steps):
-            lg = m.decode(tok, torch.tensor([128 + s]), pts[:, :1], trace=True)
-            tok = lg.argmax(-1)
-            if s == 10:
-                start = used(mesh)
-        assert start is not None
-        b1 = used(mesh)
-        print(
-            f"b1: {args.steps} steps in {time.time() - t0:.0f} s, DRAM {start:.3f} -> "
-            f"{b1:.3f} GiB/chip",
-            flush=True,
-        )
-        tok4 = torch.full((4,), 5)
-        start4 = None
-        for s in range(args.batch4_steps):
-            lg = m.decode(
-                tok4, torch.full((4,), 128 + s), pts, trace=True
-            )  # rewrites positions the b1 run used
-            tok4 = lg.argmax(-1)
-            if s == 10:
-                start4 = used(mesh)
-        assert start4 is not None
-        print(
-            f"b4: {args.batch4_steps} steps, DRAM {start4:.3f} -> {used(mesh):.3f} "
-            "GiB/chip",
-            flush=True,
-        )
+        m.prefill_many([(ids, 0, pts[:, b]) for b in range(rows)])
+        for batch in args.batches:
+            decoder = m.decoder(batch)
+            decoder.load(torch.zeros(batch), torch.full((batch,), -1), pts[:, :batch])
+            decoder.capture()
+            # chained greedy steps; they rewrite positions an earlier batch used
+            decoder.load(
+                torch.full((batch,), 5), torch.full((batch,), 128), pts[:, :batch]
+            )
+            start = None
+            t0 = time.time()
+            for s in range(args.steps):
+                decoder.step(GREEDY)
+                decoder.read_tokens()
+                if s == 10:
+                    start = used(mesh)
+            assert start is not None
+            print(
+                f"batch {batch}: {args.steps} steps in {time.time() - t0:.0f} s, "
+                f"DRAM {start:.3f} -> {used(mesh):.3f} GiB/chip",
+                flush=True,
+            )
         m.release_traces()
 
 

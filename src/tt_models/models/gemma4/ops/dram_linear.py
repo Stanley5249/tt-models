@@ -1,0 +1,228 @@
+"""Linear projection of one row of tiles with weights streamed from DRAM.
+
+The weight matrix [K, N] is cut into blocks of `cols` output column tiles. Block b
+is one contiguous shard of K * cols tiles in DRAM bank b % banks and belongs to
+worker b % stride next to that bank. A hub core multicasts the input to the whole
+grid while the workers already stream their first blocks.
+"""
+
+import torch
+import ttnn
+
+from tt_models.models.gemma4.ops.exchange import Exchange
+from tt_models.models.gemma4.ops.norm import f32_bits
+from tt_models.models.gemma4.ops.placement import Placement
+from tt_models.models.gemma4.ops.prefetch import SLOT
+from tt_models.models.gemma4.ops.program import (
+    TILE_BYTES,
+    accessor_args,
+    cb,
+    compute_config,
+    core_set,
+    kernel,
+    on_hub,
+    row_tiles,
+    tile_bytes,
+    tile_rows,
+)
+
+TILE = 32
+
+
+def linear_blocks(weights: list[torch.Tensor], cols: int) -> torch.Tensor:
+    """[chips, 1, blocks * 32, K * cols] from one [K, N] matrix per chip. Padding columns are zero."""
+    out = []
+    for w in weights:
+        k_t, n_t = w.shape[0] // TILE, -(-w.shape[1] // TILE)
+        blocks = -(-n_t // cols)
+        full = torch.zeros(k_t * TILE, blocks * cols * TILE, dtype=w.dtype)
+        full[:, : w.shape[1]] = w
+        t = full.reshape(k_t, TILE, blocks, cols, TILE).permute(2, 1, 0, 3, 4)
+        out.append(t.reshape(1, blocks * TILE, k_t * cols * TILE))
+    return torch.stack(out)
+
+
+class DramLinear:
+    CB_X, CB_W, CB_ACC, CB_OUT = 0, 1, 7, 16
+
+    def __init__(
+        self,
+        place: Placement,
+        k: int,
+        n: int,
+        cols: int,
+        dtype,
+        fidelity=ttnn.MathFidelity.HiFi2,
+        out_dtype=ttnn.bfloat16,
+        exchange: bool = False,
+    ):
+        """exchange: the output is a partial sum, and the program adds the other chip's partial."""
+        self.place = place
+        self.k_t, self.n_t = k // TILE, -(-n // TILE)
+        self.n = n
+        self.cols = cols
+        self.dtype = dtype
+        self.out_dtype = out_dtype
+        self.fidelity = fidelity
+        self.exchange = exchange
+        self.blocks = -(-self.n_t // cols)
+        assert not exchange or self.blocks <= place.stride
+        self.block_tiles = self.k_t * cols
+        # K rows per read; a block that is alone on its worker still streams in pieces.
+        self.chunk = next(c for c in (22, 16, 11, 8, 4, 2, 1) if self.k_t % c == 0)
+
+    def memory_config(self):
+        return self.place.shard_memory_config(self.block_tiles)
+
+    def prefetch(self, weight, prefetcher):
+        """Plan the weight for a prefetched call."""
+        assert SLOT % self.cols == 0
+        assert self.blocks <= self.place.stride
+        return prefetcher.add(weight, self.block_tiles, self.blocks)
+
+    def __call__(
+        self,
+        x,
+        weight,
+        tail=None,
+        item=None,
+        prefetcher=None,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    ):
+        """x: `row_tiles` tensor of K / 32 columns -> `row_tiles` tensor of N / 32 columns.
+
+        With a tail (needs `exchange`), the list of its outputs. With an `item` the weights come from
+        the prefetcher.
+        """
+        mesh, rows = self.place.mesh, tile_rows(x)
+        assert (tail is not None) == self.exchange
+        if tail is not None:
+            outs = tail.allocate(self.place, self.n_t, rows)
+        else:
+            outs = [row_tiles(mesh, self.n_t, rows, self.out_dtype, memory_config)]
+        io = [x, weight] + (tail.io() if tail else []) + outs
+        if item is not None:
+            assert prefetcher is not None
+            io.insert(2, prefetcher.ring)
+        self.place.run(
+            io,
+            lambda chip, w, hub: self._program(
+                x, weight, tail, item, prefetcher, outs, chip, w, hub
+            ),
+        )
+        return outs if tail else outs[0]
+
+    def _program(
+        self, x, weight, tail, item, prefetcher, outs, chip, workers, hub_core
+    ):
+        place, out = self.place, outs[0]
+        hub = place.noc(hub_core)
+        rows = tile_rows(x)
+        active = workers[: min(self.blocks, len(workers))]
+        work_set = core_set([c for _, _, c in active])
+        everywhere = place.everywhere
+        depth = 2 if self.blocks <= place.stride else 3
+        w_tiles = min(depth * self.block_tiles, max(self.block_tiles, 900))
+        w_tiles -= w_tiles % self.block_tiles
+        cbs = [
+            cb(self.CB_X, self.k_t, ttnn.bfloat16, everywhere, rows=rows),
+            prefetcher.buffer(self.CB_W)
+            if item
+            else cb(self.CB_W, w_tiles, self.dtype, everywhere),
+            cb(self.CB_OUT, 4 * self.cols, self.out_dtype, everywhere, rows=rows),
+        ]
+        sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, everywhere, 0)]
+        fp32_cbs = []
+        gate = [0, 0]
+        ex = None
+        if self.exchange:
+            ex = Exchange(place, self.blocks, self.cols, rows)
+            cbs += ex.buffers() + [
+                cb(self.CB_ACC, self.cols, ttnn.float32, work_set, rows=rows)
+            ]
+            sems += ex.semaphores()
+            fp32_cbs = [self.CB_ACC, 11]
+            gate = ex.gateway_args(chip)
+        defines = (
+            (ex.defines() if ex else [])
+            + [
+                ("MM_FIDELITY", f"MathFidelity::{self.fidelity.name}"),
+                ("TILE_H", str(rows)),
+            ]
+            + on_hub(x)
+        )
+        if item:
+            defines.append(("PREFETCHED", "1"))
+        tail_ct, tail_rt = [], []
+        if tail is not None:
+            cbs = tail.buffers(place, self.blocks, self.cols, rows) + cbs
+            sems += tail.semaphores(place)
+            defines += tail.defines()
+            tail_ct, tail_rt = tail.accessors(out), tail.writer_args(outs)
+        program = ttnn.ProgramDescriptor(kernels=[], semaphores=sems, cbs=cbs)
+        common = [
+            self.k_t,
+            self.n_t,
+            self.cols,
+            SLOT // self.cols if item else self.chunk,
+            place.banks,
+            place.stride,
+            TILE_BYTES[self.dtype],
+            tile_bytes(self.out_dtype, rows),
+            int(self.exchange),
+            *gate,
+        ]
+        reader_rt, writer_rt, compute_rt = {}, {}, {}
+        for q, (bank, _, core) in enumerate(active):
+            count = len(range(q, self.blocks, place.stride))
+            reader_rt[core] = [weight.buffer_address(), bank, q, count]
+            first_tile = 0
+            if item:
+                reader_rt[core] = [item.slots[q]]
+                reader_rt[core] += prefetcher.reader_args(item, chip, q)
+                first_tile = item.first[q] % prefetcher.slots * SLOT
+            writer_rt[core] = [out.buffer_address(), q, count] + tail_rt
+            compute_rt[core] = [
+                count,
+                f32_bits(tail.scalar if tail else 1.0),
+                first_tile,
+            ]
+        hub_ct = common + place.mcast_args() + accessor_args(x)
+        kernels = place.stream_kernels(
+            active,
+            "ring_reader.cpp" if item else "linear_reader.cpp",
+            "linear_writer.cpp",
+            common,
+            common + accessor_args(out) + [hub.x, hub.y] + tail_ct,
+            reader_rt,
+            writer_rt,
+            defines,
+        ) + [
+            kernel(
+                "linear_compute.cpp",
+                work_set,
+                compute_config(
+                    ttnn.MathFidelity.HiFi4,
+                    fp32=True,
+                    full_sync=True,
+                    fp32_cbs=fp32_cbs,
+                ),
+                common,
+                compute_rt,
+                defines,
+            ),
+            kernel(
+                "linear_hub.cpp",
+                core_set([hub_core]),
+                ttnn.WriterConfigDescriptor(),
+                hub_ct,
+                {hub_core: [x.buffer_address()]},
+                defines,
+            ),
+        ]
+        if tail is not None:
+            kernels.append(tail.hub_kernel(hub_core, self.blocks, self.n, rows))
+        if ex:
+            kernels += ex.kernels(program, chip)
+        program.kernels = kernels
+        return program

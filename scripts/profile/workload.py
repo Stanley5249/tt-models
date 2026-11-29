@@ -1,4 +1,4 @@
-"""Fixed workload for tt-scope captures: one prefill, then eager decode steps.
+"""Fixed workload for tt-scope captures: one prefill, then greedy decode steps.
 
     pixi run tt-scope tracy scripts/profile/workload.py -- --prompt-len 128 \\
         --decode-steps 2
@@ -15,7 +15,7 @@ import ttnn
 from tt_models.common.mesh import open_n300
 from tt_models.models.gemma4.checkpoint import Checkpoint
 from tt_models.models.gemma4.config import Precision
-from tt_models.models.gemma4.model import Gemma4TT
+from tt_models.models.gemma4.model import GREEDY, Gemma4TT
 
 
 def signpost(name: str):
@@ -59,19 +59,16 @@ def main():
         # Warm-up compiles every program once, outside the measured phases.
         for b in range(args.batch):
             model.prefill(ids[b, : args.prompt_len], 0, pts[:, b])
-        model.decode(
-            ids[:, args.prompt_len],
-            torch.full((args.batch,), args.prompt_len),
-            pts,
-            trace=args.trace,
-        )
-        if args.trace:  # the first traced call compiles and captures; replay once more
-            model.decode(
-                ids[:, args.prompt_len],
-                torch.full((args.batch,), args.prompt_len),
-                pts,
-                trace=True,
-            )
+        decoder = model.decoder(args.batch)
+
+        def decode(pos: int):
+            decoder.load(ids[:, pos], torch.full((args.batch,), pos), pts)
+            decoder.step(GREEDY)
+
+        decode(args.prompt_len)
+        if args.trace:  # capture, then replay once more
+            decoder.capture()
+            decode(args.prompt_len)
         ttnn.synchronize_device(mesh)
         ttnn.ReadDeviceProfiler(
             mesh
@@ -87,9 +84,7 @@ def main():
             signpost(f"decode{step}")
             pos = args.prompt_len + 1 + step
             t0 = time.time()
-            model.decode(
-                ids[:, pos], torch.full((args.batch,), pos), pts, trace=args.trace
-            )
+            decode(pos)
             ttnn.synchronize_device(mesh)
             print(f"decode step {step}: {time.time() - t0:.3f}s", flush=True)
             ttnn.ReadDeviceProfiler(mesh)

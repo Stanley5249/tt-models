@@ -1,0 +1,212 @@
+"""Expert routing weights from the router logits.
+
+For every token: softmax over the experts, keep the top k, renormalize them to
+sum 1, and scale each by its per-expert scale. The output is dense with zeros
+elsewhere: one row-major page of E bf16 values per token.
+"""
+
+import ttnn
+
+from tt_models.models.gemma4.ops.program import (
+    accessor_args,
+    cb,
+    compute_config,
+    core_set,
+    grid_cores,
+    kernel,
+    tile_rows,
+)
+
+TILE = 32
+CB_X, CB_W, CB_LOGIT, CB_LOGITS, CB_SCRATCH = 25, 26, 27, 28, 29
+SEM_LOGITS = 10
+PARTS = 4  # shards per column of the router weights
+
+
+def router_shards(weight, chips: int):
+    """[chips, 1, shards * 32, K / PARTS * 32] from the [K, E] router weights, shards in DRAM by column."""
+    k_t, cols = weight.shape[0] // TILE, weight.shape[1] // TILE
+    t = weight.reshape(k_t, TILE, cols, TILE).permute(2, 0, 1, 3)  # [col, k, 32, 32]
+    t = t.reshape(cols * PARTS, k_t // PARTS, TILE, TILE)
+    t = t.permute(0, 2, 1, 3).reshape(1, cols * PARTS * TILE, k_t // PARTS * TILE)
+    return t[None].repeat(chips, 1, 1, 1)
+
+
+def route(
+    logits,
+    scale,
+    top_k: int,
+    compact: bool = False,
+    memory_config=ttnn.L1_MEMORY_CONFIG,
+):
+    """logits [1, 1, T, E] fp32 TILE, scale [1, 1, 1, E] bf16 ROW_MAJOR -> [1, 1, T, E] bf16 ROW_MAJOR.
+
+    compact: instead one page per 32 tokens, holding for every token the k expert ids in ascending
+    order (uint16) and their bf16 weights.
+    """
+    device = logits.device()
+    experts, tokens = scale.shape[3], logits.shape[2]
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape(
+            [1, 1, tokens // TILE, TILE * 2 * top_k]
+            if compact
+            else [1, 1, tokens, experts]
+        ),
+        ttnn.bfloat16,
+        ttnn.ROW_MAJOR_LAYOUT,
+        device,
+        memory_config,
+    )
+    all_cores = grid_cores(device)
+    n = min(tokens, len(all_cores))
+    cores = all_cores[:n]
+    where = core_set(cores)
+    cols = experts // TILE
+    cbs = [
+        cb(0, cols, ttnn.float32, where),
+        cb(1, 3, ttnn.bfloat16, where, 2 * experts),
+    ]
+    ct = [0, 1, cols, experts, top_k, 0, 0]
+    ct += accessor_args(logits, scale, out, scale)
+    per = [tokens // n + (1 if i < tokens % n else 0) for i in range(n)]
+    rt = {
+        c: [
+            logits.buffer_address(),
+            scale.buffer_address(),
+            out.buffer_address(),
+            sum(per[:i]),
+            per[i],
+            0,
+        ]
+        for i, c in enumerate(cores)
+    }
+    kernels = [
+        kernel(
+            "router_topk.cpp",
+            where,
+            ttnn.ReaderConfigDescriptor(),
+            ct,
+            rt,
+            [("COMPACT", "1")] if compact else [],
+        )
+    ]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    return ttnn.generic_op([logits, scale, out], program)
+
+
+class DecodeRouter:
+    """Routing of a decode step on cores that the program `FeedForwardOp` leaves idle.
+
+    x: the router input as `row_tiles`, weight: `router_shards`, cur_pos: int32 [T]
+    positions; rows with a negative one route nowhere. `out` is the dense routing of `route`.
+    """
+
+    def __init__(self, x, weight, scale, cur_pos, top_k: int):
+        self.x, self.weight, self.scale, self.cur_pos = x, weight, scale, cur_pos
+        self.top_k = top_k
+        self.tokens = tile_rows(x)
+        self.experts = scale.shape[3]
+        self.cols = self.experts // TILE
+        self.out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, self.tokens, self.experts]),
+            ttnn.bfloat16,
+            ttnn.ROW_MAJOR_LAYOUT,
+            x.device(),
+            ttnn.L1_MEMORY_CONFIG,
+        )
+
+    def io(self) -> list:
+        return [self.x, self.weight, self.scale, self.cur_pos]
+
+    def cores(self, place, chip: int) -> tuple[list, list]:
+        """The cores of the matmul and those that rank the experts of a token each."""
+        idle = place.idle[chip]
+        spare = idle[self.cols :]
+        per = -(-self.tokens // len(spare))
+        return idle[: self.cols], spare[: -(-self.tokens // per)]
+
+    def share(self, topk: list) -> list[tuple[int, int]]:
+        """(first token, tokens) of every top-k core."""
+        per = -(-self.tokens // len(topk))
+        return [(i * per, min(per, self.tokens - i * per)) for i in range(len(topk))]
+
+    def buffers(self, place, chip: int) -> list:
+        mm, topk = self.cores(place, chip)
+        k, rows = self.x.shape[2], self.tokens
+        f32 = ttnn.float32
+        return [
+            cb(CB_LOGITS, self.cols, f32, core_set(mm + topk), rows=rows),
+            cb(CB_X, k, ttnn.bfloat16, core_set(mm), rows=rows),
+            cb(CB_W, k, ttnn.bfloat16, core_set(mm)),
+            cb(CB_LOGIT, 1, f32, core_set(mm), rows=rows),
+            cb(CB_SCRATCH, 3, ttnn.bfloat16, core_set(topk), 2 * self.experts),
+        ]
+
+    def semaphores(self, place) -> list:
+        return [
+            ttnn.SemaphoreDescriptor(
+                SEM_LOGITS, ttnn.CoreType.WORKER, place.everywhere, 0
+            )
+        ]
+
+    def kernels(self, place, chip: int) -> list:
+        mm, topk = self.cores(place, chip)
+        k = self.x.shape[2]
+        tile_h = [("TILE_H", str(self.tokens))]
+        ranks = [v for c in map(place.noc, topk) for v in (c.x, c.y)]
+        mm_set = core_set(mm)
+        address = [t.buffer_address() for t in (self.x, self.weight)]
+        topk_rt = {
+            c: [
+                0,
+                self.scale.buffer_address(),
+                self.out.buffer_address(),
+                first,
+                count,
+                self.cur_pos.buffer_address(),
+            ]
+            for (first, count), c in zip(self.share(topk), topk)
+        }
+        return [
+            kernel(
+                "router_reader.cpp",
+                mm_set,
+                ttnn.ReaderConfigDescriptor(),
+                [CB_X, CB_W, k, self.cols, PARTS, place.banks] + accessor_args(self.x),
+                {c: address + [i] for i, c in enumerate(mm)},
+                tile_h,
+            ),
+            kernel(
+                "router_compute.cpp",
+                mm_set,
+                compute_config(ttnn.MathFidelity.HiFi4, fp32=True, full_sync=True),
+                [CB_X, CB_W, CB_LOGIT, k],
+                None,
+                tile_h,
+            ),
+            kernel(
+                "router_writer.cpp",
+                mm_set,
+                ttnn.WriterConfigDescriptor(),
+                [CB_LOGIT, CB_LOGITS, SEM_LOGITS],
+                {c: [i, len(topk)] + ranks for i, c in enumerate(mm)},
+                tile_h,
+            ),
+            kernel(
+                "router_topk.cpp",
+                core_set(topk),
+                ttnn.ReaderConfigDescriptor(),
+                [
+                    CB_LOGITS,
+                    CB_SCRATCH,
+                    self.cols,
+                    self.experts,
+                    self.top_k,
+                    1,
+                    4 * self.tokens,
+                ]
+                + accessor_args(self.x, self.scale, self.out, self.cur_pos),
+                topk_rt,
+                tile_h + [("IN_PROGRAM", str(SEM_LOGITS))],
+            ),
+        ]

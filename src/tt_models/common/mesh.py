@@ -12,6 +12,11 @@ if TYPE_CHECKING:
 
 _PER_MESH: list[Callable[[], None]] = []
 
+# L1 for kernel binaries and arguments, as `worker_l1_size` leaves it under vLLM.
+# With the default of 69 KB the Gemma 4 decode programs evict each other, and the
+# device idles while the dispatcher sends them again.
+KERNEL_CONFIG = 172 * 1024
+
 
 def per_mesh_cache[K, V]() -> dict[K, V]:
     """A module-level cache of mesh-bound objects, keyed by id(mesh).
@@ -30,7 +35,10 @@ def open_n300(trace_region_size: int = 0) -> Generator[ttnn.MeshDevice]:
     """Open a mesh using the configured topology."""
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        ttnn.MeshShape(1, 2), trace_region_size=trace_region_size, num_command_queues=1
+        ttnn.MeshShape(1, 2),
+        trace_region_size=trace_region_size,
+        num_command_queues=1,
+        worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - KERNEL_CONFIG,
     )
     try:
         yield mesh

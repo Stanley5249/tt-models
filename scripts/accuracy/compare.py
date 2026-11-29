@@ -105,8 +105,8 @@ def main():
     ap.add_argument(
         "--precision",
         default="",
-        help='Precision overrides, e.g. "expert_q4=1" '
-        "(tt_models.models.gemma4.model.Precision)",
+        help='Precision overrides, e.g. "lm_head=bfp4" '
+        "(tt_models.models.gemma4.config.Precision)",
     )
     args = ap.parse_args()
     if args.batch < 1:
@@ -132,7 +132,7 @@ def main():
 
     from tt_models.common.mesh import open_n300
     from tt_models.models.gemma4.config import Precision
-    from tt_models.models.gemma4.model import Gemma4TT
+    from tt_models.models.gemma4.model import LOGITS, Gemma4TT
 
     rows = []
     with open_n300(trace_region_size=200_000_000 if args.trace else 0) as mesh:
@@ -147,23 +147,26 @@ def main():
         )
         print(f"model loaded in {time.time() - t0:.0f}s", flush=True)
         if args.perturb:
-            plain = model.embed
-
-            def embed(ids: torch.Tensor):
-                # Noise keyed by the call's tokens, so calls the model makes for itself
-                # (trace warm-up) do not shift the noise of the measured steps.
-                x = plain(ids)
-                gen = torch.Generator().manual_seed(
-                    args.perturb * 1_000_003
-                    + int((ids.long() * (torch.arange(ids.numel()) + 1)).sum())
-                )
-                return (
-                    x.float() * (1 + 2**-9 * torch.randn(x.shape, generator=gen))
-                ).to(x.dtype)
-
-            # Perturb embeddings for this diagnostic run only.
-            model.embed = embed  # pyrefly: ignore [method-assign]
+            # Perturb the embedding table, prefill's host copy and decode's device
+            # copy alike, for this diagnostic run only.
+            gen = torch.Generator().manual_seed(args.perturb)
+            x = model.embed_host
+            noise = 1 + 2**-9 * torch.randn(x.shape, generator=gen)
+            model.embed_host = (x.float() * noise).to(x.dtype)
+            model.embed_table.deallocate(True)
+            model.embed_table = ttnn.from_torch(
+                model.embed_host[None, None],
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=-1),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
         pt = model.allocate_kv_cache(args.batch, total)
+        decoder = model.decoder(args.batch)
+        if args.trace:
+            decoder.load(torch.zeros(args.batch), torch.full((args.batch,), -1), pt)
+            decoder.capture()
         for offset, ids, ref in segments:
             t0 = time.time()
             logits = None
@@ -186,9 +189,9 @@ def main():
                 pos = args.prompt_len + step
                 t0 = time.time()
                 tokens = ids[pos : pos + 1].repeat(args.batch)
-                logits = model.decode(
-                    tokens, torch.full((args.batch,), pos), pt, trace=args.trace
-                )
+                decoder.load(tokens, torch.full((args.batch,), pos), pt)
+                decoder.step(LOGITS)
+                logits = decoder.read_logits()
                 dt = time.time() - t0
                 rows.append(
                     {

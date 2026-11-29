@@ -7,53 +7,36 @@ Global layers: 16 Q heads, 2 KV heads, head_dim 512, K reused as V
 Each chip owns 8 Q heads and the KV heads they read, so attention needs no
 communication until the output projection, whose partial sums are all-reduced.
 
-KV caches are paged in vLLM's hybrid layout (kv_cache.py): every layer reads
-its group's page table at absolute positions, through its view of a shared
-buffer. A prefill chunk at position 0 attends over its own K/V; a later chunk
-(chunked prefill, a prefix-cache hit) attends over the paged cache, which then
-holds the earlier positions and the chunk itself.
+vLLM owns the paged K/V of every layer (`kv_cache.py`): each layer reads and writes
+the blocks that its KV-cache group's page table names, at absolute positions.
 """
 
-from __future__ import annotations
-
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from dataclasses import dataclass, field
 
 import torch
 import ttnn
 
-from tt_models.common.ccl import all_reduce
-from tt_models.common.config import (
+from tt_models.models.gemma4.checkpoint import attention_dims
+from tt_models.models.gemma4.common import (
     DRAM,
     HIFI2,
     HIFI4,
+    L1,
     TILE,
+    WeightLoader,
+    all_reduce,
+    matmul_config,
+    norm_weight,
 )
-from tt_models.common.mesh import per_mesh_cache
-from tt_models.common.weights import WeightLoader, norm_weight
-from tt_models.models.gemma4.checkpoint import attention_dims
-from tt_models.models.gemma4.expert_stream import DownStream, pad_down
-from tt_models.models.gemma4.qk_rope import QkRope
-
-if TYPE_CHECKING:
-    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
-
-    from tt_models.models.gemma4.boundary import Boundary
-    from tt_models.models.gemma4.checkpoint import WeightSource
-    from tt_models.models.gemma4.kv_cache import LayerKv
-
-# Chunked prefill attention needs its chunk start on a multiple of the SDPA q and
-# k chunks, which must also cover every KV block size (64 sliding, 128 global).
-CHUNK_ALIGN = 128
-
-
-type CompactRope = tuple[Literal["compact"], ttnn.Tensor, int]
+from tt_models.models.gemma4.kv_cache import LayerKv
+from tt_models.models.gemma4.ops.dram_linear import DramLinear, linear_blocks
+from tt_models.models.gemma4.ops.heads import concat_heads, qkv_heads
+from tt_models.models.gemma4.ops.placement import Placement
+from tt_models.models.gemma4.ops.program import tile_rows
 
 
 @dataclass(frozen=True)
 class AttnShape:
-    """Describe the attention dimensions on one chip."""
-
     sliding: bool
     head_dim: int
     n_q: int  # per chip
@@ -61,9 +44,7 @@ class AttnShape:
     window: int | None
 
 
-def attn_shape(cfg: Gemma4TextConfig, layer_idx: int, tp: int) -> AttnShape:
-    """Calculate the per-chip attention shape for one layer."""
-    assert cfg.layer_types is not None
+def attn_shape(cfg, layer_idx: int, tp: int) -> AttnShape:
     kind = cfg.layer_types[layer_idx]
     head_dim, n_kv = attention_dims(cfg)[kind]
     sliding = kind == "sliding_attention"
@@ -77,109 +58,46 @@ def attn_shape(cfg: Gemma4TextConfig, layer_idx: int, tp: int) -> AttnShape:
 
 
 @dataclass
-class PrefillChunk:
-    """Positions [start, start + rows) of one sequence, as padded rows of x.
+class PrefillGroup:
+    """Where the pieces of one prefill pass lie in one KV-cache group."""
 
-    start is a multiple of every block size and of the SDPA chunk. tables holds
-    each group's page table of the sequence (None for a chunk at 0, which reads
-    no cache), fill_tables the same tables from the block holding `start`. A batched
-    prefill (Gemma4TT.prefill_batch) puts several sequences' pieces in one x: this
-    one is rows [row0, row0 + padded).
-    """
+    # (first row, rows, block ids): the rows whose K and V go to those blocks
+    fills: list = field(default_factory=list)
+    # (first row, rows, page table, chunk start) of every piece
+    reads: list = field(default_factory=list)
 
-    start: int
-    rows: int
-    row0: int
-    padded: int
-    start_tensor: (
-        ttnn.Tensor | None
-    )  # start on the device, so new offsets reuse the compiled programs
-    tables: list[ttnn.Tensor | None]
-    fill_tables: list[ttnn.Tensor]
+    def deallocate(self):
+        for t in [f[2] for f in self.fills] + [t for r in self.reads for t in r[2:]]:
+            t.deallocate(True)
 
 
-_QK_ROPE: dict[tuple[int, int, int], QkRope] = per_mesh_cache()
+def rotate_half(x: ttnn.Tensor) -> ttnn.Tensor:
+    half = x.shape[-1] // 2
+    shape = list(x.shape)
+    x1 = ttnn.slice(x, [0, 0, 0, 0], shape[:-1] + [half])
+    x2 = ttnn.slice(x, [0, 0, 0, half], shape)
+    neg = ttnn.neg(x2)
+    out = ttnn.concat([neg, x1], dim=-1)
+    for t in (x1, x2, neg):
+        t.deallocate(True)
+    return out
 
 
-def qk_rope(mesh: ttnn.MeshDevice, width: int, head_dim: int, eps: float) -> QkRope:
-    """Get the cached fused query and key RoPE operator."""
-    key = (id(mesh), width, head_dim)
-    if key not in _QK_ROPE:
-        _QK_ROPE[key] = QkRope(mesh, width, head_dim, eps)
-    return _QK_ROPE[key]
-
-
-_WO_STREAMS: dict[tuple[int, int], DownStream] = per_mesh_cache()
-
-
-def wo_stream(mesh: ttnn.MeshDevice, k: int, hidden: int, heads: int) -> DownStream:
-    """Share the o_proj stream per mesh and K across the layers."""
-    key = (id(mesh), k)
-    if key not in _WO_STREAMS:
-        _WO_STREAMS[key] = DownStream(mesh, k, hidden, heads)
-    return _WO_STREAMS[key]
-
-
-_ROTATE: dict[tuple[int, int], ttnn.Tensor] = per_mesh_cache()
-
-
-def rotate_half(x: ttnn.Tensor, memory_config: ttnn.MemoryConfig = DRAM) -> ttnn.Tensor:
-    """Rotate the two halves of the input in one matmul.
-
-    cat(-x2, x1) as one matmul with a constant +-1 matrix (exact in BF16 with fp32
-    accumulation).
-    """
-    hd = x.shape[-1]
-    key = (hd, id(x.device()))
-    if key not in _ROTATE:
-        half = hd // 2
-        r = torch.zeros(hd, hd)
-        r[torch.arange(half) + half, torch.arange(half)] = -1.0
-        r[torch.arange(half), torch.arange(half) + half] = 1.0
-        mesh = x.device()
-        _ROTATE[key] = ttnn.from_torch(
-            r[None, None],
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )
-    return ttnn.matmul(
-        x,
-        _ROTATE[key],
-        compute_kernel_config=HIFI4,
-        memory_config=memory_config,
-        dtype=x.dtype,
-    )
-
-
-def apply_rope(
-    x: ttnn.Tensor,
-    cos: ttnn.Tensor,
-    sin: ttnn.Tensor,
-    memory_config: ttnn.MemoryConfig = DRAM,
-    dtype: ttnn.DataType | None = None,
-) -> ttnn.Tensor:
-    """Apply RoPE with x's dtype for intermediates and `dtype` for the sum."""
-    rot = rotate_half(x, memory_config)
-    a = ttnn.mul(x, cos, memory_config=memory_config)
-    b = ttnn.mul(rot, sin, memory_config=memory_config)
+def apply_rope(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
+    rot = rotate_half(x)
+    a = ttnn.mul(x, cos)
+    b = ttnn.mul(rot, sin)
     rot.deallocate(True)
-    out = ttnn.add(a, b, memory_config=memory_config, dtype=dtype)
+    out = ttnn.add(a, b)
     a.deallocate(True)
     b.deallocate(True)
     return out
 
 
-def head_norm(
-    x: ttnn.Tensor,
-    weight: ttnn.Tensor,
-    eps: float,
-    memory_config: ttnn.MemoryConfig = DRAM,
-) -> ttnn.Tensor:
+def head_norm(x: ttnn.Tensor, weight, eps: float, memory_config=DRAM) -> ttnn.Tensor:
     """RMSNorm over head_dim of a [1, H, S, D] or [1, B, H, D] tensor."""
     shape = list(x.shape)
-    flat = ttnn.reshape(x, (1, 1, shape[1] * shape[2], shape[3]))
+    flat = ttnn.reshape(x, (1, 1, shape[0] * shape[1] * shape[2], shape[3]))
     out = ttnn.rms_norm(
         flat,
         weight=weight,
@@ -190,58 +108,60 @@ def head_norm(
     return ttnn.reshape(out, shape)
 
 
-class Attention:
-    """Run attention for one decoder layer."""
+class AttentionOps:
+    """The decode projections of one layer kind, shared by its layers."""
 
+    def __init__(self, place: Placement, cfg, layer_idx: int, dtype=ttnn.bfloat8_b):
+        self.place = place
+        s = attn_shape(cfg, layer_idx, place.mesh.get_num_devices())
+        H = cfg.hidden_size
+        n_qkv = (s.n_q + 2 * s.n_kv) * s.head_dim
+        # Blocks of 6 or 8 columns keep every block on its own worker and fit the prefetch slots.
+        cols = next(c for c in (6, 8) if n_qkv // TILE <= c * 23)
+        self.qkv = DramLinear(place, H, n_qkv, cols, dtype)
+        self.wo = DramLinear(place, s.n_q * s.head_dim, H, 4, dtype, exchange=True)
+
+
+class Attention:
     def __init__(
         self,
         loader: WeightLoader,
-        ckpt: WeightSource,
-        cfg: Gemma4TextConfig,
+        ckpt,
+        cfg,
         layer_idx: int,
-        dtype: ttnn.DataType | None = ttnn.bfloat8_b,
-    ) -> None:
-        """Load the attention weights and prepare the decode operators."""
+        ops: AttentionOps,
+        dtype=ttnn.bfloat8_b,
+    ):
         tp = loader.tp
         self.cfg = cfg
+        self.ops = ops
         self.shape = s = attn_shape(cfg, layer_idx, tp)
         self.eps = cfg.rms_norm_eps
         p = f"layers.{layer_idx}.self_attn."
 
-        def wqkv() -> torch.Tensor:
+        def qkv_chips():
+            """Per chip [H, qd + 2 kd]: its Q heads, then the K and V heads they read."""
             q = ckpt.get(p + "q_proj.weight")  # [nq*hd, H]
             k = ckpt.get(p + "k_proj.weight")
             v = k if not s.sliding else ckpt.get(p + "v_proj.weight")
             qd, kd = s.n_q * s.head_dim, s.n_kv * s.head_dim
-            chips = [
+            return [
                 torch.cat(
-                    [
-                        q[c * qd : (c + 1) * qd],
-                        k[c * kd : (c + 1) * kd],
-                        v[c * kd : (c + 1) * kd],
-                    ]
-                )
+                    [w[c * d : (c + 1) * d] for w, d in ((q, qd), (k, kd), (v, kd))]
+                ).T.contiguous()
                 for c in range(tp)
             ]
-            return torch.cat(chips).T.contiguous()[None, None]  # [1, 1, H, tp*(qd+2kd)]
 
-        def wo() -> torch.Tensor:
+        def wqkv():
+            return torch.cat(qkv_chips(), -1)[None, None]  # [1, 1, H, tp*(qd+2kd)]
+
+        def wo():
             return ckpt.get(p + "o_proj.weight").T.contiguous()[
                 None, None
             ]  # [1, 1, nq*hd, H]
 
         self.wqkv = loader.put(f"L{layer_idx}.wqkv", wqkv, dtype, shard_dim=-1)
         self.wo = loader.put(f"L{layer_idx}.wo", wo, dtype, shard_dim=-2)
-        # Decode streams wo (DownStream, one head per K block) straight into compact
-        # vectors; prefill keeps the interleaved copy.
-        k_local, hidden = s.n_q * s.head_dim, cfg.hidden_size
-        self.wo_stream = wo_stream(loader.mesh, k_local, hidden, s.n_q)
-        self.wo_banks = loader.put(
-            f"L{layer_idx}.wo_banks{self.wo_stream.width}",
-            lambda: pad_down(wo(), self.wo_stream.width).contiguous(),
-            dtype,
-            shard_dim=-2,
-        )
         rm = ttnn.ROW_MAJOR_LAYOUT
         self.q_norm = loader.put(
             f"L{layer_idx}.q_norm",
@@ -253,37 +173,123 @@ class Attention:
             lambda: norm_weight(ckpt.get(p + "k_norm.weight")),
             layout=rm,
         )
-        self.mesh = loader.mesh
-        # Decode: fused q/k norm + RoPE (qk_rope.py) with [w | w permuted] per value of
-        # the fused QKV row: q_norm, k_norm, and ones for V (weightless norm).
-        self.qk_rope = qk_rope(self.mesh, self.heads * s.head_dim, s.head_dim, self.eps)
-        q = ckpt.get(p + "q_norm.weight").float()
-        k = ckpt.get(p + "k_norm.weight").float()
-        w_row = torch.cat(
-            [q.repeat(s.n_q), k.repeat(s.n_kv), torch.ones(s.n_kv * s.head_dim)]
+
+        # decode copies of the projections, laid out for streaming
+        def stream(name, op, build):
+            return loader.put(
+                f"L{layer_idx}.{name}_c{op.cols}",
+                lambda: linear_blocks(build(), op.cols),
+                dtype,
+                shard_dim=0,
+                memory_config=op.memory_config(),
+            )
+
+        self.qkv_stream = stream("qkv_stream", ops.qkv, qkv_chips)
+        self.wo_stream = stream(
+            "wo_stream",
+            ops.wo,
+            lambda: list(ckpt.get(p + "o_proj.weight").T.contiguous().chunk(tp, dim=0)),
         )
-        self.rope_w = self.qk_rope.weights(w_row)
+        self.gamma_q, self.gamma_k = (
+            loader.put(
+                f"L{layer_idx}.{name}_tile",
+                lambda name=name: (
+                    ckpt.get(p + f"{name}.weight").float().reshape(1, 1, 1, -1)
+                ),
+            )
+            for name in ("q_norm", "k_norm")
+        )
+
+    def plan(self, prefetcher):
+        """Add the weights of the decode projections to the plan, in the order of their use."""
+        self.prefetcher = prefetcher
+        self.qkv_item = self.ops.qkv.prefetch(self.qkv_stream, prefetcher)
+        self.wo_item = self.ops.wo.prefetch(self.wo_stream, prefetcher)
 
     # -- prefill -----------------------------------------------------------
 
     def prefill(
-        self,
-        x: ttnn.Tensor,
-        rope: tuple[ttnn.Tensor, ttnn.Tensor],
-        kv: LayerKv,
-        chunks: list[PrefillChunk],
+        self, h: ttnn.Tensor, rope, kv: LayerKv, group: PrefillGroup
     ) -> ttnn.Tensor:
-        """Compute prefill attention over replicated chunks of one or more sequences.
-
-        X [1, 1, S, H] replicated, the chunks' rows. Returns all-reduced attention
-        output [1, 1, S, H]. The projections, norms and RoPE run on all rows; each
-        chunk writes its own cache rows and attends over its own sequence.
-
-        rope: (cos, sin) [1, 1, S, hd] for this layer type at the rows' positions.
+        """h: normed rows [1, 1, T, H], replicated. Returns the all-reduced attention output, of the same
+        shape. The K and V of the rows go to the cache, and every piece attends to what its page table
+        lists up to its own rows, so a token gets the same bits however its prompt is cut into pieces.
         """
+        s, rows = self.shape, h.shape[2]
+        q, k, v = self._project(h, rope)
+        for t, cache in ((k, kv.k), (v, kv.v)):
+            packed = ttnn.typecast(t, cache.dtype)
+            t.deallocate(True)
+            for first, n, blocks in group.fills:
+                part = packed
+                if n != rows:
+                    end = [1, s.n_kv, first + n, s.head_dim]
+                    part = ttnn.slice(packed, [0, 0, first, 0], end)
+                ttnn.experimental.paged_fill_cache(
+                    cache, part, blocks, batch_idx=0, **kv.fill_args()
+                )
+                if part is not packed:
+                    part.deallocate(True)
+            packed.deallocate(True)
+        outs = []
+        for first, n, page_table, start in group.reads:
+            part = q
+            if n != rows:
+                shape = [1, s.n_q, first + n, s.head_dim]
+                part = ttnn.slice(q, [0, 0, first, 0], shape)
+            outs.append(self._attend(part, kv, page_table, start))
+            part.deallocate(True)
+        attn = outs[0]
+        if len(outs) > 1:
+            q.deallocate(True)
+            attn = ttnn.concat(outs, dim=2)
+            for t in outs:
+                t.deallocate(True)
+        out = ttnn.experimental.nlp_concat_heads(attn, memory_config=DRAM)
+        attn.deallocate(True)
+        out2 = ttnn.linear(
+            out,
+            self.wo,
+            program_config=matmul_config(out, self.wo),
+            compute_kernel_config=HIFI2,
+            memory_config=DRAM,
+        )
+        out.deallocate(True)
+        return all_reduce(self.ops.place, out2)
+
+    def _attend(self, q, kv: LayerKv, page_table, start):
+        s = self.shape
+        # Chunks of other sizes round differently. Q chunks of one tile row are the only ones that
+        # every piece can have, and use the cores best.
+        grid = (8, 4) if s.head_dim >= 512 else (8, 8)
+        return ttnn.transformer.chunked_scaled_dot_product_attention(
+            input_tensor_q=q,
+            input_tensor_k=kv.k,
+            input_tensor_v=kv.v,
+            page_table_tensor=page_table,
+            chunk_start_idx_tensor=start,
+            scale=1.0,
+            sliding_window_size=s.window,
+            program_config=ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=grid,
+                q_chunk_size=TILE,
+                k_chunk_size=64,
+                exp_approx_mode=False,
+            ),
+            compute_kernel_config=HIFI4,
+            memory_config=DRAM,
+            **kv.sdpa_args(),
+        )
+
+    def _project(self, h, rope):
+        """Normalized and rotated Q, K and V heads of the rows h [1, 1, T, H]."""
         s = self.shape
         xqkv = ttnn.linear(
-            x, self.wqkv, compute_kernel_config=HIFI2, memory_config=DRAM
+            h,
+            self.wqkv,
+            program_config=matmul_config(h, self.wqkv),
+            compute_kernel_config=HIFI2,
+            memory_config=DRAM,
         )
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             xqkv,
@@ -295,240 +301,69 @@ class Attention:
         xqkv.deallocate(True)
         q = self._norm_rope(q, self.q_norm, rope)
         k = self._norm_rope(k, self.k_norm, rope)
-        v = head_norm(v, None, self.eps)
-        parts = []
-        for chunk in chunks:
-            if len(chunks) == 1:
-                qc, kc, vc = q, k, v
-            else:
-                qc, kc, vc = (
-                    ttnn.slice(
-                        t,
-                        [0, 0, chunk.row0, 0],
-                        [1, t.shape[1], chunk.row0 + chunk.padded, t.shape[3]],
-                    )
-                    for t in (q, k, v)
-                )
-            parts.append(self._attend(qc, kc, vc, kv, chunk))
-            if len(chunks) > 1:
-                for t in (qc, kc, vc):
-                    t.deallocate(True)
-        for t in (q, k, v):
-            t.deallocate(True)
-        attn = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
-        if len(parts) > 1:
-            for t in parts:
-                t.deallocate(True)
-        out = ttnn.experimental.nlp_concat_heads(attn, memory_config=DRAM)
-        attn.deallocate(True)
-        out2 = ttnn.linear(
-            out, self.wo, compute_kernel_config=HIFI2, memory_config=DRAM
-        )
-        out.deallocate(True)
-        return all_reduce(out2)
+        return q, k, head_norm(v, None, self.eps)
 
-    def _attend(
-        self,
-        q: ttnn.Tensor,
-        k: ttnn.Tensor,
-        v: ttnn.Tensor,
-        kv: LayerKv,
-        chunk: PrefillChunk,
-    ) -> ttnn.Tensor:
-        """Write one chunk's K/V and attend over its sequence."""
-        self._fill(k, v, kv, chunk)
-        window = (
-            {}
-            if self.shape.window is None
-            else {"sliding_window_size": self.shape.window}
-        )
-        if chunk.start == 0:
-            return ttnn.transformer.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                is_causal=True,
-                scale=1.0,
-                program_config=self._sdpa_prefill_config(q.shape[2]),
-                compute_kernel_config=HIFI4,
-                memory_config=DRAM,
-                **window,
-            )
-        return ttnn.transformer.chunked_scaled_dot_product_attention(
-            q,
-            kv.k,
-            kv.v,
-            chunk.tables[kv.group],
-            chunk_start_idx_tensor=chunk.start_tensor,
-            scale=1.0,
-            program_config=self._sdpa_chunked_config(),
-            compute_kernel_config=HIFI4,
-            memory_config=DRAM,
-            **window,
-            **kv.sdpa_args(),
-        )
-
-    @staticmethod
-    def _fill(k: ttnn.Tensor, v: ttnn.Tensor, kv: LayerKv, chunk: PrefillChunk) -> None:
-        """Write the chunk's real K/V rows to the paged cache.
-
-        Write the chunk's K/V rows up to the last tile holding a real position, which
-        lies in the block of the chunk's last position: padding never reaches a block
-        vLLM did not allocate (the plugin pads tables with the null block 0).
-        """
-        live = -(-chunk.rows // TILE) * TILE
-        table = chunk.fill_tables[kv.group]
-        for t, cache in ((k, kv.k), (v, kv.v)):
-            # A slice covering the whole tensor returns the input itself; never free
-            # k/v.
-            rows = (
-                t
-                if live == t.shape[2]
-                else ttnn.slice(t, [0, 0, 0, 0], [1, t.shape[1], live, t.shape[3]])
-            )
-            t8 = ttnn.typecast(rows, cache.dtype)
-            if rows is not t:
-                rows.deallocate(True)
-            ttnn.experimental.paged_fill_cache(
-                cache, t8, table, batch_idx=0, **kv.fill_args()
-            )
-            t8.deallocate(True)
-
-    def _norm_rope(
-        self, x: ttnn.Tensor, weight: ttnn.Tensor, rope: tuple[ttnn.Tensor, ttnn.Tensor]
-    ) -> ttnn.Tensor:
+    def _norm_rope(self, x, weight, rope):
         normed = head_norm(x, weight, self.eps)
         x.deallocate(True)
         out = apply_rope(normed, *rope)
         normed.deallocate(True)
         return out
 
-    def _sdpa_prefill_config(self, seq_len: int) -> ttnn.SDPAProgramConfig:
-        # From models/demos/gemma4: q=k=256 overflows L1 at head_dim 256, and
-        # head_dim 512 needs an (8, 4) grid with 128 chunks.
-        def fit(target: int) -> int:
-            return next(
-                c for c in (target, 128, 64, 32) if c <= target and seq_len % c == 0
-            )
-
-        if self.shape.head_dim >= 512:
-            grid, q_chunk, k_chunk = (8, 4), fit(128), fit(128)
-        else:
-            grid, q_chunk, k_chunk = (8, 8), fit(256), fit(128)
-        return ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=grid,
-            q_chunk_size=q_chunk,
-            k_chunk_size=k_chunk,
-            exp_approx_mode=False,
-        )
-
-    def _sdpa_chunked_config(self) -> ttnn.SDPAProgramConfig:
-        """Configure chunked SDPA over the paged cache.
-
-        Chunked SDPA over the paged cache; the chunk start must be a multiple of both
-        chunk sizes.
-        """
-        grid = (8, 4) if self.shape.head_dim >= 512 else (8, 8)
-        return ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=grid,
-            q_chunk_size=CHUNK_ALIGN,
-            k_chunk_size=CHUNK_ALIGN,
-            exp_approx_mode=False,
-        )
-
     # -- decode ------------------------------------------------------------
 
-    @property
-    def heads(self) -> int:
-        """Heads per chip in the fused QKV row: Q, then K, then V."""
-        return self.shape.n_q + 2 * self.shape.n_kv
+    def decode(
+        self, x: ttnn.Tensor, rope, kv: LayerKv, page_table, cur_pos, tail
+    ) -> list:
+        """x: normed input as a `row_tiles` tensor of B rows. Returns the outputs of the tail.
 
-    def decode_compact(
-        self,
-        x: ttnn.Tensor,
-        rope: CompactRope,
-        kv: LayerKv,
-        page_table: ttnn.Tensor,
-        cur_pos: ttnn.Tensor,
-        boundary: Boundary,
-    ) -> ttnn.Tensor:
-        """Compute compact attention partial sums for a decode step.
-
-        1-16 decode tokens: x is the normed row-form input [1, 1, rows, H]. Returns
-        this chip's o_proj partial sums in compact FP32 form (boundary.py, one vector
-        per row), packed straight from the width-sharded matmul output. rope: the
-        compact FP32 step input and the first tile of the rows' [cos | sin] tables.
-        """
-        rows = x.shape[2]
-        heads = self._heads_decode(x, rope, kv, page_table, cur_pos)
-        out = boundary.compact(rows)
-        self.wo_stream(heads, self.wo_banks, out, compact_chunk0=0, rows=rows)
-        heads.deallocate(True)
-        return out
-
-    def _heads_decode(
-        self,
-        x: ttnn.Tensor,
-        rope: CompactRope,
-        kv: LayerKv,
-        page_table: ttnn.Tensor,
-        cur_pos: ttnn.Tensor,
-    ) -> ttnn.Tensor:
-        """Compute one decode attention head per core.
-
-        QKV, q/k norm and RoPE, cache update and SDPA: the concatenated heads, one
-        head per core.
+        rope: (cos table, sin table, table rows of the users), see `qkv_heads`.
+        page_table: int32 [B, width], the rows' page tables in this layer's KV-cache group.
+        cur_pos: int32 [B] absolute positions, -1 for inactive rows.
         """
         s = self.shape
-        batch = x.shape[2]
-        width = self.heads * s.head_dim
-        # Gemma 4 attention uses scale 1 on normalized q and k, so its logits are
-        # large and sensitive to q/k rounding: norm, weight and RoPE run in fp32 and
-        # round to BF16 once, before the head split (BF16 here raised decode KL by 30%).
-        xqkv = ttnn.linear(
-            x,
-            self.wqkv,
-            compute_kernel_config=HIFI2,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
-            dtype=ttnn.float32,
+        batch = tile_rows(x)
+        pre = self.prefetcher
+        xqkv = self.ops.qkv(
+            x, self.qkv_stream, item=pre.active(self.qkv_item), prefetcher=pre
         )
-        # rope: the compact FP32 input and the first tile of the rows' [cos | sin].
-        _, cs, cs_page0 = rope
-        roped = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, batch, width]),
-            ttnn.bfloat16,
-            ttnn.TILE_LAYOUT,
-            self.mesh,
-            ttnn.L1_MEMORY_CONFIG,
+        q, k, v = qkv_heads(
+            self.ops.place,
+            xqkv,
+            s.n_q,
+            s.n_kv,
+            s.head_dim,
+            self.gamma_q,
+            self.gamma_k,
+            rope,
+            self.eps,
         )
-        self.qk_rope(xqkv, cs, self.rope_w, roped, cs_page0=cs_page0)
-        xqkv.deallocate(True)
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads_decode(
-            roped,
-            num_heads=s.n_q,
-            num_kv_heads=s.n_kv,
-            memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG,
-        )
-        roped.deallocate(True)
+        xqkv.deallocate(True)  # pyrefly: ignore [missing-attribute] - one tensor without a tail
 
-        ttnn.experimental.paged_update_cache(
-            kv.k,
-            k,
-            update_idxs_tensor=cur_pos,
-            page_table=page_table,
-            **kv.update_args(),
+        # The fused update has no geometry override for views of another layer's
+        # buffer (the global layers'), and needs k and v on cores of their own.
+        disjoint = (
+            k.memory_config().shard_spec.grid != v.memory_config().shard_spec.grid
         )
-        ttnn.experimental.paged_update_cache(
-            kv.v,
-            v,
-            update_idxs_tensor=cur_pos,
-            page_table=page_table,
-            **kv.update_args(),
-        )
+        if kv.geometry is None and disjoint:
+            ttnn.experimental.paged_fused_update_cache(
+                kv.k, k, kv.v, v, update_idxs_tensor=cur_pos, page_table=page_table
+            )
+        else:
+            for t, cache in ((k, kv.k), (v, kv.v)):
+                ttnn.experimental.paged_update_cache(
+                    cache,
+                    t,
+                    update_idxs_tensor=cur_pos,
+                    page_table=page_table,
+                    **kv.update_args(),
+                )
         k.deallocate(True)
         v.deallocate(True)
 
-        grid = (8, 4) if s.head_dim >= 512 and batch == 1 else (8, 8)
+        g = self.ops.place.grid
+        # A chunk reads whole page-table entries, so it must not run past the table.
+        sliding_chunk = 128 if page_table.shape[-1] * kv.block_size % 128 == 0 else 64
         attn = ttnn.transformer.paged_scaled_dot_product_attention_decode(
             q,
             kv.k,
@@ -536,54 +371,27 @@ class Attention:
             cur_pos_tensor=cur_pos,
             page_table_tensor=page_table,
             scale=1.0,
+            sliding_window_size=s.window,
             program_config=ttnn.SDPAProgramConfig(
-                compute_with_storage_grid_size=grid,
+                compute_with_storage_grid_size=g,
                 q_chunk_size=32,
-                # 128 positions: 0.3 ms per step faster than 64 at 2k-8k positions.
-                # A chunk reads whole page-table entries, so it must not run past the
-                # table, whose width a small KV pool can make odd.
-                k_chunk_size=128
-                if page_table.shape[-1] * kv.block_size % 128 == 0
-                else 64,
+                k_chunk_size=sliding_chunk
+                if s.sliding
+                else 64,  # more overflows L1 at 512
                 exp_approx_mode=False,
+                # How a user's keys are split over cores changes the rounding, so it must not
+                # depend on the batch size up to 4.
+                max_cores_per_head_batch=g.x * g.y // (4 * s.n_kv),
             ),
             compute_kernel_config=HIFI4,
-            memory_config=DRAM,
-            **({} if s.window is None else {"sliding_window_size": s.window}),
+            memory_config=L1,
             **kv.sdpa_args(),
         )
         q.deallocate(True)
-        return self._concat_heads_decode(
-            attn, batch
-        )  # [1, 1, 32, n_q * hd], one head per core
-
-    def _concat_heads_decode(self, attn: ttnn.Tensor, batch: int) -> ttnn.Tensor:
-        s = self.shape
-        if batch > 8 and batch % 8:
-            # nlp_concat_heads_decode takes only whole rows of 8 cores; the prefill
-            # concat on the head-major layout costs 14-40 us instead of about 5.
-            heads = ttnn.permute(
-                attn, (0, 2, 1, 3), memory_config=ttnn.L1_MEMORY_CONFIG
-            )
-            attn.deallocate(True)
-            out = ttnn.experimental.nlp_concat_heads(
-                heads, memory_config=ttnn.L1_MEMORY_CONFIG
-            )
-            heads.deallocate(True)
-            return out
-        # one core per row on full rows of the grid
-        cores = ttnn.num_cores_to_corerangeset(
-            batch, self.mesh.compute_with_storage_grid_size(), row_wise=True
-        )
-        shard = ttnn.create_sharded_memory_config(
-            shape=(TILE, s.head_dim),
-            core_grid=cores,
-            strategy=ttnn.ShardStrategy.HEIGHT,
-            orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            use_height_and_width_as_shard_shape=True,
-        )
-        attn_sh = ttnn.to_memory_config(attn, shard)
+        out = concat_heads(self.ops.place, attn, s.n_q, batch)
         attn.deallocate(True)
-        out = ttnn.experimental.nlp_concat_heads_decode(attn_sh, num_heads=s.n_q)
-        attn_sh.deallocate(True)
-        return out
+        outs = self.ops.wo(
+            out, self.wo_stream, tail, pre.active(self.wo_item), prefetcher=pre
+        )
+        out.deallocate(True)
+        return outs

@@ -12,10 +12,11 @@ qwen3 := "Qwen/Qwen3-8B"
 install:
     pixi install
 
-# Chunked prefill with one decode step after each chunk, and one decode trace
-# per active row count in the trace region: docs/serving.md and
-# docs/experiments/2026-11-21-decode-interleave.md. decode_only selects the
-# model-side sampler. The served name must match the client's model ID.
+# Chunked prefill in passes of at most 1024 tokens, one decode step after each
+# chunk, and three decode traces per batch size in the trace region
+# (docs/serving.md). worker_l1_size leaves 172 KB of L1 to kernel binaries,
+# which the decode programs need to run back to back. decode_only selects the
+# device sampler. The served name must match the client's model ID.
 [doc("Serve Gemma 4 26B-A4B as model \"gemma4\"; extra vllm serve flags pass through.")]
 serve-gemma4 *args:
     pixi run vllm serve google/gemma-4-26B-A4B-it-qat-q4_0-unquantized \
@@ -24,12 +25,12 @@ serve-gemma4 *args:
         --block-size 64 \
         --max-num-seqs 16 \
         --max-model-len 32768 \
-        --max-num-batched-tokens 2048 \
+        --max-num-batched-tokens 1024 \
         --enable-auto-tool-choice --tool-call-parser gemma4_tt \
         --reasoning-parser gemma4 \
         --default-chat-template-kwargs '{"enable_thinking": true}' \
         --limit-mm-per-prompt '{"image": 0, "audio": 0, "video": 0}' \
-        --additional-config '{"tt": {"trace_region_size": 200000000, "sample_on_device_mode": "decode_only", "decode_interleave_prefill_steps": 1}}' \
+        --additional-config '{"tt": {"trace_region_size": 80000000, "worker_l1_size": 1287584, "sample_on_device_mode": "decode_only", "decode_interleave_prefill_steps": 1}}' \
         "$@"
 
 # tt_transformers reads the model ID from HF_MODEL.

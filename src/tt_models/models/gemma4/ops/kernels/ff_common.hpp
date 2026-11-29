@@ -1,0 +1,94 @@
+// Compile-time arguments and the expert schedule shared by the feed-forward kernels.
+#pragma once
+#include <cstdint>
+#include "rows.hpp"
+
+constexpr uint32_t CB_X = 0;      // [ROWS, H_T] input, multicast by the hub
+constexpr uint32_t CB_GU = 1;     // gate/up units of this worker
+constexpr uint32_t CB_RW = 2;     // routing weight tiles of a unit's expert
+constexpr uint32_t CB_CTL = 3;    // per batch: (units of this worker, experts), experts 0 ends
+constexpr uint32_t CB_H = 4;      // this worker's intermediates on their way to the hub
+constexpr uint32_t CB_HM = 5;     // [ROWS, K] all intermediates of a batch, multicast by the hub
+constexpr uint32_t CB_D = 6;      // [K, DC] down blocks of a batch
+constexpr uint32_t CB_ACC = 7;    // [ROWS, DC] fp32 running output
+constexpr uint32_t CB_ROUTE = 8;  // [TOKENS, E] dense bf16 routing weights
+constexpr uint32_t CB_LIST = 9;   // reader to writer: the number of selected experts, then their ids
+constexpr uint32_t CB_OUT = 16;
+
+constexpr uint32_t SEM_X = 0;    // workers: x has arrived
+constexpr uint32_t SEM_CNT = 1;  // hub: h units received
+constexpr uint32_t SEM_H = 2;    // workers: number of h batches multicast
+constexpr uint32_t SEM_ACK = 3;  // hub: workers that finished reading the previous h batch
+
+constexpr uint32_t ROWS = get_compile_time_arg_val(0);
+constexpr uint32_t H_T = get_compile_time_arg_val(1);
+constexpr uint32_t I_T = get_compile_time_arg_val(2);
+constexpr uint32_t E = get_compile_time_arg_val(3);
+constexpr uint32_t BATCH = get_compile_time_arg_val(4);   // experts per batch
+constexpr uint32_t STRIDE = get_compile_time_arg_val(5);  // workers
+constexpr uint32_t DOWN_WORKERS = get_compile_time_arg_val(6);
+constexpr uint32_t DC = get_compile_time_arg_val(7);  // output column tiles per down worker
+constexpr uint32_t BANKS = get_compile_time_arg_val(8);
+constexpr uint32_t PER_BANK = get_compile_time_arg_val(9);
+constexpr uint32_t W_TILE = get_compile_time_arg_val(10);
+constexpr uint32_t TOKENS = get_compile_time_arg_val(11);
+constexpr bool ROUTED = get_compile_time_arg_val(12) == 1;
+constexpr uint32_t HUB_X = get_compile_time_arg_val(13);
+constexpr uint32_t HUB_Y = get_compile_time_arg_val(14);
+constexpr bool EXCHANGE = get_compile_time_arg_val(15) == 1;  // add the partial output of the other chip
+constexpr uint32_t GATE_X = get_compile_time_arg_val(16);
+constexpr uint32_t GATE_Y = get_compile_time_arg_val(17);
+constexpr uint32_t NEXT_CT = 18;
+constexpr uint32_t GU_T = 2 * H_T;
+constexpr uint32_t D_T = I_T * DC;
+constexpr uint32_t TB = BF16_TILE;
+
+#if !defined(UCK_CHLKC_UNPACK) && !defined(UCK_CHLKC_MATH) && !defined(UCK_CHLKC_PACK)
+// bf16 bits of the routing weight of token t for expert e
+FORCE_INLINE uint16_t route_weight(volatile tt_l1_ptr uint16_t* r, uint32_t t, uint32_t e) { return r[t * E + e]; }
+
+// Lists the experts that any token selected, in ascending order.
+FORCE_INLINE uint32_t selected_experts(volatile tt_l1_ptr uint16_t* route, uint8_t* list) {
+    if constexpr (!ROUTED) {
+        for (uint32_t e = 0; e < E; ++e) {
+            list[e] = e;
+        }
+        return E;
+    }
+    uint32_t n = 0;
+    for (uint32_t e = 0; e < E; ++e) {
+        for (uint32_t t = 0; t < TOKENS; ++t) {
+            if (route_weight(route, t, e) != 0) {
+                list[n++] = e;
+                break;
+            }
+        }
+    }
+    return n;
+}
+
+// Reads the routing rows of tokens first .. first + TOKENS - 1 into CB_ROUTE (scratch, never pushed).
+template <typename Accessor>
+FORCE_INLINE volatile tt_l1_ptr uint16_t* read_routing(const Accessor& s, uint32_t first) {
+    const uint32_t base = get_write_ptr(CB_ROUTE);
+    if constexpr (ROUTED) {
+        for (uint32_t t = 0; t < TOKENS; ++t) {
+            noc_async_read(s.get_noc_addr(first + t), base + t * 2 * E, 2 * E);
+        }
+        noc_async_read_barrier();
+    }
+    return reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
+}
+
+// Units of a selected expert are numbered u = e * I_T + c and live in bank u % BANKS.
+// Calls f(c, u) for the units worker `w` of `bank` owns; `seen` counts the bank's units so far.
+template <typename F>
+FORCE_INLINE void for_my_units(uint32_t e, uint32_t bank, uint32_t w, uint32_t& seen, F&& f) {
+    const uint32_t first = e * I_T;
+    for (uint32_t c = (bank + BANKS - first % BANKS) % BANKS; c < I_T; c += BANKS) {
+        if ((seen++ % PER_BANK) == w) {
+            f(c, first + c);
+        }
+    }
+}
+#endif

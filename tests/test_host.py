@@ -1,27 +1,17 @@
-"""Host-only checks of the pure helpers: layouts, padding and routing plans."""
+"""Host-only checks of the pure helpers: KV groups, prefill padding, sampler words."""
 
+import pytest
 import torch
 
-from tt_models.models.gemma4.compact import compact_tiles, from_compact, to_compact
-from tt_models.models.gemma4.config import PREFILL_BUCKET, SHORT_PIECE, prefill_rows
-from tt_models.models.gemma4.expert_plan import CHUNK_GRANULE, plan_chunks
 from tt_models.models.gemma4.kv_cache import kv_groups
-from tt_models.models.gemma4.q4 import factor_blocks
-
-
-def test_compact_round_trip():
-    v = torch.randn(4, 2816)
-    assert compact_tiles(2816) == 3
-    assert torch.equal(from_compact(to_compact(v), 4, 2816), v)
-
-
-def test_prefill_rows():
-    assert prefill_rows(1, 0) == 32
-    assert prefill_rows(SHORT_PIECE, 0) == SHORT_PIECE
-    assert prefill_rows(SHORT_PIECE + 1, 0) == 640
-    assert (
-        prefill_rows(33, 128) == PREFILL_BUCKET
-    )  # a later piece always pads to the bucket
+from tt_models.models.gemma4.model import PIECE_ROWS, TILE, padded_length
+from tt_models.models.gemma4.ops.sampling import (
+    MAX_TOP_K,
+    PARAMS,
+    sample_host,
+    sampling_params,
+    uniform,
+)
 
 
 def test_kv_groups_gemma4():
@@ -34,46 +24,36 @@ def test_kv_groups_gemma4():
     assert all(groups.count(g) == 5 for g in range(6))
 
 
-def test_plan_chunks_places_every_pair():
-    torch.manual_seed(0)
-    tokens, k, rows, experts = 50, 8, 32, 128
-    ids = torch.stack([torch.randperm(experts)[:k] for _ in range(tokens)])
-    w = torch.rand(tokens, k)
-    gather, row_w, chunk_expert, row_of_pair = plan_chunks(
-        ids, w, rows, experts
-    )  # row_of_pair is slot-major
-    assert chunk_expert.numel() % CHUNK_GRANULE == 0
-    assert gather.numel() == row_w.numel() == chunk_expert.numel() * rows
-    for pair, row in enumerate(row_of_pair.tolist()):
-        j, t = divmod(pair, tokens)
-        assert gather[row] == t
-        assert row_w[row] == w[t, j]
-        assert chunk_expert[row // rows] == ids[t, j]
-    padding = torch.ones(gather.numel(), dtype=torch.bool)
-    padding[row_of_pair.long()] = False
-    assert torch.all(row_w[padding] == 0)
+def test_padded_length():
+    assert padded_length(1) == TILE
+    assert padded_length(TILE + 1) == PIECE_ROWS
+    assert padded_length(1, alone=False) == PIECE_ROWS
+    assert padded_length(1000) == 1024
 
 
-def test_q4_factor_recovers_the_grid():
-    torch.manual_seed(0)
-    q = torch.randint(-8, 8, (64, 32)).float()
-    s = torch.rand(64, 1) * 0.01 + 0.001
-    b = (q * s).to(torch.bfloat16).float()
-    q2, s2 = factor_blocks(b)
-    assert torch.allclose(q2 * s2, b, rtol=0.01, atol=1e-6)
-    zero_q, zero_s = factor_blocks(torch.zeros(1, 32))
-    assert zero_s.item() == 0
-    assert torch.all(zero_q == 0)
+def test_sampling_params_words():
+    words = sampling_params(
+        4,
+        [0.0, 0.5, 1.0, 1.0],
+        [1, 64, 8, 2],
+        [1.0, 0.9, 1.0, 1.0],
+        [None, 3, 2**64 - 1, None],
+    )
+    assert words.shape == (4, PARAMS)
+    assert torch.all(words[0] == 0)  # greedy rows carry no parameters
+    assert words[1, 1] == 64
+    assert words[1, 3] == 3
+    assert words[1, 4] == 0
+    assert words[2, 3] == -1
+    assert words[2, 4] == -1
+    with pytest.raises(ValueError, match="top_k"):
+        sampling_params(1, [1.0], [MAX_TOP_K + 1], [1.0], [0])
 
 
-def test_sampler_accepts_a_scalar_seed():
-    from vllm_tt_plugin.model_input import TTSamplingParams
-
-    from tt_models.models.gemma4.vllm_adapter import sample
-
-    logits = torch.zeros(2, 4)
-    positions = torch.tensor([7, 11])
-    params = {"temperature": [1.0, 1.0], "top_k": [4, 4], "top_p": [1.0, 1.0]}
-    scalar, _ = sample(logits, TTSamplingParams(**params, seed=13), positions)
-    per_row, _ = sample(logits, TTSamplingParams(**params, seed=[13, 13]), positions)
-    assert torch.equal(scalar, per_row)
+def test_host_sampler_is_seeded_by_position():
+    logits = torch.randn(1000)
+    a = sample_host(logits, 1.0, 64, 0.95, 7, 100)
+    assert a == sample_host(logits, 1.0, 64, 0.95, 7, 100)
+    assert 0.0 <= uniform(7, 100) < 1.0
+    assert uniform(7, 100) != uniform(7, 101)
+    assert sample_host(logits, 0.0, 64, 0.95, 7, 100) == int(logits.argmax())

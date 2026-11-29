@@ -1,90 +1,106 @@
-"""Greedy outputs of a few chat prompts, saved or compared against a saved run.
+"""The greedy step without logits finds the argmax of the full logits (real weights).
 
-    pixi run python scripts/accuracy/greedy_check.py --save \\
-        scripts/accuracy/greedy-base.json
-    pixi run python scripts/accuracy/greedy_check.py --compare \\
-        scripts/accuracy/greedy-base.json
+    pixi run python scripts/accuracy/greedy_check.py --steps 150
 
-Uses traced decode, as serving does. A comparison reports, per prompt, how
-many leading tokens match up to the reference's first end-of-turn token
-(serving stops there, and the text after it is flat and near-tied).
-Numerically different kernels can legitimately diverge after a near-tie, so
-read the texts when a prompt diverges early.
+Replays conversations (eval_windows.json) and random tokens, whose next token is
+far less certain, at 1, 2, 4, 8 and 16 rows: every position runs a LOGITS step
+and a GREEDY step with the same inputs, and their tokens must agree. Then
+GREEDY, LOGITS and mixed steps follow their own tokens past the sliding window
+without input reloads, next to an inactive row, and must produce the same chains.
+Exits 1 on any difference.
 """
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import torch
-from transformers import AutoTokenizer, BatchEncoding
 
 from tt_models.common.mesh import open_n300
-from tt_models.models.gemma4.checkpoint import Checkpoint
-from tt_models.models.gemma4.model import Gemma4TT
+from tt_models.models.gemma4.model import GREEDY, LOGITS, Gemma4TT
 
-PROMPTS = [
-    "What is the capital of Australia? Answer in one sentence.",
-    "Write a Python function that returns the n-th Fibonacci number.",
-    "Explain why the sky is blue to a ten-year-old.",
-    "List three prime numbers greater than 100.",
-]
+HERE = Path(__file__).resolve().parent
+PREFILL = 96
+BATCHES = (16, 8, 4, 2, 1)
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tokens", type=int, default=48)
-    ap.add_argument("--save", type=Path)
-    ap.add_argument("--compare", type=Path)
-    ap.add_argument("--precision", default="")
+    ap.add_argument("--steps", type=int, default=150)
+    ap.add_argument("--random-batches", type=int, default=2)
     args = ap.parse_args()
-    ckpt = Checkpoint()
-    tok = AutoTokenizer.from_pretrained(ckpt.root)
-    assert tok is not None
-    results = []
-    with open_n300(trace_region_size=300_000_000) as mesh:
-        model = Gemma4TT(mesh, ckpt, max_batch=1)
-        pt = model.allocate_kv_cache(1, 4096)
-        for prompt in PROMPTS:
-            encoded = tok.apply_chat_template(
-                [{"role": "user", "content": prompt}],
-                add_generation_prompt=True,
-                return_tensors="pt",
+    sets = json.loads((HERE / "eval_windows.json").read_text())
+    rows = [torch.tensor(row) for s in sets.values() for row in s]
+    length = PREFILL + args.steps
+    torch.manual_seed(0)
+    texts = torch.stack([r[:length] for r in rows])
+    batches = [texts.repeat(2, 1)[:16]] + [
+        torch.randint(1000, 200000, (16, length)) for _ in range(args.random_batches)
+    ]
+    wrong = total = 0
+    with open_n300(trace_region_size=100_000_000) as mesh:
+        model = Gemma4TT(mesh, max_batch=16)
+        tables = model.allocate_kv_cache(16, 1100)
+        for batch in BATCHES:
+            decoder = model.decoder(batch)
+            decoder.load(
+                torch.zeros(batch), torch.full((batch,), -1), tables[:, :batch]
             )
-            tokens = (
-                encoded["input_ids"] if isinstance(encoded, BatchEncoding) else encoded
+            decoder.capture()
+        for number, tokens in enumerate(batches):
+            model.prefill_many(
+                [(tokens[r, :PREFILL], 0, tables[:, r]) for r in range(16)]
             )
-            assert isinstance(tokens, torch.Tensor)
-            ids = tokens[0]
-            logits = model.prefill(ids, 0, pt[:, 0])
-            out = [int(logits.argmax())]
-            for step in range(args.tokens - 1):
-                pos = torch.tensor([len(ids) + step])
-                logits = model.decode(torch.tensor([out[-1]]), pos, pt, trace=True)
-                out.append(int(logits[0].argmax()))
-            results.append({"prompt": prompt, "ids": out, "text": tok.decode(out)})
+            for batch in BATCHES[number % 2 :: 2] if number else BATCHES:
+                decoder = model.decoder(batch)
+                bad = 0
+                for pos in range(PREFILL, length):
+                    inputs = (
+                        tokens[:batch, pos],
+                        torch.full((batch,), pos),
+                        tables[:, :batch],
+                    )
+                    decoder.load(*inputs)
+                    decoder.step(LOGITS)
+                    want = decoder.read_logits()[:batch].argmax(-1)
+                    decoder.load(*inputs)
+                    decoder.step(GREEDY)
+                    bad += int((decoder.read_tokens()[:batch] != want).sum())
+                    total += batch
+                print(f"set {number} batch {batch}: {bad} differ", flush=True)
+                wrong += bad
+        # three active rows of 1000 tokens and one inactive, over position 1024
+        decoder = model.decoder(4)
+        prompt = torch.stack([torch.cat([rows[i]] * 8)[:1000] for i in range(3)])
+        kinds = {
+            "full": lambda _: LOGITS,
+            "greedy": lambda _: GREEDY,
+            "mixed": lambda step: LOGITS if step % 3 == 0 else GREEDY,
+        }
+        chains = {}
+        for name, kind in kinds.items():
+            first = torch.stack(
+                [model.prefill(prompt[r], 0, tables[:, r]).argmax() for r in range(3)]
+            )
+            decoder.load(
+                torch.cat([first, torch.zeros(1)]).long(),
+                torch.tensor([1000, 1000, 1000, -1]),
+                tables[:, :4],
+            )
+            out = []
+            for step in range(60):
+                decoder.step(kind(step))
+                out.append(decoder.read_tokens()[:3])
+            chains[name] = torch.stack(out)
+        for name in ("greedy", "mixed"):
+            same = torch.equal(chains[name], chains["full"])
+            print(f"chain {name}: {'equal' if same else 'DIFFERENT'}", flush=True)
+            wrong += not same
         model.release_traces()
-    if args.save:
-        args.save.parent.mkdir(parents=True, exist_ok=True)
-        args.save.write_text(json.dumps(results, indent=1))
-    ref = json.loads(args.compare.read_text()) if args.compare else None
-    turn_id = tok.convert_tokens_to_ids("<turn|>")
-    assert isinstance(turn_id, int)
-    eos = {turn_id, tok.eos_token_id}
-    for i, r in enumerate(results):
-        line = repr(r["text"][:100])
-        if ref:
-            b = ref[i]["ids"]
-            b = b[: next((j + 1 for j, t in enumerate(b) if t in eos), len(b))]
-            a = r["ids"][: len(b)]
-            same = next(
-                (j for j, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))
-            )
-            line = f"match {same}/{len(a)}  " + line
-            if same < len(a):
-                line += f"\n    ref: {ref[i]['text'][:100]!r}"
-        print(line)
+    print(f"greedy tokens: {total - (min(wrong, total))}/{total} equal")
+    return 0 if wrong == 0 else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

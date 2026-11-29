@@ -1,6 +1,6 @@
 """Device DRAM use per chip at each stage of the serving configuration.
 
-pixi run python scripts/profile/memory_report.py --users 4 --context 32768
+pixi run python scripts/profile/memory_report.py --users 16 --context 4096
 """
 
 import argparse
@@ -28,9 +28,9 @@ def report(mesh: ttnn.MeshDevice, stage: str):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--users", type=int, default=4)
-    ap.add_argument("--context", type=int, default=32768)
-    ap.add_argument("--prefill", type=int, default=8192)
+    ap.add_argument("--users", type=int, default=16)
+    ap.add_argument("--context", type=int, default=4096)
+    ap.add_argument("--prefill", type=int, default=4096)
     args = ap.parse_args()
     with open_n300(trace_region_size=100_000_000) as mesh:
         report(mesh, "mesh open")
@@ -40,13 +40,15 @@ def main():
         report(mesh, "weights")
         tables = model.allocate_kv_cache(args.users, args.context)
         report(mesh, f"kv {model.require_kv().num_blocks} blocks")
-        model.decode(
-            torch.zeros(args.users, dtype=torch.long),
-            torch.zeros(args.users, dtype=torch.long),
-            tables,
-            trace=True,
-        )
-        report(mesh, f"decode trace B={args.users}")
+        for batch in (1, 2, 4, 8, 16, 32):
+            if batch > model.max_batch:
+                break
+            decoder = model.decoder(batch)
+            decoder.load(
+                torch.zeros(batch), torch.full((batch,), -1), tables[:, :batch]
+            )
+            decoder.capture()
+        report(mesh, f"decode traces up to B={model.max_batch}")
         model.prefill(torch.randint(100, 1000, (args.prefill,)), 0, tables[:, 0])
         report(mesh, f"after prefill {args.prefill}")
 

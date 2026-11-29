@@ -6,9 +6,13 @@ Register it for a launch with
 
 vLLM pages all 30 layers through its hybrid KV-cache manager: the sliding
 layers as SlidingWindowSpec, the global ones as FullAttentionSpec (layout in
-kv_cache.py). The model keeps no per-request state, so prefix
-caching, chunked prefill, preemption and row moves need no adapter hooks:
-release_request and slot_remap have nothing to act on.
+kv_cache.py). The model keeps no per-request state, so prefix caching, chunked
+prefill, preemption and row moves need no adapter hooks.
+
+Decode runs as a trace that also picks the tokens, greedily or with temperature,
+top-k and top-p, and feeds them back, so with `sample_on_device_mode: decode_only`
+consecutive steps need no host input and may overlap (the plugin's async decode,
+contract 1). Any other sampling reads the logits to the host.
 
 Prefill starts on the KV block grid (128 tokens with --block-size 64), where
 vLLM's prefix hits and the plugin's chunk ends fall. vLLM's Python
@@ -17,21 +21,34 @@ streaming-input sessions can resume off that grid and are not supported.
 
 from __future__ import annotations
 
+import faulthandler
 import math
 import os
+import signal
 import time
-from typing import TYPE_CHECKING, Self
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 from loguru import logger
 
 from tt_models.models.gemma4.checkpoint import Checkpoint, attention_dims
-from tt_models.models.gemma4.config import PREFILL_BUCKET, PREFILL_CHUNK, prefill_rows
 from tt_models.models.gemma4.kv_cache import KvCache, kv_groups
-from tt_models.models.gemma4.model import Gemma4TT
+from tt_models.models.gemma4.model import (
+    DECODE_BATCHES,
+    GREEDY,
+    LOGITS,
+    PASS_TOKENS,
+    PIECE_ROWS,
+    SAMPLE,
+    TILE,
+    Decoder,
+    Gemma4TT,
+)
+from tt_models.models.gemma4.ops.sampling import MAX_TOP_K
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
     import ttnn
     from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
@@ -39,95 +56,25 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheSpec
     from vllm_tt_plugin.model_input import TTSamplingParams
 
-    from tt_models.models.gemma4.model import DecodeOutput
+# `kill -USR1` on the engine process prints the stacks of all its threads, to see
+# where a stalled server waits.
+faulthandler.register(signal.SIGUSR1, all_threads=True)
 
-# Device DRAM per chip for the shared KV pool. Weights take 8.0 of 11.87 GiB;
-# the rest holds prefill activations, decode traces and their inputs.
+# Device DRAM per chip for the shared KV pool; the rest of the 11.87 GiB holds the
+# weights, prefill activations, decode traces and their inputs.
 # GEMMA4_KV_POOL_GIB overrides it, for example to force preemption in a test.
-KV_POOL_BYTES = int(float(os.environ.get("GEMMA4_KV_POOL_GIB", "2.5")) * 2**30)
-BFP8_BYTES = (
-    1088 / 1024
-)  # per value: BFP8 tiles carry one shared exponent per 16 values
-
-# Largest top-k the model-side sampler takes; requests with no top-k (or a
-# larger one) and a temperature fall back to vLLM's host sampler.
-MAX_TOP_K = 1024
-LOGPROBS_K = 32
+KV_POOL_BYTES = int(float(os.environ.get("GEMMA4_KV_POOL_GIB", "2.0")) * 2**30)
+BFP8_BYTES = 1088 / 1024  # per value: BFP8 tiles carry one exponent per 16 values
 
 
-def sample(
-    logits: torch.Tensor,
-    params: TTSamplingParams,
-    positions: torch.Tensor,
-    rows_idx: torch.Tensor | Sequence[int] | None = None,
-    softcap: Callable[[torch.Tensor], torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
-    """Sample one token per row from float logits [B, V] with vLLM's semantics.
+@dataclass
+class DecodeOutput:
+    """One submitted decode step, on device or on its way to the host."""
 
-    The softcap keeps the order, so greedy and top-k work on the raw logits and only
-    the k candidates are capped; logprobs need the whole capped row. (Only raw
-    logits above about 270, where fp32 tanh saturates, tie after capping; the raw
-    order then picks the truly larger one.)
-
-    vLLM's CPU sampler sorts the whole 262k vocabulary whenever top-p is set
-    (14 ms per row on one thread, which vLLM's worker uses). Top-k first and
-    top-p inside the k candidates gives the same distribution for k <= MAX_TOP_K
-    in about 0.5 ms. Temperature 0 is greedy. A seeded row draws from a
-    generator seeded by (seed, position), so it is reproducible.
-
-    Args:
-        logits: Scores for each row and vocabulary token.
-        params: Sampling parameters indexed by scheduler row.
-        positions: Decode positions used to seed per-row sampling.
-        rows_idx: The batch rows these logits belong to, for indexing their
-            sampling parameters. Defaults to 0..B-1.
-        softcap: The model's in-place final softcap for uncapped logits.
-
-    Returns:
-        Token ids [B, 1] and, when requested, the (top logprobs, token ids) pair
-        of the raw logits for the plugin to pack.
-    """
-    rows = logits.shape[0]
-    idx = list(range(rows)) if rows_idx is None else [int(r) for r in rows_idx]
-    temps = [float(params.temperature[r]) for r in idx]
-    want_log_probs = params.enable_log_probs is not None and any(
-        params.enable_log_probs[r] for r in idx
-    )
-    if want_log_probs and softcap is not None:
-        logits, softcap = softcap(logits), None
-    top_ks = [
-        int(params.top_k[r]) if int(params.top_k[r]) > 0 else MAX_TOP_K for r in idx
-    ]
-    k_max = min(max([*top_ks, 1]), MAX_TOP_K)
-    vals, ids = logits.topk(k_max, dim=-1)  # sorted, largest first
-    if softcap is not None:
-        vals = softcap(vals.contiguous())
-    out = ids[:, :1].clone()
-    for i, r in enumerate(idx):
-        if temps[i] == 0.0:
-            continue
-        k = min(top_ks[i], k_max)
-        probs = torch.softmax(vals[i, :k] / temps[i], dim=-1)
-        top_p = float(params.top_p[r])
-        if top_p < 1.0:
-            before = torch.cumsum(probs, 0) - probs  # mass of the better candidates
-            probs = torch.where(before < top_p, probs, torch.zeros_like(probs))
-        seed = params.seed
-        if isinstance(seed, (torch.Tensor, list)):
-            seed = seed[r]
-        gen = (
-            None
-            if seed is None
-            else torch.Generator().manual_seed(
-                (int(seed) * 1_000_003 + int(positions[i])) % 2**63
-            )
-        )
-        out[i, 0] = ids[i, torch.multinomial(probs, 1, generator=gen)]
-    log_probs = None
-    if want_log_probs:
-        lp, lp_ids = torch.log_softmax(logits, dim=-1).topk(LOGPROBS_K, dim=-1)
-        log_probs = (lp, lp_ids)
-    return out, log_probs
+    decoder: Decoder
+    rows: int  # rows the plugin asked for
+    tokens: bool  # tokens, else logits
+    host: Any = None
 
 
 class Gemma4ForCausalLM:
@@ -136,28 +83,24 @@ class Gemma4ForCausalLM:
     model_capabilities = {  # noqa: RUF012 - copied per instance
         "supports_prefix_caching": True,
         "supports_chunked_prefill": True,
-        "supports_async_decode": False,
-        # The plugin delegates sampling through decode_forward(sampling_params=...).
-        # Gemma uses device maxima for greedy batches and host top-k for sampling.
+        "supports_async_decode": True,
         "supports_sample_on_device": True,
         "max_device_top_k": MAX_TOP_K,
         "supports_device_penalties": False,
         "supports_device_grammar": False,
     }
-
-    # The longest prefill piece the scheduler sends, set by get_kv_cache_spec (the
-    # plugin passes no scheduler settings to the model itself).
-    longest_prefill = PREFILL_CHUNK
+    decode_input_update_contract = 1
 
     def __init__(self, model: Gemma4TT) -> None:
         """Wrap the model and configure instance capabilities."""
         self.model = model
-        self._prefill_warmed = False
         self.model_capabilities = dict(type(self).model_capabilities)
-        # GEMMA4_TIMING=1 logs the model's share of every step, to separate it from
-        # vLLM's.
+        self.tt_supported_decode_batch_sizes = [
+            b for b in DECODE_BATCHES if b <= model.max_batch
+        ]
+        self._prefill_warmed = False
+        # GEMMA4_TIMING=1 logs every prefill call's time.
         self.timing = os.environ.get("GEMMA4_TIMING") == "1"
-        self._last_return: float | None = None
 
     # -- setup ---------------------------------------------------------------
 
@@ -225,14 +168,6 @@ class Gemma4ForCausalLM:
         dims = attention_dims(text)
         block = vllm_config.cache_config.block_size
         cls._check_chunk_grid(vllm_config, dims)
-        sched = vllm_config.scheduler_config
-        if (
-            sched.enable_chunked_prefill
-        ):  # else whole prompts, in Gemma4TT.prefill's PREFILL_CHUNK pieces
-            cls.longest_prefill = min(
-                PREFILL_CHUNK,
-                -(-sched.max_num_batched_tokens // PREFILL_BUCKET) * PREFILL_BUCKET,
-            )
         specs: dict[str, KVCacheSpec] = {}
         for i, kind in enumerate(text.layer_types):
             head_dim, heads = dims[kind]
@@ -257,8 +192,8 @@ class Gemma4ForCausalLM:
         """Check that vLLM schedules prefill on the KV block grid.
 
         Prefill must start on the KV block grid, the lcm of the group block sizes
-        (Gemma4TT.prefill). vLLM's prefix hits fall on it; partial chunks end on the
-        plugin's prefill_chunk_alignment, which must therefore be a multiple of it.
+        (Gemma4TT.prefill_many). vLLM's prefix hits fall on it; partial chunks end on
+        the plugin's prefill_chunk_alignment, which must therefore be a multiple of it.
         """
         from vllm_tt_plugin.config import get_tt_prefill_chunk_alignment
 
@@ -270,9 +205,8 @@ class Gemma4ForCausalLM:
             if align == 0 or align % grid:
                 raise ValueError(
                     f"--block-size {block} puts the KV block grid at {grid} tokens; "
-                    "set "
-                    "additional_config tt.prefill_chunk_alignment to a multiple of it "
-                    f"(now {align})"
+                    "set additional_config tt.prefill_chunk_alignment to a multiple "
+                    f"of it (now {align})"
                 )
 
     def allocate_kv_cache_per_layer(
@@ -301,8 +235,8 @@ class Gemma4ForCausalLM:
         ]
         logger.info(
             f"Gemma4 N300: KV pool of {cache.num_blocks} blocks, {len(set(buffers))} "
-            "shared K/V buffers, "
-            f"{cache.groups} groups with block sizes {cache.block_sizes}"
+            f"shared K/V buffers, {cache.groups} groups with block sizes "
+            f"{cache.block_sizes}"
         )
         return cache
 
@@ -337,54 +271,35 @@ class Gemma4ForCausalLM:
         page_table: torch.Tensor,  # noqa: ARG002 - plugin API
         kv_cache: KvCache,  # noqa: ARG002 - plugin API
         page_tables_per_layer: list[torch.Tensor] | None = None,
+        sampling_params: TTSamplingParams | None = None,
         **_: object,
     ) -> torch.Tensor:
         """Run prefill for each requested range of positions.
 
         Row i computes tokens[i, start_pos[i]:prompt_lens[i]]; the cache holds the
-        positions before.
+        positions before. Returns the last position's logits of every row for
+        vLLM's host sampler.
         """
+        if sampling_params is not None:
+            raise ValueError(
+                "Gemma 4 samples on the device in decode only; launch with "
+                '"sample_on_device_mode": "decode_only"'
+            )
         rows = tokens.shape[0]
         tables = self._group_tables(page_tables_per_layer, rows, check=True)
-        spans = [(int(start_pos[i]), int(prompt_lens[i])) for i in range(rows)]
-        out: list[torch.Tensor | None] = [None] * rows
-        # Requests whose piece fits PREFILL_CHUNK rows run together, in groups of at
-        # most PREFILL_CHUNK padded rows (Gemma4TT.prefill_batch); longer ones alone.
-        groups: list[list[int]] = []
-        rows_in: list[int] = []  # padded rows of each open group; 0 when closed
-        for i, (start, end) in enumerate(spans):
-            rows_i = prefill_rows(end - start, start)
-            if end - start > PREFILL_CHUNK:
-                groups.append([i])
-                rows_in.append(0)
-            elif rows_in and rows_in[-1] and rows_in[-1] + rows_i <= PREFILL_CHUNK:
-                groups[-1].append(i)
-                rows_in[-1] += rows_i
-            else:
-                groups.append([i])
-                rows_in.append(rows_i)
-        for group in groups:
-            t0 = time.perf_counter()
-            if len(group) == 1:
-                i = group[0]
-                start, end = spans[i]
-                out[i] = self.model.prefill(tokens[i, :end], start, tables[:, i])
-            else:
-                logits = self.model.prefill_batch(
-                    [
-                        (tokens[i, : spans[i][1]], spans[i][0], tables[:, i])
-                        for i in group
-                    ]
-                )
-                for j, i in enumerate(group):
-                    out[i] = logits[j]
-            if self.timing:
-                tokens_in = sum(spans[i][1] - spans[i][0] for i in group)
-                logger.info(
-                    f"Gemma4 prefill: {len(group)} requests, {tokens_in} tokens, "
-                    f"{(time.perf_counter() - t0) * 1e3:.0f} ms"
-                )
-        return torch.stack([o for o in out if o is not None])[:, None, :]
+        t0 = time.perf_counter()
+        pieces = [
+            (tokens[i, : int(prompt_lens[i])], int(start_pos[i]), tables[:, i])
+            for i in range(rows)
+        ]
+        logits = self.model.prefill_many(pieces)
+        if self.timing:
+            n = sum(int(prompt_lens[i]) - int(start_pos[i]) for i in range(rows))
+            logger.info(
+                f"Gemma4 prefill: {rows} requests, {n} tokens, "
+                f"{(time.perf_counter() - t0) * 1e3:.0f} ms"
+            )
+        return torch.stack(logits)[:, None, :]
 
     def decode_forward(
         self,
@@ -392,132 +307,145 @@ class Gemma4ForCausalLM:
         start_pos: torch.Tensor,
         page_table: torch.Tensor,  # noqa: ARG002 - plugin API
         kv_cache: KvCache,  # noqa: ARG002 - plugin API
-        enable_trace: bool = False,  # noqa: FBT001, FBT002 - plugin API
+        enable_trace: bool = False,  # noqa: ARG002 - plugin API
+        read_from_device: bool = True,
         page_tables_per_layer: list[torch.Tensor] | None = None,
         sampling_params: TTSamplingParams | None = None,
+        slot_remap: torch.Tensor | None = None,
+        reload_inputs: bool = True,
+        reload_page_table: bool = False,
+        reload_sampling_params: bool = False,
         **_: object,
-    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-        """Run one scheduler decode step and sample when requested."""
-        tables = self._group_tables(page_tables_per_layer, tokens.shape[0])
-        t0 = time.perf_counter()
-        output: DecodeOutput = "logits"
-        if sampling_params is not None:
-            # The model-side sampler caps only what it needs (see sample()).
-            output = "raw_logits"
-            rows_idx = torch.nonzero(start_pos >= 0).flatten().tolist()
-            requested_log_probs = sampling_params.enable_log_probs
-            if all(
-                sampling_params.temperature[row] == 0
-                and (requested_log_probs is None or not requested_log_probs[row])
-                for row in rows_idx
-            ):
-                output = "greedy"
-        active, result = self.model.decode_active(
-            tokens[:, 0], start_pos, tables, trace=enable_trace, output=output
-        )
-        if self.timing:
-            t1 = time.perf_counter()
-            outside = (
-                (t0 - self._last_return) * 1e3 if self._last_return else float("nan")
-            )
-            n_active = len(active)
-            logger.info(
-                f"Gemma4 decode: {n_active} active, model {(t1 - t0) * 1e3:.1f} ms, "
-                f"outside since last {outside:.1f} ms"
-            )
-            self._last_return = t1
+    ) -> torch.Tensor | DecodeOutput:
+        """Submit one decode step; tokens [B, 1] or logits [B, 1, V] when read.
+
+        With reload_inputs False the step continues from the tokens and positions
+        the previous step left on the device (contract 1). The model keeps no
+        per-row state, so a slot remap only needs the full reload that comes with it.
+        """
         rows = tokens.shape[0]
+        decoder = self.model.decoder(rows)
+        if slot_remap is not None and not reload_inputs:
+            raise ValueError("a slot remap needs a full input reload")
+        if reload_inputs:
+            tables = self._group_tables(page_tables_per_layer, rows)
+            decoder.load(tokens[:, 0], start_pos, tables)
+        elif reload_page_table:
+            decoder.load_page_tables(self._group_tables(page_tables_per_layer, rows))
+        kind = LOGITS
         if sampling_params is not None:
-            ids = torch.zeros(rows, 1, dtype=torch.long)
-            if output == "greedy":
-                ids[active] = result
-                return ids
-            log_probs = None
-            if len(active):
-                got, lp = sample(
-                    result,
-                    sampling_params,
-                    start_pos[active],
-                    rows_idx=active,
-                    softcap=self.model.head.softcap,
-                )
-                ids[active] = got
-                if lp is not None:
-                    vals = torch.zeros(rows, LOGPROBS_K)
-                    lp_ids = torch.zeros(rows, LOGPROBS_K, dtype=torch.long)
-                    vals[active], lp_ids[active] = lp
-                    log_probs = (vals, lp_ids)
-            return ids if log_probs is None else (ids, log_probs)
-        full = torch.zeros(rows, result.shape[-1])
-        full[active] = result
-        return full[:, None, :]
+            if reload_inputs or reload_sampling_params:
+                self._load_sampling(decoder, sampling_params, start_pos)
+            kind = SAMPLE if decoder.sampled else GREEDY
+        decoder.step(kind)
+        out = DecodeOutput(decoder, rows, tokens=sampling_params is not None)
+        if not read_from_device:
+            return out
+        return self.process_decode_output_host(out)
+
+    @staticmethod
+    def _load_sampling(
+        decoder: Decoder, params: TTSamplingParams, start_pos: torch.Tensor
+    ) -> None:
+        live = (torch.as_tensor(start_pos) >= 0).tolist()
+        temperature = [
+            float(t) if on else 0.0 for t, on in zip(params.temperature, live)
+        ]
+        decoder.sampled = any(t > 0 for t in temperature)
+        if decoder.sampled:
+            seed = params.seed
+            seeds = (
+                seed if isinstance(seed, (list, torch.Tensor)) else [seed] * len(live)
+            )
+            decoder.load_sampling(
+                temperature,
+                [int(k) for k in params.top_k],
+                [float(p) for p in params.top_p],
+                [None if s is None else int(s) for s in seeds],
+            )
+
+    def read_decode_output(
+        self, tt_out: DecodeOutput, async_read: bool = False, **_: object
+    ) -> tuple[DecodeOutput, list[Any]]:
+        """Start the host copy of a step's output; (output, events to wait for)."""
+        import ttnn
+
+        tt_out.host = tt_out.decoder.copy_out(tt_out.tokens, blocking=not async_read)
+        events = [ttnn.record_event(self.model.mesh, 0)] if async_read else []
+        return tt_out, events
+
+    def process_decode_output_host(
+        self, tt_out: DecodeOutput, is_tokens: bool = False, **_: object
+    ) -> torch.Tensor:
+        """[B, 1] token ids or [B, 1, V] logits. Any events must have completed."""
+        del is_tokens  # the output knows what it holds
+        if tt_out.host is None:
+            self.read_decode_output(tt_out)
+        if tt_out.tokens:
+            tokens = tt_out.decoder.tokens_from(tt_out.host)
+            return tokens[: tt_out.rows, None]
+        return self.model.host_logits(tt_out.host)[: tt_out.rows, None, :]
 
     # -- lifecycle -------------------------------------------------------------
 
     def warmup_model_prefill(
         self,
         kv_cache: KvCache,  # noqa: ARG002 - plugin API
-        enable_trace: bool,  # noqa: ARG002, FBT001 - plugin API
-        can_sample_on_device: bool,  # noqa: ARG002, FBT001 - plugin API
+        enable_trace: bool,  # noqa: ARG002 - plugin API
+        can_sample_on_device: bool,  # noqa: ARG002 - plugin API
         **_: object,
     ) -> None:
-        """Build prefill programs for every padded length.
+        """Build the prefill programs of every padded length before any trace.
 
-        Build the prefill programs of every padded length (prefill_rows), for a piece
-        from position 0 and a continuation piece, which reads the paged cache. A program
-        built later, after the decode traces are captured, would cost the first request
-        of that length and could allocate into trace memory. The pool holds no request
-        yet; a small pool (GEMMA4_KV_POOL_GIB) warms only the lengths it fits.
-
-        The plugin calls it again with enable_trace=True; prefill is not traced, so
-        the programs from the first call serve.
+        One piece of every padded length from position 0; a pass of several pieces
+        and a continuation run the same programs on the same row counts. The pool
+        holds no request yet, and the warmup writes into blocks of a script table.
         """
         if self._prefill_warmed:
             return
         self._prefill_warmed = True
         m = self.model
-        grid = m.require_kv().grid
-        for longest in range(self.longest_prefill, 0, -PREFILL_BUCKET):
-            try:
-                tables = m.page_tables(1, grid + longest)[:, 0]
-                break
-            except ValueError:
-                continue
-        else:
-            logger.warning(
-                "Gemma4 N300: the KV pool is too small to warm any prefill length"
-            )
-            return
+        lengths = [TILE, *range(PIECE_ROWS, PASS_TOKENS + 1, PIECE_ROWS)]
         t0 = time.perf_counter()
-        tokens = torch.zeros(grid + longest, dtype=torch.long)
-        for start in (0, grid):
-            for n in sorted({prefill_rows(n, start) for n in range(1, longest + 1)}):
-                m.prefill(tokens[: start + n], start, tables)
+        for n in lengths:
+            try:
+                tables = m.page_tables(1, n)[:, 0]
+            except ValueError:
+                logger.warning(
+                    f"Gemma4 N300: the KV pool cannot warm {n}-token prefills"
+                )
+                break
+            m.prefill(torch.zeros(n, dtype=torch.long), 0, tables)
         logger.info(
-            f"Gemma4 N300: prefill programs for pieces up to {longest} tokens built in "
-            f"{time.perf_counter() - t0:.0f} s"
+            f"Gemma4 N300: prefill programs built in {time.perf_counter() - t0:.0f} s"
         )
 
     def warmup_model_decode(
         self,
         kv_cache: KvCache,  # noqa: ARG002 - plugin API
-        max_batch_size: int,
+        max_batch_size: int,  # noqa: ARG002 - plugin API
         num_blocks: int,  # noqa: ARG002 - plugin API
-        can_sample_on_device: bool,  # noqa: ARG002, FBT001 - plugin API
-        enable_trace: bool,  # noqa: FBT001 - plugin API
+        can_sample_on_device: bool,  # noqa: ARG002 - plugin API
+        enable_trace: bool,
         **_: object,
     ) -> None:
-        """Compile one decode program per active row count.
+        """Compile every decode batch size, then (second call) capture its traces.
 
-        Compile (and capture) one decode program per active row count, since
-        decode drops inactive rows.
+        The zero page tables send every write to the null block 0.
         """
-        tokens = torch.zeros(max_batch_size, dtype=torch.long)
-        tables = self.model.page_tables(max_batch_size, 64)
-        for active in range(1, max_batch_size + 1):
-            positions = torch.full((max_batch_size,), -1, dtype=torch.long)
-            positions[:active] = 0
-            self.model.decode(tokens, positions, tables, trace=enable_trace)
+        m = self.model
+        groups = m.require_kv().groups
+        for batch in self.tt_supported_decode_batch_sizes:
+            decoder = m.decoder(batch)
+            positions = torch.full((batch,), -1)
+            positions[0] = 0
+            tables = torch.zeros(groups, batch, m.table_width, dtype=torch.int32)
+            decoder.load(torch.zeros(batch), positions, tables)
+            if enable_trace:
+                decoder.capture()
+            else:
+                for kind in decoder.kinds:
+                    decoder.step(kind)
 
     def release_persistent_capture(self) -> None:
         """Release the persistent decode traces."""
