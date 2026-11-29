@@ -55,7 +55,7 @@ def gemma4_structural_tag(
     function_tools: list[FunctionToolParam],
     builtin_tools: list[BuiltinToolParam],
     tool_choice: SimplifiedToolChoice,
-    reasoning: bool,  # noqa: FBT001 - vLLM builder signature
+    reasoning: bool,
     token_suffix: str,
 ) -> StructuralTag:
     """Build the xgrammar Gemma 4 tag using vLLM's signature.

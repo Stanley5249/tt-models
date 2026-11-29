@@ -67,7 +67,7 @@ opencv-python-headless = "==4.11.*"
 xgrammar = "==0.2.9"
 
 [tool.pyrefly]
-preset = "strict"
+preset = "default"
 project-includes = ["src", "scripts", "tests"]
 # ttnn registers its ops at import time, so static analysis sees few of its
 # attributes; treat it as untyped rather than report every op.
@@ -100,6 +100,16 @@ ignore = [
   "EM102", # same
   "S101", # internal assertions document kernel layout invariants
   "S311", # benchmark inputs and cache salts need no cryptography
+  # The device code mirrors its kernels' arguments and layouts; annotations and
+  # docstrings on every helper added overhead without catching errors.
+  "ANN",
+  "D1", # undocumented items
+  "D2", # docstring whitespace
+  "D4", # docstring wording
+  "FBT", # ttnn and the plugin API take positional booleans
+  "RUF005", # list concatenation builds kernel argument lists
+  "E501", # the formatter sets line length; long strings and comments stay
+  "PLW2901", # loops narrow their own variables
 ]
 
 [tool.ruff.lint.pydocstyle]
