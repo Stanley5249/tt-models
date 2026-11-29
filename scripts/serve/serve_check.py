@@ -302,6 +302,55 @@ def check_seeded(url: str):
     return compare("seeded sampling, twice", a, b)
 
 
+def check_seeded_concurrent(url: str):
+    """Seeded requests draw the same tokens alone and among 15 others.
+
+    The device sampler draws from a hash of the seed and position, so a row does
+    not depend on its neighbours. A step of more rows rounds its logits a little
+    differently, so a draw near the edge of two tokens can flip late in an
+    answer: the first 16 tokens must agree."""
+    sampled = {"temperature": 1.0, "top_k": 64, "top_p": 0.95}
+    requests = [(PROMPTS[i % len(PROMPTS)], 100 + i) for i in range(16)]
+    alone = [chat(url, p, 48, seed=s, **sampled) for p, s in requests]
+
+    def together_one(request: tuple[str, int]) -> list[int]:
+        return chat(url, request[0], 48, seed=request[1], **sampled)
+
+    with ThreadPoolExecutor(len(requests)) as pool:
+        together = list(pool.map(together_one, requests))
+    ok = True
+    for (_, s), a, b in zip(requests, alone, together):
+        ok &= compare(f"seed {s} among 15 others vs alone", a, b, need=16)
+    return ok
+
+
+def check_fallback(url: str):
+    """Greedy requests keep their tokens when a neighbour needs the host sampler.
+
+    Logprobs, a repetition penalty or a top-k above the device's 64 make the whole
+    step read full logits; the greedy rows then take vLLM's argmax of them, which
+    must pick what the device's greedy step picks."""
+    greedy = [(p, 48) for p in PROMPTS]
+    alone = [chat(url, p, n) for p, n in greedy]
+    host = [
+        {"logprobs": True, "top_logprobs": 3},
+        {"repetition_penalty": 1.2},
+        {"temperature": 1.0, "top_k": 200, "seed": 5},
+    ]
+
+    def run(i: int) -> list[int]:
+        if i < len(greedy):
+            return chat(url, *greedy[i])
+        return chat(url, PROMPTS[0], 96, **host[i - len(greedy)])
+
+    with ThreadPoolExecutor(len(greedy) + len(host)) as pool:
+        together = list(pool.map(run, range(len(greedy) + len(host))))
+    ok = True
+    for (p, _), a, b in zip(greedy, alone, together):
+        ok &= compare(f"greedy {p[:32]!r} next to host-sampled requests", a, b, need=16)
+    return ok
+
+
 def check_preempt(url: str):
     """Start the server with a pool too small for four of these requests:
 
@@ -439,6 +488,8 @@ CHECKS = {
     "cancel": check_cancel,
     "prefix": check_prefix,
     "seeded": check_seeded,
+    "seeded_concurrent": check_seeded_concurrent,
+    "fallback": check_fallback,
     "tools": check_tools,
 }
 EXTRA_CHECKS = {"preempt": check_preempt}
