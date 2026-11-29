@@ -1,0 +1,13 @@
+set 0 batch 16: 0 differ
+set 0 batch 8: 0 differ
+set 0 batch 4: 0 differ
+set 0 batch 2: 0 differ
+set 0 batch 1: 0 differ
+set 1 batch 8: 0 differ
+set 1 batch 2: 0 differ
+set 2 batch 16: 0 differ
+set 2 batch 4: 0 differ
+set 2 batch 1: 0 differ
+chain greedy: equal
+chain mixed: equal
+greedy tokens: 6200/6200 equal

@@ -85,7 +85,7 @@
 | FP32 | 32-bit IEEE floating point。 |
 | BFP4 | Tenstorrent 的 4-bit block floating-point 儲存格式。 |
 | BFP8 | Tenstorrent 的 8-bit block floating-point 儲存格式。 |
-| Q4_0 | 每組 32 個權重搭配一個 scale 的 4-bit 格式；本專案保留實驗性計算路徑。 |
+| Q4_0 | 每組 32 個權重搭配一個 scale 的 4-bit 格式，是 checkpoint 的目標格式；device 端的實驗性計算路徑在 2026-11-29 移除。 |
 | QAT | Quantization-aware training，訓練時納入量化影響。 |
 | FP32 reference | 以 FP32 計算的對照模型。 |
 | KL | KL divergence 的簡寫，比較兩個輸出機率分布的差異，越低越接近 FP32 reference。 |
@@ -130,8 +130,9 @@
 
 計時範圍的可查證例子：
 
-- `scripts/bench/decode.py` 直接呼叫 `model.decode`，不經 API 或 vLLM scheduler。計時包含在 host 建立輸入、把輸入從 host 複製到 device、device 運算、logits readback 與預設的 host softcap；prompt prefill、第一次 warm-up 與之後的 argmax 都不計入。[腳本](https://github.com/Stanley5249/tt-models/blob/342e751a47665fda8e52bf407cb13f7f544d10a1/scripts/bench/decode.py#L51-L68)
+- 2026-11-29 之前的 `scripts/bench/decode.py` 直接呼叫 `model.decode`，不經 API 或 vLLM scheduler。計時包含在 host 建立輸入、把輸入從 host 複製到 device、device 運算、logits readback 與預設的 host softcap；prompt prefill、第一次 warm-up 與之後的 argmax 都不計入。[腳本](https://github.com/Stanley5249/tt-models/blob/342e751a47665fda8e52bf407cb13f7f544d10a1/scripts/bench/decode.py#L51-L68)
 - 最新 audit 的 greedy decoding 計時另包含 token selection，不能與上一種時間直接互換。[Audit](experiments/2026-11-25-decode-readback-audit.md)
+- 2026-11-29 起的 `scripts/bench/decode.py` 計時一個 traced decode step：fed 模式包含把 tokens、positions 與 page tables 從 host 複製到 device，chained 模式不複製輸入；兩者都包含 trace 執行、 token selection 與 tokens 的 readback，prompt prefill 與前 5 個 warm-up steps 不計入。[腳本](../scripts/bench/decode.py) · [紀錄](experiments/2026-11-29-gemma4-integration.md)
 - Metal Trace replay 下的 `OP TO OP LATENCY` 包含 host 在 replays 之間的時間，不能直接當成 replay 內的 gap。[分析紀錄](experiments/2026-11-19-tt-scope-findings.md) · [分析腳本](../scripts/profile/trace_breakdown.py)
 
 Synthetic input 若是 `torch.randn` 產生的 hidden states，應明寫來源，不以「真實 requests」或「random prompts」代稱。[測試腳本](https://github.com/Stanley5249/tt-models/blob/342e751a47665fda8e52bf407cb13f7f544d10a1/scripts/kernels/expert_stream_check.py#L82-L106)

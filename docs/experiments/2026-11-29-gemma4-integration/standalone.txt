@@ -1,0 +1,18 @@
+# scripts/bench/decode.py (candidate) and A's scripts/bench_decode.py, chained
+# greedy steps, mean ms over 100 steps, 128-token seeded prompts, same tokens
+# on both sides. 2026-11-29, tt-models pixi environment for every row.
+# Candidate: feat/gemma4-integration (bd73eeb tree). A: c9266f7 copies;
+# "A exact" sets COARSE_BATCH = 0, so greedy runs the full head.
+run                 batch1  batch4
+A coarse head        9.07   14.19
+A exact              9.80   14.83
+A exact              9.79   14.76
+A exact              9.79   14.78
+candidate            9.98   14.85
+candidate            9.95   14.80
+candidate            9.97   14.84
+candidate, fresh JIT 9.92   14.86
+# candidate, KV layout experiment (scratch script, max_batch 4):
+native per-layer buffers, 64-token global blocks   9.75   14.81
+vLLM shared buffers, 128-token global views        9.93   14.84
+# candidate, batch 16 (first run): 30.61

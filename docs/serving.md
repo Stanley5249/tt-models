@@ -1,37 +1,37 @@
 # Serving Gemma 4 26B-A4B on an N300
 
-How the vLLM backend works, what it supports, and how to check a change. Measurements and the reasons behind each design live in [experiments](experiments/README.md); this guide links to them instead of repeating their numbers.
+How the vLLM backend works, what it supports, and how to check a change. Measurements and the reasons behind each design live in [experiments](experiments/README.md); this guide links to them instead of repeating their numbers. The current design is the [2026-11-29 integration](experiments/2026-11-29-gemma4-integration.md).
 
     just serve-gemma4                                # 127.0.0.1:8000, model "gemma4"
     pixi run python scripts/serve/serve_check.py     # request lifecycle checks
 
 ## Architecture
 
-The adapter is `src/tt_models/models/gemma4/vllm_adapter.py`. `src/tt_models/vllm_plugin.py`, a `vllm.general_plugins` entry point, registers it and the tool parser in every vLLM process. The model code (`model.py`, `layer.py`, `attention.py`, `moe.py`) runs on a 1x2 mesh with tensor parallelism over the two chips.
+The adapter is `src/tt_models/models/gemma4/vllm_adapter.py`. `src/tt_models/vllm_plugin.py`, a `vllm.general_plugins` entry point, registers it and the tool parser in every vLLM process. The model (`model.py`, `attention.py`, `moe.py`) runs on a 1x2 mesh with tensor parallelism over the two chips; its decode programs are generic ops in `ops/` with kernels in `ops/kernels/`.
 
 ### KV cache
 
-vLLM owns every layer's KV cache ([hybrid KV cache](experiments/2026-11-21-hybrid-kv-cache.md)). Sliding layers are `SlidingWindowSpec` and global layers `FullAttentionSpec`; vLLM's hybrid manager forms 5 sliding groups and 1 global group with their own page tables, and the i-th layer of every group shares one K and one V buffer (`kv_cache.py`). The model keeps no per-request state, so preemption, resumption and batch-row moves need no adapter hooks. `GEMMA4_KV_POOL_GIB` sets the pool size per chip.
+vLLM owns every layer's KV cache ([hybrid KV cache](experiments/2026-11-21-hybrid-kv-cache.md)). Sliding layers are `SlidingWindowSpec` and global layers `FullAttentionSpec`; vLLM's hybrid manager forms 5 sliding groups and 1 global group with their own page tables, and the i-th layer of every group shares one K and one V buffer (`kv_cache.py`). With `--block-size 64` the sliding groups use 64-token blocks and the global group 128-token blocks, so every view holds the same bytes per block. Every layer reads and writes at absolute positions through its group's page table. The model keeps no per-request state, so preemption, resumption, prefix hits and batch-row moves need no adapter hooks. `GEMMA4_KV_POOL_GIB` sets the pool size per chip (2.0 by default: the weights take 9.1 of 11.87 GiB, and prefill passes need about 0.5 GiB).
 
 ### Prefill
 
-`Gemma4TT.prefill(tokens, start, tables)` computes positions `[start, len(tokens))` and writes only their K/V. `start` must lie on the block grid, the lcm of the group block sizes, so prefix hits and chunk ends never rewrite shared blocks; the adapter refuses a chunk alignment off the grid at startup. Long prompts run in pieces of at most `PREFILL_CHUNK` tokens, and every piece pads to a bucket (`config.prefill_rows`) whose programs are built at warmup ([length buckets](experiments/2026-11-21-prefill-length-buckets.md)). Experts run expert-major in one-tile chunks ([one-tile chunks](experiments/2026-11-21-one-tile-expert-chunks.md)). The requests of one scheduler step whose pieces fit `PREFILL_CHUNK` rows run as one pass (`Gemma4TT.prefill_batch`): projections, MLP and experts take every piece's rows, and each piece writes its K/V and attends over its own sequence ([round 3](experiments/2026-11-23-decode-serving-round-3.md)).
+`Gemma4TT.prefill_many(pieces)` computes every piece's positions `[start, len(tokens))` and writes only their K/V. `start` must lie on the block grid, the lcm of the group block sizes (128), so prefix hits and chunk ends never rewrite shared blocks; the adapter refuses a chunk alignment off the grid at startup. The pieces of a scheduler step share passes of at most 1,024 rows (`PASS_TOKENS`); a piece pads to 64 rows, or to one tile when it is short and alone, and a longer piece continues in later passes on the block grid. Each pass's projections, MLP and experts read their weights once for all its rows; the experts compute only the tokens that selected them (`ops/routed_experts.py`). Every piece writes its K/V before any piece of the pass attends, and every piece attends through the paged cache with one-tile query chunks, so a token gets the same bits whether its prefix came from the cache, an earlier chunk or the same pass, and whatever else the pass holds. Padding rows go to vLLM's null block 0, which no page table maps a live position to. The adapter warms the programs of every padded length at startup.
 
-Prefix caching is vLLM's automatic prefix caching. Chunked prefill uses the plugin's scheduler with one decode step after every prefill chunk ([decode interleave](experiments/2026-11-21-decode-interleave.md)).
+Prefix caching is vLLM's automatic prefix caching. Chunked prefill uses the plugin's scheduler with one decode step after every prefill chunk ([decode interleave](experiments/2026-11-21-decode-interleave.md)); `--max-num-batched-tokens 1024` makes a scheduler step one pass.
 
 ### Decode
 
-Decode captures one metal trace per active row count (1 to `STREAM_ROWS`, 16). Every row count runs the same fused path: compact FP32 boundaries with one tail op per boundary (`boundary.py`), the router op (`router.py`), and the expert and MLP streams (`expert_stream.py`), where one op pair covers every expert slot of every row. The router lists the step's distinct experts, so an expert that several rows picked is read once ([shared expert reads](experiments/2026-11-23-shared-expert-reads.md)), and its cores share the rows' top-k. The fused q/k norm and RoPE op (`qk_rope.py`) covers every row count. o_proj and the dense MLP down run through the down stream (`DownStream`) straight into compact vectors, and the LM head streams its weight with its own kernels (`lm_head.py`). The streams and the LM head place their cores per chip, because the two chips are harvested differently. See [round 2](experiments/2026-11-19-decode-round-2.md), [batched streams](experiments/2026-11-21-batched-expert-streams.md), [compact boundaries](experiments/2026-11-21-compact-boundaries-multi-row.md) and [round 3](experiments/2026-11-23-decode-serving-round-3.md).
+A decode step runs as one trace per batch size (1, 2, 4, 8, 16 rows, the next one up holding fewer active rows) and kind of step (greedy, sampled, full logits). Every chip holds half of the columns of the token embedding, and the step's first program sends each chip's half to the other one. The weights stream from DRAM through programs that keep their inputs, outputs and the exchange of partial sums between the chips in L1 (`ops/dram_linear.py`, `ops/feed_forward.py`, `ops/exchange.py`); a step's tiles are one tile row as high as the batch. A second sub-device on the two spare columns prefetches the attention and MLP weights while the experts leave DRAM idle (`ops/prefetch.py`), and the workers sit next to the DRAM banks they read, placed per chip by NoC link load (`ops/placement.py`, `ops/routes.py`). The experts program computes the union of the experts the rows selected, so an expert several rows picked is read once. Attention uses ttnn's paged update and paged SDPA decode, with a fixed number of cores per head up to 4 rows.
 
-Batch 1 and larger batches still run some different kernels, which round differently, so a greedy request can continue differently at a near-tie when it shares decode steps with others. Both paths are equally accurate against fp32 ([batch paths](experiments/2026-11-21-batch-path-accuracy.md)).
+The step writes its tokens and the next positions back into its own inputs, so consecutive steps need no host input. The adapter declares the plugin's async decode (contract 1): it reloads inputs only when the batch changes, copies page tables only when a group's table changed, and reads the tokens one step behind. Every intermediate of a trace stays in L1, so a program built after a capture cannot overwrite trace memory; prefill switches the sub-device manager off and the next decode step switches it back on.
 
-Everything a trace touches is allocated before the first capture, and prefill reduces across chips with semaphores allocated at load ([trace safety](experiments/2026-11-21-trace-safety.md)). New code must keep both rules.
+Steps of 8 or more rows split attention over the cores differently from smaller steps, so their bits differ from smaller steps by rounding, and a greedy request can continue differently at a near-tie when it shares decode steps with others. Within one batch size the other rows never change a row's bits (`tests/test_device.py`).
 
 ### Sampling
 
-When every active decode row is greedy and needs no logprobs, each chip reduces its FP32 logits to local maxima. The host merges those candidates in vocabulary order, so an exact tie selects the lowest token ID. Greedy readback uses the same trace as full-logit decode. See [decode readback](experiments/2026-11-25-gemma4-decode-readback.md) and its [audit](experiments/2026-11-25-decode-readback-audit.md).
+A greedy step reads no logits: each worker keeps the maxima of its columns, every tie goes to the lowest token ID, and the chips' winners merge in vocabulary order, so the token is the exact argmax of the full FP32 logits ([integration](experiments/2026-11-29-gemma4-integration.md)). A sampled step keeps every chip's 64 largest logits per row and draws on the device with temperature, top-k <= 64 and top-p over the soft-capped logits; the random number is a hash of the seed and the position, so a seeded request draws the same alone and among others. At equal logits on the top-k border the device keeps the lowest token IDs, where vLLM keeps all of them. Requests without a seed get a random one.
 
-The host model-side sampler (`sample` in `vllm_adapter.py`) reads full logits for mixed or sampled batches. Sampling takes the top k <= 1,024 candidates and applies temperature, top-p and a seed keyed by (seed, position). Only the candidates get the final softcap ([lazy softcap](experiments/2026-11-21-lazy-softcap.md)). Logprobs and vLLM's host sampler get the whole capped row.
+The plugin decides per step: logprobs, penalties, top-k above 64, structured output or other host-only options make the whole step read full logits for vLLM's host sampler. Prefill returns full logits, and vLLM samples the first token on the host.
 
 ### Tool choice
 
@@ -39,51 +39,45 @@ The host model-side sampler (`sample` in `vllm_adapter.py`) reads full logits fo
 
 ### Precision
 
-Experts are BFP4 at LoFi; attention, MLP, LM head and KV cache are BFP8 (`Precision(lm_head=bfp4)` trades decode KL for speed, [round 3](experiments/2026-11-23-decode-serving-round-3.md)); the residual stream between layers is FP32 (`config.Precision`). The checkpoint is Q4_0, which BFP4 cannot hold ([weight formats](experiments/2026-11-17-weight-precision.md), [BFP4](experiments/2026-11-21-bfp4-mixed-precision.md)). `Precision(expert_q4=True)` reads the exact Q4_0 experts in batch-1 decode; it is for accuracy runs only, because prefill then runs one token at a time ([Q4_0 decode experts](experiments/2026-11-21-q4-decode-experts.md)).
+Experts are BFP4 at LoFi; attention, MLP, LM head and KV cache are BFP8; the decode residual stream and its norms stay FP32 inside the programs (`config.Precision`). The checkpoint is Q4_0, which BFP4 cannot hold ([weight formats](experiments/2026-11-17-weight-precision.md), [BFP4](experiments/2026-11-21-bfp4-mixed-precision.md)). The weight prefetcher streams BFP8 tiles only, so other attention or MLP precisions run without it.
 
 ## Capabilities
 
 | Capability | Status |
 | --- | --- |
-| Continuous batching | Up to `STREAM_ROWS` concurrent requests; more rows are refused at load |
+| Continuous batching | Up to 16 concurrent requests (`--max-num-seqs`); 32 is not enabled ([integration](experiments/2026-11-29-gemma4-integration.md)) |
 | Prefix caching | Supported, block-grid hit granularity |
 | Chunked prefill with decode interleave | Supported |
 | Preemption and resumption | Supported (`serve_check.py preempt`) |
 | Streaming, stop sequences, EOS, cancellation | Supported |
-| Temperature, top-k <= 1,024, top-p, seed | Model-side sampler on the host; a seeded request can draw differently when a co-batched request forces vLLM's host sampler |
-| Penalties, min-p, larger top-k, logprobs | vLLM's host sampler (per-step fallback) |
-| Structured output, tool calls, reasoning parser | Through vLLM (host grammar, gemma4 parsers) |
+| Greedy, temperature, top-k <= 64, top-p, seed | On the device |
+| Penalties, larger top-k, logprobs, structured output | vLLM's host sampler (per-step fallback) |
+| Tool calls, reasoning parser | Through vLLM (gemma4 parsers) |
 | `tool_choice="required"` or a named tool | Enforced by `tool_parser.py` |
-| `n > 1`, `logit_bias`, `echo` | Supported |
+| Async decode | Supported (plugin contract 1) |
 | Embeddings, `prompt_logprobs` | No (generative model; the plugin refuses prompt logprobs) |
-| Greedy decode readback | Exact FP32 device argmax with host merge |
-| Async decode, stochastic device sampling | Open |
-| Q4_0 experts | Accuracy runs only |
+| `sample_on_device_mode: all` | No: prefill returns logits |
 | vLLM streaming-input sessions | No: they resume prefill off the block grid |
 | Multimodal, speculative decoding, data parallel | No (no MTP heads in this checkpoint) |
 
 ## Checking a change
 
-Run what the change can affect, from the repository root. `py` stands for `pixi run python`.
+Run what the change can affect, from the repository root, with no other job on the card. `py` stands for `pixi run python`.
 
 | What | Command |
 | --- | --- |
 | Format, lint, types | `just check` |
 | Host logic | `just test` |
 | Device paths, random weights | `just test -m device` |
-| One kernel against torch or ttnn | `py scripts/kernels/<name>_check.py` |
-| Greedy outputs | `py scripts/accuracy/greedy_check.py --compare scripts/accuracy/greedy-base.json` |
-| Decode accuracy against fp32 | `py scripts/accuracy/compare.py --decode-steps 128 --offsets 0 1024 2048 3072 --trace --perturb <k>` for k = 1..3 |
-| Standalone speed | `py scripts/bench/decode.py --batch <B> --steps 128 --trace`, `py scripts/bench/prefill.py` |
+| Greedy step against full-logit argmax | `py scripts/accuracy/greedy_check.py --steps 100` |
+| Decode accuracy against fp32 | `py scripts/accuracy/compare.py --decode-steps 128 --offsets 0 1024 2048 3072 --trace --perturb <k>` for k = 0..2 |
+| Standalone speed | `py scripts/bench/decode.py --batches 1 4 16 --steps 100 [--kind sample]`, `py scripts/bench/prefill.py` |
+| Decode stalls | `py scripts/bench/stress.py --rows 16 --waves 200` |
 | Serving lifecycle | `py scripts/serve/serve_check.py` against a running server |
 | Preemption | `GEMMA4_KV_POOL_GIB=0.2 just serve-gemma4 --max-model-len 4096`, then `py scripts/serve/serve_check.py preempt` |
-| Serving speed | `pixi run python scripts/serve/bench_tis.py <label> c1-128-128-n8 c4-128-128-n16` |
+| Serving speed | `py scripts/serve/bench_tis.py <label> c1-128-128-n8 c16-128-128-n64-sampled c1-2048-128-n4 c16-1024-256-n32-sampled` |
 
-All kernel checks, one process each:
-
-    for f in scripts/kernels/*_check.py; do pixi run python "$f" || break; done
-
-Accuracy needs 3 seeds and speed a same-day baseline ([experiments](experiments/README.md)). A numerics-preserving change should leave `compare.py`'s metrics identical.
+Accuracy needs 3 seeds and speed a same-day baseline ([experiments](experiments/README.md)). A change that keeps the numerics leaves `compare.py`'s metrics identical.
 
 ## Profiling
 
@@ -91,14 +85,12 @@ Accuracy needs 3 seeds and speed a same-day baseline ([experiments](experiments/
     pixi run tt-scope report "artifacts/runs/$RUN"                                              # RUN: the capture's folder name
     pixi run python scripts/profile/trace_breakdown.py "artifacts/runs/$RUN" --phase decode1
 
-`trace_breakdown.py` recomputes op time and gaps from device firmware cycles, because tt-scope's op-to-op latency is host time under trace replay ([tt-scope findings](experiments/2026-11-19-tt-scope-findings.md)). Other tools: `scripts/bench/trace_time.py` (blocking trace time), `scripts/profile/memory_report.py` (per-chip DRAM), `scripts/bench/soak.py` (DRAM growth over many traced steps), and server logs with `GEMMA4_TIMING=1` (per-chunk prefill and per-step decode time).
+`trace_breakdown.py` recomputes op time and gaps from device firmware cycles, because tt-scope's op-to-op latency is host time under trace replay ([tt-scope findings](experiments/2026-11-19-tt-scope-findings.md)). Other tools: `scripts/profile/memory_report.py` (per-chip DRAM), `scripts/bench/soak.py` (DRAM growth over many traced steps), server logs with `GEMMA4_TIMING=1` (per-call prefill time), and `kill -USR1` on the engine process, which prints the stacks of its threads.
 
 ## Open work
 
-- **Q4_0 serving.** Needs an expert-major prefill matmul that dequantizes inside, batch 2-4 down kernels, compact step tiles, and DRAM for the steps ([prefill dequantization](experiments/2026-11-21-q4-prefill-dequant.md)).
-- **Stochastic device sampling and async decode.** A device top-k could reduce full-logit readback for sampled batches. Async decode also needs the embedding on the device. See [device sampling](experiments/2026-11-21-device-sampling.md).
-- **Multi-row decode.** 9-15 rows concatenate heads through a permute. More than 16 rows needs the stream kernels to use a tile's bottom faces. The tails (30-40 us each) are latency-bound whatever their core count.
-- **Host overhead.** Input build, readback and sampling run outside the device each step; only async decode removes most of it.
-- **Prefill.** The all-gathers are bound by one Ethernet link, and the gate|up sparse matmul uses a fraction of the cores.
+- **32 users.** The programs support 32-row steps, but the experiment they come from saw an intermittent device stall at 32 rows whose cause is not found ([integration](experiments/2026-11-29-gemma4-integration.md)).
+- **KV pool.** The device embedding and the separate prefill copies of the attention and MLP weights leave 2.0 GiB per chip to the KV cache, against 2.5 before the integration.
+- **Prefill.** The all-reduces are bound by one Ethernet link.
 - **Tool choice upstream.** Drop `tool_parser.py` once vLLM sets the structural tag for gemma4 (vllm-project/vllm#53363).
 - **Quality.** More GPQA questions or seeds before comparing precision choices ([GPQA baseline](experiments/2026-11-21-gpqa-baseline.md)).

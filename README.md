@@ -22,13 +22,12 @@ The first Gemma start converts the checkpoint into a ttnn weight cache under `ca
 
 | Path | What |
 | --- | --- |
-| `src/tt_models/common/` | Model-independent helpers: mesh, compute configs, weight cache, collectives, norms, trace timing |
-| `src/tt_models/models/gemma4/` | Gemma 4: model, layers, MoE, KV cache, vLLM adapter, tool parser, HF reference |
-| `src/tt_models/models/gemma4/kernels/` | Reader, writer and compute kernels of the generic ops |
+| `src/tt_models/common/` | Model-independent helpers: opening the mesh |
+| `src/tt_models/models/gemma4/` | Gemma 4: model, attention, MoE, KV cache, vLLM adapter, tool parser, HF reference |
+| `src/tt_models/models/gemma4/ops/` | The generic-op programs: weight streams, chip exchange, prefetch, heads, sampling; kernels in `ops/kernels/` |
 | `scripts/serve/` | Checks and benchmarks against a running server |
 | `scripts/accuracy/` | Teacher-forced accuracy against the fp32 reference, greedy checks, GPQA |
-| `scripts/bench/` | Standalone decode and prefill timing, soak test |
-| `scripts/kernels/` | Device checks of single kernels against torch or ttnn |
+| `scripts/bench/` | Standalone decode and prefill timing, soak and stall stress tests |
 | `scripts/profile/` | tt-scope workloads and trace breakdowns |
 | `tests/` | pytest: host tests by default, `-m device` for the N300 |
 | `docs/serving.md` | How the backend works, what it supports, how to check a change |
@@ -41,7 +40,7 @@ A new model goes in `src/tt_models/models/<name>/`, with its adapter class added
     just test                      # host tests
     just test -m device            # device tests with random weights
     just check                     # format checks, lint and type check
-    pixi run python scripts/accuracy/greedy_check.py --compare scripts/accuracy/greedy-base.json
+    pixi run python scripts/accuracy/greedy_check.py --steps 100
 
 [docs/serving.md](docs/serving.md) lists which check covers what. Results go to `artifacts/` (not tracked) until they back a decision; then they move into a new doc under [docs/experiments/](docs/experiments/README.md), and README and guides link to it rather than quoting numbers. `AGENTS.md` holds device behaviour seen on this machine but not yet understood.
 

@@ -1,0 +1,68 @@
+[same] concurrent round 0: 'Name the three primary colors of' x64: 64/64 tokens agree
+[same] concurrent round 0: 'Name the three primary colors of' x48: 48/48 tokens agree
+[same] concurrent round 0: 'Name the three primary colors of' x32: 32/32 tokens agree
+[same] concurrent round 0: 'Name the three primary colors of' x16: 16/16 tokens agree
+[same] concurrent round 0: 'Write a short Python function th' x64: 64/64 tokens agree
+[same] concurrent round 0: 'Write a short Python function th' x48: 48/48 tokens agree
+[same] concurrent round 0: 'Write a short Python function th' x32: 32/32 tokens agree
+[same] concurrent round 0: 'Write a short Python function th' x16: 16/16 tokens agree
+[same] concurrent round 0: 'In one sentence, what did the Ap' x64: 64/64 tokens agree
+[same] concurrent round 0: 'In one sentence, what did the Ap' x48: 48/48 tokens agree
+[same] concurrent round 0: 'In one sentence, what did the Ap' x32: 32/32 tokens agree
+[same] concurrent round 0: 'In one sentence, what did the Ap' x16: 16/16 tokens agree
+[same] concurrent round 0: 'Write a haiku about autumn rain.' x64: 64/64 tokens agree
+[same] concurrent round 0: 'Write a haiku about autumn rain.' x48: 48/48 tokens agree
+[same] concurrent round 0: 'Write a haiku about autumn rain.' x32: 32/32 tokens agree
+[same] concurrent round 0: 'Write a haiku about autumn rain.' x16: 16/16 tokens agree
+[same] concurrent round 1: 'Name the three primary colors of' x64: 64/64 tokens agree
+[same] concurrent round 1: 'Name the three primary colors of' x48: 48/48 tokens agree
+[same] concurrent round 1: 'Name the three primary colors of' x32: 32/32 tokens agree
+[same] concurrent round 1: 'Name the three primary colors of' x16: 16/16 tokens agree
+[same] concurrent round 1: 'Write a short Python function th' x64: 64/64 tokens agree
+[same] concurrent round 1: 'Write a short Python function th' x48: 48/48 tokens agree
+[same] concurrent round 1: 'Write a short Python function th' x32: 32/32 tokens agree
+[same] concurrent round 1: 'Write a short Python function th' x16: 16/16 tokens agree
+[same] concurrent round 1: 'In one sentence, what did the Ap' x64: 64/64 tokens agree
+[same] concurrent round 1: 'In one sentence, what did the Ap' x48: 48/48 tokens agree
+[same] concurrent round 1: 'In one sentence, what did the Ap' x32: 32/32 tokens agree
+[same] concurrent round 1: 'In one sentence, what did the Ap' x16: 16/16 tokens agree
+[same] concurrent round 1: 'Write a haiku about autumn rain.' x64: 64/64 tokens agree
+[same] concurrent round 1: 'Write a haiku about autumn rain.' x48: 48/48 tokens agree
+[same] concurrent round 1: 'Write a haiku about autumn rain.' x32: 32/32 tokens agree
+[same] concurrent round 1: 'Write a haiku about autumn rain.' x16: 16/16 tokens agree
+[same] raw tokens, temperature 0, twice: 96/96 tokens agree
+    stream gaps: median 9.7 ms, max 537 ms; the 8192-token request's first token after 3.62 s
+[same] stream while an 8192-token prompt arrives: 128/128 tokens agree
+[same] after a cancelled stream: 64/64 tokens agree
+    turn 2 from the cache: 6656 prompt tokens hit, 0.70 s; fresh: 0 hit, 3.41 s (48 tokens each)
+[same] turn 2 from the prefix cache vs fresh: 48/48 tokens agree
+[same] seeded sampling, twice: 48/48 tokens agree
+[same] seed 100 among 15 others vs alone: 48/48 tokens agree
+[same] seed 101 among 15 others vs alone: 48/48 tokens agree
+[same] seed 102 among 15 others vs alone: 48/48 tokens agree
+[same] seed 103 among 15 others vs alone: 48/48 tokens agree
+[same] seed 104 among 15 others vs alone: 48/48 tokens agree
+[same] seed 105 among 15 others vs alone: 48/48 tokens agree
+[same] seed 106 among 15 others vs alone: 48/48 tokens agree
+[same] seed 107 among 15 others vs alone: 48/48 tokens agree
+[same] seed 108 among 15 others vs alone: 48/48 tokens agree
+[same] seed 109 among 15 others vs alone: 48/48 tokens agree
+[same] seed 110 among 15 others vs alone: 48/48 tokens agree
+[same] seed 111 among 15 others vs alone: 48/48 tokens agree
+[same] seed 112 among 15 others vs alone: 48/48 tokens agree
+[same] seed 113 among 15 others vs alone: 48/48 tokens agree
+[same] seed 114 among 15 others vs alone: 48/48 tokens agree
+[same] seed 115 among 15 others vs alone: 48/48 tokens agree
+[same] greedy 'Name the three primary colors of' next to host-sampled requests: 48/48 tokens agree
+[same] greedy 'Write a short Python function th' next to host-sampled requests: 48/48 tokens agree
+[same] greedy 'In one sentence, what did the Ap' next to host-sampled requests: 48/48 tokens agree
+[same] greedy 'Write a haiku about autumn rain.' next to host-sampled requests: 48/48 tokens agree
+[OK] auto, thinking off: ['get_weather'] (tool_calls)
+[OK] auto, thinking off: "I'm doing well, thank you for asking! How are you doing toda" (stop)
+[OK] required, thinking off: ['get_time'] (tool_calls)
+[OK] named get_time, thinking off: ['get_time'] (stop)
+[OK] auto, thinking on: ['get_weather'] (tool_calls)
+[OK] auto, thinking on: "I'm doing well, thank you for asking! How are you doing toda" (stop)
+[OK] required, thinking on: ['get_time'] (tool_calls)
+[OK] named get_time, thinking on: ['get_time'] (stop)
+PASS
