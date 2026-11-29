@@ -168,6 +168,13 @@ class Gemma4ForCausalLM:
         dims = attention_dims(text)
         block = vllm_config.cache_config.block_size
         cls._check_chunk_grid(vllm_config, dims)
+        extra = vllm_config.additional_config
+        tt = extra.get("tt") if isinstance(extra, dict) else None
+        if isinstance(tt, dict) and tt.get("sample_on_device_mode") == "all":
+            raise ValueError(
+                "Gemma 4 samples on the device in decode only; launch with "
+                '"sample_on_device_mode": "decode_only"'
+            )
         specs: dict[str, KVCacheSpec] = {}
         for i, kind in enumerate(text.layer_types):
             head_dim, heads = dims[kind]
@@ -405,7 +412,15 @@ class Gemma4ForCausalLM:
             return
         self._prefill_warmed = True
         m = self.model
-        lengths = [TILE, *range(PIECE_ROWS, PASS_TOKENS + 1, PIECE_ROWS)]
+        # One real length per padded shape; a length past max_seq_len is refused,
+        # and its shape is warmed by the longest length that pads to it.
+        longest = min(PASS_TOKENS, m.max_seq_len)
+        lengths = sorted(
+            {
+                min(n, longest)
+                for n in [TILE, *range(PIECE_ROWS, PASS_TOKENS + 1, PIECE_ROWS)]
+            }
+        )
         t0 = time.perf_counter()
         for n in lengths:
             try:

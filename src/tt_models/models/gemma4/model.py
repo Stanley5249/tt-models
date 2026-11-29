@@ -303,6 +303,8 @@ class Gemma4TT:
         for `rows` sequences of up to `tokens` positions, and return their page tables
         [groups, rows, width]. The adapter builds `kv` from vLLM's plan instead.
         """
+        # The context is what the cache was sized for; it sets the table width.
+        self.max_seq_len = min(self.max_seq_len, -(-tokens // TILE) * TILE)
         shapes = [layer.attn.shape for layer in self.layers]
         types = self.layer_types[: self.num_layers]
         self.use_kv(
@@ -325,6 +327,17 @@ class Gemma4TT:
             raise RuntimeError("the KV cache is set once per model")
         if kv.grid % PIECE_ROWS:
             raise ValueError(f"a {kv.grid}-token block grid is off the piece grid")
+        # Sliding groups index their tables by absolute position, also after vLLM
+        # frees the blocks behind the window, while vLLM and the paged ops cap a
+        # table at the pool's block count: the pool must hold a table entry for
+        # every position.
+        entries = -(-self.max_seq_len // min(kv.block_sizes))
+        if entries > kv.num_blocks - 1:
+            raise ValueError(
+                f"a KV pool of {kv.num_blocks} blocks cannot address "
+                f"{self.max_seq_len} positions in {min(kv.block_sizes)}-token "
+                "blocks; enlarge GEMMA4_KV_POOL_GIB or lower --max-model-len"
+            )
         self.kv = kv
 
     def require_kv(self) -> KvCache:
@@ -339,7 +352,7 @@ class Gemma4TT:
         """The fixed width of the page tables of a step, so traces can replay."""
         # paged ops need fewer blocks per sequence than blocks in the pool
         kv = self.require_kv()
-        return min(-(-self.max_seq_len // min(kv.block_sizes)), kv.num_blocks - 1)
+        return -(-self.max_seq_len // min(kv.block_sizes))  # use_kv checked the pool
 
     def page_tables(self, rows: int, tokens: int) -> torch.Tensor:
         """Disjoint page tables [groups, rows, width] for scripts and warmup."""
