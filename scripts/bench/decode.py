@@ -39,6 +39,7 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--kind", choices=KINDS, default="greedy")
     ap.add_argument("--layers", type=int, default=None)
+    ap.add_argument("--max-seq-len", type=int, default=32768)
     ap.add_argument("--precision", default="")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path)
@@ -50,6 +51,7 @@ def main() -> int:
         model = Gemma4TT(
             mesh,
             max_batch=rows,
+            max_seq_len=args.max_seq_len,
             num_layers=args.layers,
             precision=Precision.parse(args.precision),
         )
