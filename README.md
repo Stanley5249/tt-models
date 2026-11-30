@@ -42,7 +42,7 @@ A new model goes in `src/tt_models/models/<name>/`, with its adapter class added
     just check                     # format checks, lint and type check
     pixi run python scripts/accuracy/greedy_check.py --steps 100
 
-[docs/serving.md](docs/serving.md) lists which check covers what. Results go to `artifacts/` (not tracked) until they back a decision; then they move into a new doc under [docs/experiments/](docs/experiments/README.md), and README and guides link to it rather than quoting numbers. `AGENTS.md` holds device behaviour seen on this machine but not yet understood.
+Start with the [documentation index](docs/README.md). The [serving guide](docs/serving.md) maps checks to behaviors. Results go to `artifacts/` (not tracked) until they back a decision; then they move into a new doc under [docs/experiments/](docs/experiments/README.md), and README and guides link to it rather than quoting numbers. `AGENTS.md` holds device behaviour seen on this machine but not yet understood.
 
 ## License
 

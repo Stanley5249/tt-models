@@ -1,8 +1,10 @@
 # Experiments
 
-One file per decision, named `YYYY-MM-DD-short-topic.md` after the day the decision was made. Data the doc cites sits in the folder of the same name. Numbers live here and nowhere else: the README and the guides link to these files instead of repeating them, so a new measurement only touches a new doc.
+One file per decision, named `YYYY-MM-DD-short-topic.md` after the day the decision was made. Data the doc cites sits in the folder of the same name. Keep measured results and their conditions in the experiment record. Reports can cite selected results. README and serving docs link to the records.
 
-Template:
+For the integrated Gemma 4 backend, start with [the integration record](2026-11-29-gemma4-integration.md). For the earlier profiling work, start with [the optimization reports](../reports/README.md).
+
+## Record a decision
 
     # Title
 
