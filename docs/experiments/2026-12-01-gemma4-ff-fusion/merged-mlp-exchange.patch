@@ -1,0 +1,990 @@
+diff --git a/src/tt_models/common/mesh.py b/src/tt_models/common/mesh.py
+index db73ca4..9853fe2 100644
+--- a/src/tt_models/common/mesh.py
++++ b/src/tt_models/common/mesh.py
+@@ -15,7 +15,7 @@ _PER_MESH: list[Callable[[], None]] = []
+ # L1 for kernel binaries and arguments, as `worker_l1_size` leaves it under vLLM.
+ # With the default of 69 KB the Gemma 4 decode programs evict each other, and the
+ # device idles while the dispatcher sends them again.
+-KERNEL_CONFIG = 172 * 1024
++KERNEL_CONFIG = 220 * 1024
+ 
+ 
+ def per_mesh_cache[K, V]() -> dict[K, V]:
+diff --git a/src/tt_models/models/gemma4/model.py b/src/tt_models/models/gemma4/model.py
+index 2cc3814..c81a336 100644
+--- a/src/tt_models/models/gemma4/model.py
++++ b/src/tt_models/models/gemma4/model.py
+@@ -31,6 +31,7 @@ from tt_models.models.gemma4.kv_cache import KvCache
+ from tt_models.models.gemma4.moe import FeedForward, FeedForwardOps
+ from tt_models.models.gemma4.ops.dram_linear import linear_blocks
+ from tt_models.models.gemma4.ops.exchange import MAX_TOKENS
++from tt_models.models.gemma4.ops.feed_forward import partial_buffer
+ from tt_models.models.gemma4.ops.lm_head import LmHead, finish_step
+ from tt_models.models.gemma4.ops.norm import fused_norm, gamma_tile_row
+ from tt_models.models.gemma4.ops.placement import Placement
+@@ -121,7 +122,7 @@ class DecoderLayer:
+             x3 = x4
+         return x3
+ 
+-    def decode(self, x, h, rope, kv, page_table, cur_pos):
++    def decode(self, x, h, rope, kv, page_table, cur_pos, partial):
+         """x: residual stream, h: its input norm, as `row_tiles`. Returns both for the next layer.
+ 
+         Every intermediate stays in L1, so a decode trace owns no DRAM scratch that a program
+@@ -137,7 +138,7 @@ class DecoderLayer:
+         h.deallocate(True)
+         x.deallocate(True)
+         out, h_next = ff.decode(
+-            x2, mlp_in, exp_in, router_in, self.g_next, self.scalar, cur_pos
++            x2, mlp_in, exp_in, router_in, self.g_next, self.scalar, cur_pos, partial
+         )
+         x2.deallocate(True)
+         return out, h_next
+@@ -670,6 +671,8 @@ class Decoder:
+ 
+     def _graph(self, kind: str):
+         m, i = self.model, self.inputs
++        # Allocated before the rings, so it lies above every buffer of the layers.
++        partial = partial_buffer(m.place, self.batch)
+         if self.batch <= m.prefetch_batch:
+             m.prefetcher.start(RING_SLOTS if self.batch < 32 else WIDE_RING_SLOTS)
+         x, h = start_step(
+@@ -683,8 +686,9 @@ class Decoder:
+         for layer, kv in zip(m.layers, m.require_kv().layers):
+             rope = ropes[SLIDING if layer.sliding else "full_attention"]
+             table = i[f"pt{kv.group}"]
+-            x, h = layer.decode(x, h, rope, kv, table, i["positions"])
++            x, h = layer.decode(x, h, rope, kv, table, i["positions"], partial)
+         x.deallocate(True)
++        partial.deallocate(True)
+         m.prefetcher.stop()
+         if kind == LOGITS:
+             best = m.lm_head(h, m.lm_head_stream, self.logits)
+diff --git a/src/tt_models/models/gemma4/moe.py b/src/tt_models/models/gemma4/moe.py
+index 07f3418..05dad92 100644
+--- a/src/tt_models/models/gemma4/moe.py
++++ b/src/tt_models/models/gemma4/moe.py
+@@ -34,7 +34,7 @@ from tt_models.models.gemma4.ops.norm import gamma_tile_row
+ from tt_models.models.gemma4.ops.placement import Placement
+ from tt_models.models.gemma4.ops.routed_experts import routed_experts
+ from tt_models.models.gemma4.ops.router import PARTS, DecodeRouter, route, router_shards
+-from tt_models.models.gemma4.ops.tail import EXPERTS, MLP, Tail
++from tt_models.models.gemma4.ops.tail import EXPERTS_MLP, Tail
+ 
+ 
+ class FeedForwardOps:
+@@ -273,11 +273,14 @@ class FeedForward:
+         s.deallocate(True)
+         return out
+ 
+-    def decode(self, residual, mlp_in, exp_in, router_in, g_next, scalar, cur_pos):
++    def decode(
++        self, residual, mlp_in, exp_in, router_in, g_next, scalar, cur_pos, partial
++    ):
+         """Decode block; its programs include the exchange between the chips and the norms.
+ 
+         residual and the three normed inputs: `row_tiles` tensors in L1; the inputs are freed.
+-        Returns (the new residual stream, its norm with weight g_next).
++        Returns (the new residual stream, its norm with weight g_next). partial: a `partial_buffer` of
++        the step, which carries the MLP's partial to the experts' program.
+         """
+         ops = self.ops
+         fetch = self.fetch if self.fetch[0].ring is not None else None
+@@ -285,14 +288,16 @@ class FeedForward:
+             router_in, self.router_shards, self.per_expert_scale, cur_pos, self.top_k
+         )
+         routing = router.out
+-        (mlp,) = ops.mlp(
++        # The MLP leaves its partial on its down workers; the experts' program exchanges both partials
++        # at once and normalizes the MLP's output in its first norm round.
++        mlp = ops.mlp(
+             mlp_in,
+             None,
+             self.mlp_gu,
+             self.mlp_d,
+-            tail=Tail(MLP, self.eps, [self.g_post_ff1]),
+             router=router,
+             fetch=fetch,
++            partial_out=partial,
+         )
+         mlp_in.deallocate(True)
+         router_in.deallocate(True)
+@@ -302,14 +307,15 @@ class FeedForward:
+             self.exp_gu,
+             self.exp_d,
+             tail=Tail(
+-                EXPERTS,
++                EXPERTS_MLP,
+                 self.eps,
+-                [self.g_post_ff2, self.g_post_ff, g_next],
+-                [mlp, residual],
++                [self.g_post_ff1, self.g_post_ff2, self.g_post_ff, g_next],
++                [residual],
+                 scalar,
+             ),
+             claim=fetch and fetch[0],
++            mlp_partial=mlp,
+         )
+-        for t in (exp_in, routing, mlp):
++        for t in (exp_in, routing):
+             t.deallocate(True)
+         return out
+diff --git a/src/tt_models/models/gemma4/ops/exchange.py b/src/tt_models/models/gemma4/ops/exchange.py
+index b61cf4f..3a3639b 100644
+--- a/src/tt_models/models/gemma4/ops/exchange.py
++++ b/src/tt_models/models/gemma4/ops/exchange.py
+@@ -16,34 +16,38 @@ SEM_GATHER, SEM_REMOTE = 6, 7
+ class Exchange:
+     """Adds the exchange buffers, semaphores and gateway kernels to a program of `place`."""
+ 
+-    def __init__(self, place, workers: int, cols: int, rows: int):
++    def __init__(self, place, workers: int, cols: int, rows: int, phases: int = 1):
++        """phases: the partial travels in this many parts of `cols` tiles each (kernels/exchange.hpp)."""
+         assert place.mesh.get_num_devices() == 2
+         assert rows <= MAX_TOKENS
+         self.place = place
+         self.workers = workers
+         self.cols = cols
+         self.rows = rows
+-        self.bytes = workers * rows * cols * 32 * 4
++        self.phases = phases
++        self.bytes = workers * rows * cols * 32 * 4  # of one phase
+         self.direct = rows >= DIRECT_ROWS
+ 
+     def defines(self) -> list:
+         """For the kernels of the workers."""
+         packets = -(-self.bytes // self.workers // PACKET)
+-        return [("EXCHANGE_DIRECT", str(packets))] if self.direct else []
++        if self.direct:
++            return [("EXCHANGE_DIRECT", str(packets))]
++        return [("EXCHANGE_WORKERS", str(self.workers))]
+ 
+     def buffers(self) -> list:
+         e = self.place.everywhere
++        tiles = self.phases * self.cols
++        parts = [
++            cb(CB_PART, tiles, ttnn.float32, e, rows=self.rows),
++            cb(CB_REMOTE, tiles, ttnn.float32, e, rows=self.rows),
++        ]
+         if self.direct:
+-            return [
+-                cb(CB_PART, self.cols, ttnn.float32, e, rows=self.rows),
+-                cb(CB_REMOTE, self.cols, ttnn.float32, e, rows=self.rows),
+-                cb(CB_TX, 1, ttnn.uint32, e, 2 * PACKET),
+-            ]
+-        return [
+-            cb(CB_PART, self.cols, ttnn.float32, e, rows=self.rows),
+-            cb(CB_REMOTE, self.cols, ttnn.float32, e, rows=self.rows),
+-            cb(CB_TX, 1, ttnn.uint32, e, self.bytes),
+-            cb(CB_RX, 1, ttnn.uint32, e, self.bytes),
++            return parts + [cb(CB_TX, 1, ttnn.uint32, e, 2 * PACKET)]
++        size = self.phases * self.bytes
++        return parts + [
++            cb(CB_TX, 1, ttnn.uint32, e, size),
++            cb(CB_RX, 1, ttnn.uint32, e, size),
+         ]
+ 
+     def semaphores(self) -> list:
+@@ -65,7 +69,7 @@ class Exchange:
+         ready = ttnn.get_global_semaphore_address(place.ready)
+         count = ttnn.get_global_semaphore_address(place.count)
+         workers = [place.noc(c) for _, _, c in place.chips[chip][0][: self.workers]]
+-        ct = [self.workers, self.bytes, PACKET]
++        ct = [self.workers, self.bytes, PACKET, self.phases]
+         # The second Ethernet link carries the dispatch traffic of the remote chip.
+         link = ttnn.setup_fabric_connection(
+             src_fabric_node_id=place.nodes[chip],
+@@ -79,7 +83,15 @@ class Exchange:
+             others = [c for _, _, c in place.chips[1 - chip][0][: self.workers]]
+             return [
+                 direct_gateway(
+-                    place, link, chip, cores, others, self.bytes, CB_PART, CB_REMOTE
++                    place,
++                    link,
++                    chip,
++                    cores,
++                    others,
++                    self.bytes,
++                    CB_PART,
++                    CB_REMOTE,
++                    self.phases,
+                 )
+             ]
+         return [
+@@ -100,7 +112,7 @@ class Exchange:
+         ]
+ 
+ 
+-def direct_gateway(place, link, chip, cores, others, size, src_cb, dst_cb):
++def direct_gateway(place, link, chip, cores, others, size, src_cb, dst_cb, phases=1):
+     """Gateway kernel that sends the start of buffer `src_cb` of every core to the start of buffer
+     `dst_cb` of the counterpart in `others` on the other chip, `size` bytes of all cores together.
+     `link`: the fabric connection that the program set up for the gateway."""
+@@ -115,6 +127,6 @@ def direct_gateway(place, link, chip, cores, others, size, src_cb, dst_cb):
+         "gateway_direct.cpp",
+         core_set([gate]),
+         ttnn.WriterConfigDescriptor(),
+-        [len(cores), size, PACKET, src_cb, dst_cb],
++        [len(cores), size, PACKET, src_cb, dst_cb, phases],
+         {gate: args + list(link)},
+     )
+diff --git a/src/tt_models/models/gemma4/ops/feed_forward.py b/src/tt_models/models/gemma4/ops/feed_forward.py
+index 006564e..2634222 100644
+--- a/src/tt_models/models/gemma4/ops/feed_forward.py
++++ b/src/tt_models/models/gemma4/ops/feed_forward.py
+@@ -88,9 +88,24 @@ def down_blocks(down: torch.Tensor, tp: int, stride: int) -> torch.Tensor:
+     return torch.stack(chips)
+ 
+ 
++def partial_buffer(place, rows: int) -> ttnn.Tensor:
++    """L1 buffer with one page per L1 bank, so every core holds one at the same address: DOWN_COLS
++    fp32 tiles of `rows` rows."""
++    width = DOWN_COLS * TILE * rows
++    grid = place.mesh.compute_with_storage_grid_size()  # a bank per worker core
++    return ttnn.allocate_tensor_on_device(
++        ttnn.Shape([1, 1, grid.x * grid.y, width]),
++        ttnn.float32,
++        ttnn.ROW_MAJOR_LAYOUT,
++        place.mesh,
++        ttnn.L1_MEMORY_CONFIG,
++    )
++
++
+ class FeedForwardOp:
+     CB_X, CB_GU, CB_RW, CB_CTL, CB_H, CB_HM, CB_D, CB_ACC, CB_ROUTE, CB_LIST = range(10)
+     CB_OUT = 16
++    CB_YM, CB_MLP = 28, 29  # with an MLP partial (kernels/tail.hpp, ff_common.hpp)
+     SEM_X, SEM_CNT, SEM_H, SEM_ACK = range(4)
+ 
+     def __init__(
+@@ -131,6 +146,8 @@ class FeedForwardOp:
+         fetch=None,
+         claim=None,
+         memory_config=ttnn.L1_MEMORY_CONFIG,
++        partial_out=None,
++        mlp_partial=None,
+     ):
+         """x [1, 1, T, H] bf16 TILE (T <= 64), or with a tail a `row_tiles` tensor. routing [1, 1,
+         >= T, E] bf16 ROW_MAJOR (zeros where not selected) or None; `first` is the routing row
+@@ -140,8 +157,15 @@ class FeedForwardOp:
+         both chips are added and the list of the tail's outputs is returned. A `DecodeRouter` runs
+         next to the program, on idle cores. fetch: (prefetcher, item of gate_up, item of down).
+         claim: the `Prefetcher` that must not read while the workers do.
++        partial_out: a `partial_buffer`; without a tail, every down worker leaves its fp32 partial in
++        its own shard of it, and the program returns it. mlp_partial: such a buffer from the MLP's
++        program on the same workers; the program exchanges it with its own partial, and an
++        EXPERTS_MLP tail normalizes it.
+         """
+-        if tail is not None:
++        if partial_out is not None:
++            assert tail is None
++            outs = [partial_out]
++        elif tail is not None:
+             outs = tail.allocate(self.place, self.h_t, tile_rows(x))
+         else:
+             outs = [
+@@ -156,6 +180,7 @@ class FeedForwardOp:
+         io = [x, gate_up, down] + (tail.io() if tail else [])
+         io += router.io() + [router.out] if router else []
+         io += [fetch[0].ring] if fetch else []
++        io += [mlp_partial] if mlp_partial is not None else []
+         io += outs
+         if self.routed:
+             io.insert(1, routing)
+@@ -175,6 +200,8 @@ class FeedForwardOp:
+                 workers,
+                 hub,
+                 first,
++                partial_out is not None,
++                mlp_partial,
+             ),
+         )
+         return outs if tail else outs[0]
+@@ -194,11 +221,13 @@ class FeedForwardOp:
+         workers,
+         hub_core,
+         first,
++        partial_out=False,
++        mlp_partial=None,
+     ):
+         out, exchange = outs[0], tail is not None
+         # `rows` tile rows of `height` tokens
+         height = tile_rows(x)
+-        tokens = height if exchange else x.shape[2]
++        tokens = height if exchange or partial_out else x.shape[2]
+         rows = -(-tokens // height)
+         place = self.place
+         # Every buffer exists on every core at the same address, so multicasts may cover the grid.
+@@ -235,7 +264,8 @@ class FeedForwardOp:
+         gate = [0, 0]
+         ex = None
+         if exchange:
+-            ex = Exchange(place, self.down_workers, DOWN_COLS, height)
++            phases = 2 if mlp_partial is not None else 1
++            ex = Exchange(place, self.down_workers, DOWN_COLS, height, phases)
+             cbs += ex.buffers()
+             sems += ex.semaphores()
+             gate = ex.gateway_args(chip)
+@@ -251,12 +281,22 @@ class FeedForwardOp:
+             defines.append(("PREFETCHED", "1"))
+         if claim:
+             defines.append(("CLAIM_DRAM", "1"))
++        if partial_out:
++            defines.append(("PARTIAL_OUT", "0"))  # the writer's output address argument
+         tail_ct, tail_rt = [], []
+         if tail is not None:
+             cbs = tail.buffers(place, self.down_workers, DOWN_COLS, height) + cbs
+             sems += tail.semaphores(place)
+             defines += tail.defines()
+             tail_ct, tail_rt = tail.accessors(out), tail.writer_args(outs)
++        if mlp_partial is not None:
++            assert exchange
++            defines.append(("MLP_PARTIAL", str(4 + len(tail_rt))))
++            tail_rt = tail_rt + [mlp_partial.buffer_address()]
++            cbs += [
++                cb(self.CB_MLP, DOWN_COLS, ttnn.float32, everywhere, rows=height),
++                cb(self.CB_YM, DOWN_COLS, ttnn.float32, everywhere, rows=height),
++            ]
+         if router is not None:
+             cbs += router.buffers(place, chip)
+             sems += router.semaphores(place)
+diff --git a/src/tt_models/models/gemma4/ops/kernels/exchange.hpp b/src/tt_models/models/gemma4/ops/kernels/exchange.hpp
+index 400b71f..2606460 100644
+--- a/src/tt_models/models/gemma4/ops/kernels/exchange.hpp
++++ b/src/tt_models/models/gemma4/ops/kernels/exchange.hpp
+@@ -19,34 +19,51 @@ constexpr uint32_t CB_RX = 13;      // gateway: partials that arrived
+ constexpr uint32_t SEM_GATHER = 6;  // gateway: workers whose partial has arrived
+ constexpr uint32_t SEM_REMOTE = 7;  // worker: the counterpart's partial has arrived
+ 
++#ifndef EXCHANGE_WORKERS
++#define EXCHANGE_WORKERS 0  // only phases after the first need it
++#endif
++
+ #if !defined(UCK_CHLKC_UNPACK) && !defined(UCK_CHLKC_MATH) && !defined(UCK_CHLKC_PACK)
+-// Worker q: waits for the partial in CB_PART, swaps it with the counterpart on the other chip, and
+-// publishes the counterpart's partial in CB_REMOTE.
+-FORCE_INLINE void exchange_partials(uint32_t q, uint32_t cols, uint32_t gate_x, uint32_t gate_y) {
++// An exchange can run in phases: phase p carries the next `cols` tiles of CB_PART and lands in the next `cols`
++// tiles of CB_REMOTE, so a partial that is ready early can travel while the program still works.
++
++// Worker q: hands phase p of its partial, the next `cols` tiles of CB_PART, to the gateway.
++FORCE_INLINE void send_partial(uint32_t q, uint32_t cols, uint32_t p, uint32_t gate_x, uint32_t gate_y) {
+     const uint32_t bytes = cols * F32_TILE;
+-    cb_reserve_back(CB_REMOTE, cols);
+-    cb_wait_front(CB_PART, cols);
+-#ifdef EXCHANGE_DIRECT
+-    // the gateway reads the partial from here, at the same address on every core
++    cb_wait_front(CB_PART, (p + 1) * cols);
++#ifndef EXCHANGE_DIRECT
++    // the gateway buffer holds the partials of all workers, phase by phase
++    const uint32_t tx = get_write_ptr(CB_TX) + (p * EXCHANGE_WORKERS + q) * bytes;  // the same address on every core
++    noc_async_write(get_read_ptr(CB_PART) + p * bytes, get_noc_addr(gate_x, gate_y, tx), bytes);
++    noc_async_write_barrier();
++#endif
++    // with EXCHANGE_DIRECT the gateway reads the partial from here, at the same address on every core
+     noc_semaphore_inc(get_noc_addr(gate_x, gate_y, get_semaphore(SEM_GATHER)), 1);
+     noc_async_atomic_barrier();
++}
++
++// Waits for phase p of the counterpart's partial and publishes its `cols` tiles in CB_REMOTE; the last phase
++// frees CB_PART.
++FORCE_INLINE void receive_partial(uint32_t cols, uint32_t p, uint32_t phases) {
++    cb_reserve_back(CB_REMOTE, cols);
+     volatile tt_l1_ptr uint32_t* received =
+         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_REMOTE));
+-    noc_semaphore_wait(received, EXCHANGE_DIRECT);
+-    noc_semaphore_set(received, 0);
+-    cb_pop_front(CB_PART, cols);
+-    cb_push_back(CB_REMOTE, cols);
+-    return;
++#ifdef EXCHANGE_DIRECT
++    noc_semaphore_wait_min(received, (p + 1) * EXCHANGE_DIRECT);
++#else
++    noc_semaphore_wait_min(received, p + 1);
+ #endif
+-    const uint32_t tx = get_write_ptr(CB_TX);  // the same address on every core
+-    noc_async_write(get_read_ptr(CB_PART), get_noc_addr(gate_x, gate_y, tx + q * bytes), bytes);
+-    noc_async_write_barrier();
+-    noc_semaphore_inc(get_noc_addr(gate_x, gate_y, get_semaphore(SEM_GATHER)), 1);
+-    cb_pop_front(CB_PART, cols);
+-    volatile tt_l1_ptr uint32_t* arrived =
+-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_REMOTE));
+-    noc_semaphore_wait(arrived, 1);
+-    noc_semaphore_set(arrived, 0);
++    if (p + 1 == phases) {
++        noc_semaphore_set(received, 0);
++        cb_pop_front(CB_PART, phases * cols);
++    }
+     cb_push_back(CB_REMOTE, cols);
+ }
++
++// Worker q: waits for the partial in CB_PART, swaps it with the counterpart on the other chip, and
++// publishes the counterpart's partial in CB_REMOTE.
++FORCE_INLINE void exchange_partials(uint32_t q, uint32_t cols, uint32_t gate_x, uint32_t gate_y) {
++    send_partial(q, cols, 0, gate_x, gate_y);
++    receive_partial(cols, 0, 1);
++}
+ #endif
+diff --git a/src/tt_models/models/gemma4/ops/kernels/ff_common.hpp b/src/tt_models/models/gemma4/ops/kernels/ff_common.hpp
+index e4fba5c..d81d2bc 100644
+--- a/src/tt_models/models/gemma4/ops/kernels/ff_common.hpp
++++ b/src/tt_models/models/gemma4/ops/kernels/ff_common.hpp
+@@ -14,6 +14,7 @@ constexpr uint32_t CB_ACC = 7;    // [ROWS, DC] fp32 running output
+ constexpr uint32_t CB_ROUTE = 8;  // [TOKENS, E] dense bf16 routing weights
+ constexpr uint32_t CB_LIST = 9;   // reader to writer: the number of selected experts, then their ids
+ constexpr uint32_t CB_OUT = 16;
++constexpr uint32_t CB_MLP = 29;  // MLP_PARTIAL: this chip's fp32 MLP partial of the worker's columns
+ 
+ constexpr uint32_t SEM_X = 0;    // workers: x has arrived
+ constexpr uint32_t SEM_CNT = 1;  // hub: h units received
+diff --git a/src/tt_models/models/gemma4/ops/kernels/ff_compute.cpp b/src/tt_models/models/gemma4/ops/kernels/ff_compute.cpp
+index f7fc992..4fbbebb 100644
+--- a/src/tt_models/models/gemma4/ops/kernels/ff_compute.cpp
++++ b/src/tt_models/models/gemma4/ops/kernels/ff_compute.cpp
+@@ -26,6 +26,11 @@ void kernel_main() {
+     const bool down_worker = get_arg_val<uint32_t>(0) != 0;
+     const uint32_t scalar_bits = get_arg_val<uint32_t>(1);
+     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_X, CB_GU, CB_H);
++#ifdef MLP_PARTIAL
++    if (down_worker) {
++        publish_partial(CB_MLP, DC);  // phase 0 of the exchange
++    }
++#endif
+     cb_wait_front(CB_X, ROWS * H_T);
+     if constexpr (PREFETCH) {
+         UNPACK((get_local_cb_interface(CB_GU).fifo_rd_ptr +=
+@@ -141,10 +146,16 @@ void kernel_main() {
+         }
+         if constexpr (EXCHANGE) {
+             publish_partial(CB_ACC, DC);
++#ifdef MLP_PARTIAL
++            add_remote(CB_MLP, CB_YM, DC);  // CB_REMOTE holds the MLP's phase first
++#endif
+             add_remote(CB_ACC, ROUNDS > 0 ? CB_Y : CB_OUT, DC);
+             norm_rounds(CB_OUT, DC, scalar_bits);
+             return;
+         }
++#ifdef PARTIAL_OUT
++        return;  // the writer keeps CB_ACC for the program that exchanges it
++#endif
+         cb_wait_front(CB_ACC, ROWS * DC);
+         reconfig_full_operand_srca(CB_ACC);
+         copy_init(CB_ACC);
+diff --git a/src/tt_models/models/gemma4/ops/kernels/ff_writer.cpp b/src/tt_models/models/gemma4/ops/kernels/ff_writer.cpp
+index 5502b29..9aaefea 100644
+--- a/src/tt_models/models/gemma4/ops/kernels/ff_writer.cpp
++++ b/src/tt_models/models/gemma4/ops/kernels/ff_writer.cpp
+@@ -26,6 +26,16 @@ void kernel_main() {
+     if (q < DOWN_WORKERS) {
+         tail.load();
+     }
++#endif
++#ifdef MLP_PARTIAL
++    if (q < DOWN_WORKERS) {  // the MLP program left this core's partial in its own L1
++        cb_reserve_back(CB_MLP, ROWS * DC);
++        noc_async_read(get_noc_addr(get_arg_val<uint32_t>(MLP_PARTIAL)), get_write_ptr(CB_MLP), ROWS * DC * F32_TILE);
++        noc_async_read_barrier();
++        cb_push_back(CB_MLP, ROWS * DC);
++        // the compute kernel copies it into CB_PART first; it travels while the experts run
++        send_partial(q, DC, 0, GATE_X, GATE_Y);
++    }
+ #endif
+     cb_reserve_back(CB_X, ROWS * H_T);
+     noc_semaphore_wait(x_ready, 1);
+@@ -67,10 +77,22 @@ void kernel_main() {
+     noc_semaphore_set(h_ready, 0);
+     if (q < DOWN_WORKERS) {
+         if constexpr (EXCHANGE) {
++#ifdef MLP_PARTIAL
++            send_partial(q, DC, 1, GATE_X, GATE_Y);
++            receive_partial(DC, 0, 2);  // the MLP's
++            receive_partial(DC, 1, 2);  // the experts'
++#else
+             exchange_partials(q, DC, GATE_X, GATE_Y);
++#endif
+         }
+ #if TAIL > 0
+         tail.run(HUB_X, HUB_Y, CB_OUT);
++#elif defined(PARTIAL_OUT)
++        // fp32 partial into this core's shard of the output, for the next program on the same core
++        cb_wait_front(CB_ACC, ROWS * DC);
++        noc_async_write(get_read_ptr(CB_ACC), get_noc_addr(get_arg_val<uint32_t>(PARTIAL_OUT)), ROWS * DC * F32_TILE);
++        noc_async_write_barrier();
++        cb_pop_front(CB_ACC, ROWS * DC);
+ #else
+         const auto s_out = TensorAccessor(out_args, out_addr, TB);
+         cb_wait_front(CB_OUT, ROWS * DC);
+diff --git a/src/tt_models/models/gemma4/ops/kernels/gateway_direct.cpp b/src/tt_models/models/gemma4/ops/kernels/gateway_direct.cpp
+index 6e228b9..fa217b8 100644
+--- a/src/tt_models/models/gemma4/ops/kernels/gateway_direct.cpp
++++ b/src/tt_models/models/gemma4/ops/kernels/gateway_direct.cpp
+@@ -13,6 +13,7 @@ constexpr uint32_t BYTES = get_compile_time_arg_val(1);   // of all workers
+ constexpr uint32_t PACKET = get_compile_time_arg_val(2);  // payload bytes per packet
+ constexpr uint32_t SRC_CB = get_compile_time_arg_val(3);
+ constexpr uint32_t DST_CB = get_compile_time_arg_val(4);
++constexpr uint32_t PHASES = get_compile_time_arg_val(5);  // BYTES travel in each
+ constexpr uint32_t CHUNK = BYTES / WORKERS;
+ 
+ void kernel_main() {
+@@ -37,13 +38,13 @@ void kernel_main() {
+     noc_semaphore_set(ready, 0);
+     volatile tt_l1_ptr uint32_t* gathered =
+         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GATHER));
+-    noc_semaphore_wait(gathered, WORKERS);
+-    noc_semaphore_set(gathered, 0);
++    uint32_t slot = 0;  // of the staging buffers, alternating across the phases
++    for (uint32_t p = 0; p < PHASES; ++p) {
++    noc_semaphore_wait_min(gathered, (p + 1) * WORKERS);
+ 
+     // every buffer is at the same address on every core of both chips
+-    const uint32_t part = get_write_ptr(SRC_CB), remote = get_write_ptr(DST_CB);
++    const uint32_t part = get_write_ptr(SRC_CB) + p * CHUNK, remote = get_write_ptr(DST_CB) + p * CHUNK;
+     const uint32_t stage = get_write_ptr(CB_TX), sem = get_semaphore(SEM_REMOTE);
+-    uint32_t slot = 0;
+     for (uint32_t q = 0; q < WORKERS; ++q) {
+         const uint32_t here = get_arg_val<uint32_t>(2 + q), there = get_arg_val<uint32_t>(2 + WORKERS + q);
+         for (uint32_t at = 0; at < CHUNK; at += PACKET) {
+@@ -65,6 +66,8 @@ void kernel_main() {
+             noc_async_writes_flushed();
+         }
+     }
++    }
++    noc_semaphore_set(gathered, 0);
+     link.close();
+     noc_async_full_barrier();
+ }
+diff --git a/src/tt_models/models/gemma4/ops/kernels/gateway_rx.cpp b/src/tt_models/models/gemma4/ops/kernels/gateway_rx.cpp
+index 5a833f8..a526ed9 100644
+--- a/src/tt_models/models/gemma4/ops/kernels/gateway_rx.cpp
++++ b/src/tt_models/models/gemma4/ops/kernels/gateway_rx.cpp
+@@ -5,15 +5,16 @@
+ constexpr uint32_t WORKERS = get_compile_time_arg_val(0);
+ constexpr uint32_t BYTES = get_compile_time_arg_val(1);
+ constexpr uint32_t PACKET = get_compile_time_arg_val(2);
++constexpr uint32_t PHASES = get_compile_time_arg_val(3);  // BYTES arrive in each
+ 
+ void kernel_main() {
+     const uint32_t count_addr = get_arg_val<uint32_t>(0);
+     constexpr uint32_t packets = (BYTES + PACKET - 1) / PACKET;
+     constexpr uint32_t chunk = BYTES / WORKERS;
+     volatile tt_l1_ptr uint32_t* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(count_addr);
+-    noc_semaphore_wait(count, packets);
+-    noc_semaphore_set(count, 0);
+-    const uint32_t rx = get_write_ptr(CB_RX), remote = get_write_ptr(CB_REMOTE);
++    for (uint32_t p = 0; p < PHASES; ++p) {
++    noc_semaphore_wait_min(count, (p + 1) * packets);
++    const uint32_t rx = get_write_ptr(CB_RX) + p * BYTES, remote = get_write_ptr(CB_REMOTE) + p * chunk;
+     for (uint32_t q = 0; q < WORKERS; ++q) {
+         noc_async_write(
+             rx + q * chunk, get_noc_addr(get_arg_val<uint32_t>(1 + 2 * q), get_arg_val<uint32_t>(2 + 2 * q), remote), chunk);
+@@ -24,4 +25,6 @@ void kernel_main() {
+         noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(1 + 2 * q), get_arg_val<uint32_t>(2 + 2 * q), sem), 1);
+     }
+     noc_async_atomic_barrier();
++    }
++    noc_semaphore_set(count, 0);
+ }
+diff --git a/src/tt_models/models/gemma4/ops/kernels/gateway_tx.cpp b/src/tt_models/models/gemma4/ops/kernels/gateway_tx.cpp
+index 441ea59..51c2073 100644
+--- a/src/tt_models/models/gemma4/ops/kernels/gateway_tx.cpp
++++ b/src/tt_models/models/gemma4/ops/kernels/gateway_tx.cpp
+@@ -9,6 +9,7 @@
+ constexpr uint32_t WORKERS = get_compile_time_arg_val(0);
+ constexpr uint32_t BYTES = get_compile_time_arg_val(1);   // of all workers
+ constexpr uint32_t PACKET = get_compile_time_arg_val(2);  // payload bytes per packet
++constexpr uint32_t PHASES = get_compile_time_arg_val(3);  // BYTES travel in each
+ 
+ void kernel_main() {
+     const uint32_t ready_addr = get_arg_val<uint32_t>(0);
+@@ -31,13 +32,14 @@ void kernel_main() {
+ 
+     volatile tt_l1_ptr uint32_t* gathered =
+         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GATHER));
+-    noc_semaphore_wait(gathered, WORKERS);
+-    noc_semaphore_set(gathered, 0);
+     volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
+-    noc_semaphore_wait(ready, 1);
+-    noc_semaphore_set(ready, 0);
+-
+-    const uint32_t tx = get_write_ptr(CB_TX), rx = get_write_ptr(CB_RX);
++    for (uint32_t p = 0; p < PHASES; ++p) {
++    noc_semaphore_wait_min(gathered, (p + 1) * WORKERS);
++    if (p == 0) {
++        noc_semaphore_wait(ready, 1);
++        noc_semaphore_set(ready, 0);
++    }
++    const uint32_t tx = get_write_ptr(CB_TX) + p * BYTES, rx = get_write_ptr(CB_RX) + p * BYTES;
+     for (uint32_t at = 0; at < BYTES; at += PACKET) {
+         const uint32_t size = BYTES - at < PACKET ? BYTES - at : PACKET;
+         header->to_noc_fused_unicast_write_atomic_inc(
+@@ -51,6 +53,8 @@ void kernel_main() {
+         link.send_payload_without_header_non_blocking_from_address(tx + at, size);
+         link.send_payload_flush_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
+     }
++    }
++    noc_semaphore_set(gathered, 0);
+     link.close();
+     noc_async_full_barrier();
+ }
+diff --git a/src/tt_models/models/gemma4/ops/kernels/tail.hpp b/src/tt_models/models/gemma4/ops/kernels/tail.hpp
+index 00f120a..577cde9 100644
+--- a/src/tt_models/models/gemma4/ops/kernels/tail.hpp
++++ b/src/tt_models/models/gemma4/ops/kernels/tail.hpp
+@@ -11,6 +11,8 @@
+ //   2 MLP        norm(y) g0
+ //   4 start      norm(y) g0
+ //   3 experts    t = norm(y) g0 + mlp;  z = (residual + norm(t) g1) * scalar;  norm(z) g2
++//   5 experts with the MLP partial: as 3, with mlp = norm(y_mlp) gm computed in the first round, whose
++//                two sums travel together (DUAL); gammas gm, g0, g1, g2
+ #pragma once
+ #include <cstdint>
+ #include "exchange.hpp"
+@@ -25,6 +27,12 @@ constexpr uint32_t CB_SQIN = 21;  // hub: one CB_SQ tile per worker
+ constexpr uint32_t CB_SUM = 22;   // hub
+ constexpr uint32_t CB_ONES = 23;    // hub: 32-row tile with ones in column 0, which sums a row by matmul
+ constexpr uint32_t CB_INVOUT = 24;  // hub
++constexpr uint32_t CB_SQ2 = 25;      // worker, DUAL: sum of squares of the MLP output
++constexpr uint32_t CB_INV2 = 26;     // worker, DUAL: its inverse RMS
++constexpr uint32_t CB_M = 27;        // worker, DUAL: bf16 norm(y_mlp) gm, the residual of round 0
++constexpr uint32_t CB_YM = 28;       // worker, DUAL: fp32 y_mlp
++constexpr uint32_t CB_SQIN2 = 30;    // hub, DUAL
++constexpr uint32_t CB_INVOUT2 = 31;  // hub, DUAL
+ constexpr uint32_t SEM_SQ = 8;   // hub: workers whose sums have arrived
+ constexpr uint32_t SEM_INV = 9;  // workers: rounds whose inverse has arrived
+ 
+@@ -51,6 +59,11 @@ constexpr Round ROUND[ROUNDS] = {{1, 1, false, false, true, false}};
+ constexpr uint32_t ROUNDS = 3;
+ constexpr Round ROUND[ROUNDS] = {
+     {1, 1, true, false, false, true}, {1, 1, true, true, true, true}, {1, 1, false, false, true, false}};
++#elif TAIL == 5
++constexpr uint32_t ROUNDS = 3;
++constexpr Round ROUND[ROUNDS] = {
++    {1, 1, true, false, false, true}, {1, 1, true, true, true, true}, {1, 1, false, false, true, false}};
++#define TAIL_DUAL 1
+ #elif TAIL == 4
+ constexpr uint32_t ROUNDS = 1;
+ constexpr Round ROUND[ROUNDS] = {{1, 1, false, false, true, false}};
+@@ -59,8 +72,14 @@ constexpr uint32_t ROUNDS = 0;
+ constexpr Round ROUND[1] = {{0, 0, false, false, false, false}};
+ #endif
+ 
++#ifdef TAIL_DUAL
++constexpr bool DUAL = true;  // round 0 also normalizes y_mlp, whose output is that round's residual
++#else
++constexpr bool DUAL = false;
++#endif
++
+ constexpr uint32_t tail_gammas() {
+-    uint32_t n = 0;
++    uint32_t n = DUAL ? 1 : 0;
+     for (uint32_t r = 0; r < ROUNDS; ++r) {
+         n += ROUND[r].gammas;
+     }
+@@ -71,7 +90,7 @@ constexpr uint32_t tail_residuals() {
+     for (uint32_t r = 0; r < ROUNDS; ++r) {
+         n += ROUND[r].residual;
+     }
+-    return n;
++    return DUAL ? n - 1 : n;
+ }
+ constexpr uint32_t tail_outputs() {
+     uint32_t n = 0;
+@@ -146,7 +165,14 @@ struct TailWriter {
+             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_INV));
+         uint32_t out = arg + ng + nr;
+         for (uint32_t r = 0; r < ROUNDS; ++r) {
++            const bool dual = DUAL && r == 0;
+             cb_reserve_back(CB_INV, 1);
++            if (dual) {
++                cb_reserve_back(CB_INV2, 1);
++                cb_wait_front(CB_SQ2, 1);
++                noc_async_write(
++                    get_read_ptr(CB_SQ2), get_noc_addr(hub_x, hub_y, get_write_ptr(CB_SQIN2) + q * F32_TILE), F32_TILE);
++            }
+             cb_wait_front(CB_SQ, 1);
+             const uint32_t src = get_read_ptr(CB_SQ);
+             const uint32_t slot = sqin + q * F32_TILE;
+@@ -154,8 +180,14 @@ struct TailWriter {
+             noc_async_write_barrier();
+             noc_semaphore_inc(hub_sem, 1);
+             cb_pop_front(CB_SQ, 1);
++            if (dual) {
++                cb_pop_front(CB_SQ2, 1);
++            }
+             noc_semaphore_wait_min(inv_ready, r + 1);
+             cb_push_back(CB_INV, 1);
++            if (dual) {
++                cb_push_back(CB_INV2, 1);
++            }
+             if (ROUND[r].write) {
+                 for (uint32_t o = 0; o < ROUND[r].outs; ++o, ++out) {
+                     const auto s = TensorAccessor(o_args, get_arg_val<uint32_t>(out), BF16_TILE);
+@@ -193,10 +225,24 @@ FORCE_INLINE void serve_norm_rounds(
+     const uint32_t sem_inv = get_semaphore(SEM_INV);
+     const uint32_t inv = get_write_ptr(CB_INV);  // the same address on every core
+     for (uint32_t r = 0; r < ROUNDS; ++r) {
++        const bool dual = DUAL && r == 0;
+         cb_reserve_back(CB_SQIN, workers);
++        if (dual) {
++            cb_reserve_back(CB_SQIN2, workers);
++        }
+         noc_semaphore_wait(arrived, workers);
+         noc_semaphore_set(arrived, 0);
++        if (dual) {
++            cb_push_back(CB_SQIN2, workers);
++        }
+         cb_push_back(CB_SQIN, workers);
++        if (dual) {
++            const uint32_t inv2 = get_write_ptr(CB_INV2);
++            cb_wait_front(CB_INVOUT2, 1);
++            noc_async_write_multicast(
++                get_read_ptr(CB_INVOUT2), get_noc_multicast_addr(x0, y0, x1, y1, inv2), F32_TILE, dests);
++            cb_pop_front(CB_INVOUT2, 1);
++        }
+         cb_wait_front(CB_INVOUT, 1);
+         noc_async_write_multicast(
+             get_read_ptr(CB_INVOUT), get_noc_multicast_addr(x0, y0, x1, y1, inv), F32_TILE, dests);
+diff --git a/src/tt_models/models/gemma4/ops/kernels/tail_compute.hpp b/src/tt_models/models/gemma4/ops/kernels/tail_compute.hpp
+index e21825a..e3ec593 100644
+--- a/src/tt_models/models/gemma4/ops/kernels/tail_compute.hpp
++++ b/src/tt_models/models/gemma4/ops/kernels/tail_compute.hpp
+@@ -8,26 +8,67 @@
+ #include "api/compute/tile_move_copy.h"
+ #include "tail.hpp"
+ 
+-// One norm round of a worker: `cb_in` holds `cols` tiles of y and is consumed.
+-template <uint32_t R>
+-FORCE_INLINE void norm_round(uint32_t cb_in, uint32_t cb_out, uint32_t cols, uint32_t scalar_bits) {
+-    constexpr Round round = ROUND[R];
++// The elementwise sum of the squared tiles of `cb_in` into `cb_sq`; the hub reduces it over the columns.
++FORCE_INLINE void sum_squares(uint32_t cb_in, uint32_t cb_sq, uint32_t cols) {
+     cb_wait_front(cb_in, cols);
+-    // the elementwise sum of the squared tiles; the hub reduces it over the columns
+     reconfig_full_operand(cb_in, cb_in);
+     mul_init(cb_in, cb_in);
+-    pack_reconfig_data_format(CB_SQ);
+-    cb_reserve_back(CB_SQ, 1);
++    pack_reconfig_data_format(cb_sq);
++    cb_reserve_back(cb_sq, 1);
+     tile_regs_acquire();
+     for (uint32_t c = 0; c < cols; ++c) {
+         mul_tiles(cb_in, cb_in, c, c, 0);  // accumulates in dest
+     }
+     tile_regs_commit();
+     tile_regs_wait();
+-    pack_tile(0, CB_SQ);
++    pack_tile(0, cb_sq);
++    tile_regs_release();
++    cb_push_back(cb_sq, 1);
++}
++
++// DUAL: CB_M = norm(y_mlp) with the next gamma, in bf16, as a tail of kind 2 writes it.
++FORCE_INLINE void normalize_mlp(uint32_t cols) {
++    cb_wait_front(CB_INV2, 1);
++    cb_wait_front(CB_G, cols);
++    tile_regs_acquire();
++    reconfig_full_operand(CB_YM, CB_INV2);
++    mul_bcast_cols_init(CB_YM, CB_INV2);
++    for (uint32_t c = 0; c < cols; ++c) {
++        mul_tiles_bcast_cols(CB_YM, CB_INV2, c, 0, c);
++    }
++    reconfig_full_operand_srca(CB_G);
++    mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(CB_G);
++    for (uint32_t c = 0; c < cols; ++c) {
++        mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(CB_G, c, c);
++    }
++    tile_regs_commit();
++    cb_pop_front(CB_G, cols);
++    tile_regs_wait();
++    pack_reconfig_data_format(CB_M);
++    cb_reserve_back(CB_M, cols);
++    for (uint32_t c = 0; c < cols; ++c) {
++        pack_tile(c, CB_M);
++    }
++    cb_push_back(CB_M, cols);
+     tile_regs_release();
+-    cb_push_back(CB_SQ, 1);
++    cb_pop_front(CB_INV2, 1);
++    cb_pop_front(CB_YM, cols);
++}
++
++// One norm round of a worker: `cb_in` holds `cols` tiles of y and is consumed.
++template <uint32_t R>
++FORCE_INLINE void norm_round(uint32_t cb_in, uint32_t cb_out, uint32_t cols, uint32_t scalar_bits) {
++    constexpr Round round = ROUND[R];
++    constexpr bool dual = DUAL && R == 0;
++    constexpr uint32_t cb_res = dual ? CB_M : CB_RES;
++    if constexpr (dual) {
++        sum_squares(CB_YM, CB_SQ2, cols);
++    }
++    sum_squares(cb_in, CB_SQ, cols);
+ 
++    if constexpr (dual) {
++        normalize_mlp(cols);
++    }
+     cb_wait_front(CB_INV, 1);
+     for (uint32_t o = 0; o < round.outs; ++o) {
+         tile_regs_acquire();
+@@ -45,11 +86,11 @@ FORCE_INLINE void norm_round(uint32_t cb_in, uint32_t cb_out, uint32_t cols, uin
+             }
+         }
+         if constexpr (round.residual) {
+-            cb_wait_front(CB_RES, cols);
+-            reconfig_full_operand_srca(CB_RES);
+-            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(CB_RES);
++            cb_wait_front(cb_res, cols);
++            reconfig_full_operand_srca(cb_res);
++            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_res);
+             for (uint32_t c = 0; c < cols; ++c) {
+-                add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(CB_RES, c, c);
++                add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_res, c, c);
+             }
+         }
+         if constexpr (round.scalar) {  // SFPU ops come after the last FPU write of the window
+@@ -63,7 +104,7 @@ FORCE_INLINE void norm_round(uint32_t cb_in, uint32_t cb_out, uint32_t cols, uin
+             cb_pop_front(CB_G, cols);
+         }
+         if constexpr (round.residual) {
+-            cb_pop_front(CB_RES, cols);
++            cb_pop_front(cb_res, cols);
+         }
+         tile_regs_wait();
+         pack_reconfig_data_format(cb_out);
+diff --git a/src/tt_models/models/gemma4/ops/kernels/tail_hub_compute.cpp b/src/tt_models/models/gemma4/ops/kernels/tail_hub_compute.cpp
+index b330c76..37889aa 100644
+--- a/src/tt_models/models/gemma4/ops/kernels/tail_hub_compute.cpp
++++ b/src/tt_models/models/gemma4/ops/kernels/tail_hub_compute.cpp
+@@ -12,46 +12,54 @@
+ 
+ constexpr uint32_t WORKERS = get_compile_time_arg_val(0);
+ 
++// inverse RMS of one tensor from the workers' sums of squares in `cb_in` -> `cb_out`
++FORCE_INLINE void inverse(uint32_t cb_in, uint32_t cb_out, uint32_t eps_bits, uint32_t inv_w_bits) {
++    cb_wait_front(cb_in, WORKERS);
++    reconfig_full_operand(cb_in, cb_in);
++    pack_reconfig_data_format(CB_SUM);
++    add_init(cb_in, cb_in, true);
++    cb_reserve_back(CB_SUM, 1);
++    tile_regs_acquire();
++    for (uint32_t w = 0; w + 1 < WORKERS; w += 2) {
++        add_tiles(cb_in, cb_in, w, w + 1, 0);  // accumulates in dest
++    }
++    tile_regs_commit();
++    tile_regs_wait();
++    pack_tile(0, CB_SUM);
++    tile_regs_release();
++    cb_push_back(CB_SUM, 1);
++    cb_pop_front(cb_in, WORKERS);
++
++    cb_wait_front(CB_SUM, 1);
++    cb_wait_front(CB_ONES, 1);
++    // the row sums land in column 0
++    reconfig_full_operand(CB_ONES, CB_SUM);
++    pack_reconfig_data_format(cb_out);
++    matmul_block_init(CB_SUM, CB_ONES, 0, 1, 1, 1);
++    tile_regs_acquire();
++    matmul_block(CB_SUM, CB_ONES, 0, 0, 0, 0, 1, 1, 1);
++    binop_with_scalar_tile_init();
++    mul_unary_tile(0, inv_w_bits);
++    add_unary_tile(0, eps_bits);
++    rsqrt_tile_init();
++    rsqrt_tile<RsqrtMode::Default>(0);
++    tile_regs_commit();
++    cb_reserve_back(cb_out, 1);
++    tile_regs_wait();
++    pack_tile(0, cb_out);
++    tile_regs_release();
++    cb_push_back(cb_out, 1);
++    cb_pop_front(CB_SUM, 1);
++}
++
+ void kernel_main() {
+     const uint32_t eps_bits = get_arg_val<uint32_t>(0);
+     const uint32_t inv_w_bits = get_arg_val<uint32_t>(1);
+     compute_kernel_hw_startup(CB_SQIN, CB_SQIN, CB_SUM);
+     for (uint32_t r = 0; r < ROUNDS; ++r) {
+-        cb_wait_front(CB_SQIN, WORKERS);
+-        reconfig_full_operand(CB_SQIN, CB_SQIN);
+-        pack_reconfig_data_format(CB_SUM);
+-        add_init(CB_SQIN, CB_SQIN, true);
+-        cb_reserve_back(CB_SUM, 1);
+-        tile_regs_acquire();
+-        for (uint32_t w = 0; w + 1 < WORKERS; w += 2) {
+-            add_tiles(CB_SQIN, CB_SQIN, w, w + 1, 0);  // accumulates in dest
++        if (DUAL && r == 0) {
++            inverse(CB_SQIN2, CB_INVOUT2, eps_bits, inv_w_bits);
+         }
+-        tile_regs_commit();
+-        tile_regs_wait();
+-        pack_tile(0, CB_SUM);
+-        tile_regs_release();
+-        cb_push_back(CB_SUM, 1);
+-        cb_pop_front(CB_SQIN, WORKERS);
+-
+-        cb_wait_front(CB_SUM, 1);
+-        cb_wait_front(CB_ONES, 1);
+-        // the row sums land in column 0
+-        reconfig_full_operand(CB_ONES, CB_SUM);
+-        pack_reconfig_data_format(CB_INVOUT);
+-        matmul_block_init(CB_SUM, CB_ONES, 0, 1, 1, 1);
+-        tile_regs_acquire();
+-        matmul_block(CB_SUM, CB_ONES, 0, 0, 0, 0, 1, 1, 1);
+-        binop_with_scalar_tile_init();
+-        mul_unary_tile(0, inv_w_bits);
+-        add_unary_tile(0, eps_bits);
+-        rsqrt_tile_init();
+-        rsqrt_tile<RsqrtMode::Default>(0);
+-        tile_regs_commit();
+-        cb_reserve_back(CB_INVOUT, 1);
+-        tile_regs_wait();
+-        pack_tile(0, CB_INVOUT);
+-        tile_regs_release();
+-        cb_push_back(CB_INVOUT, 1);
+-        cb_pop_front(CB_SUM, 1);
++        inverse(CB_SQIN, CB_INVOUT, eps_bits, inv_w_bits);
+     }
+ }
+diff --git a/src/tt_models/models/gemma4/ops/tail.py b/src/tt_models/models/gemma4/ops/tail.py
+index 043e701..fc69b04 100644
+--- a/src/tt_models/models/gemma4/ops/tail.py
++++ b/src/tt_models/models/gemma4/ops/tail.py
+@@ -13,11 +13,12 @@ from tt_models.models.gemma4.ops.program import (
+     kernel,
+ )
+ 
+-ATTENTION, MLP, EXPERTS, START = 1, 2, 3, 4
++ATTENTION, MLP, EXPERTS, START, EXPERTS_MLP = 1, 2, 3, 4, 5
+ CB_SQ, CB_INV, CB_Z, CB_G, CB_RES, CB_Y = 14, 15, 17, 18, 19, 20
+ CB_SQIN, CB_SUM, CB_ONES, CB_INVOUT = 21, 22, 23, 24
++CB_SQ2, CB_INV2, CB_M, CB_SQIN2, CB_INVOUT2 = 25, 26, 27, 30, 31
+ SEM_SQ, SEM_INV = 8, 9
+-OUTPUTS = {ATTENTION: 4, MLP: 1, EXPERTS: 2, START: 1}
++OUTPUTS = {ATTENTION: 4, MLP: 1, EXPERTS: 2, START: 1, EXPERTS_MLP: 2}
+ 
+ 
+ @dataclass
+@@ -28,6 +29,8 @@ class Tail:
+     MLP        outputs norm(y) g0
+     START      outputs norm(y) g0, for y already in CB_Z
+     EXPERTS    t = norm(y) g0 + mlp;  z = (residual + norm(t) g1) * scalar;  outputs z, norm(z) g2
++    EXPERTS_MLP  as EXPERTS with mlp = norm(y_mlp) gm, where the program also exchanged the MLP's
++               partial y_mlp; gammas gm, g0, g1, g2
+ 
+     gammas are [1, 1, 32, W] tile tensors with the norm weight on every row; residuals and outputs
+     are `row_tiles` tensors.
+@@ -68,6 +71,14 @@ class Tail:
+         ]
+         if self.residuals:
+             out.append(tiles(CB_RES, len(self.residuals) * cols, bf16))
++        if self.kind == EXPERTS_MLP:
++            out += [
++                tiles(CB_SQ2, 1, f32),
++                tiles(CB_INV2, 1, f32),
++                tiles(CB_M, cols, bf16),
++                tiles(CB_SQIN2, workers, f32),
++                tiles(CB_INVOUT2, 1, f32),
++            ]
+         return out
+ 
+     def semaphores(self, place) -> list:
