@@ -1,6 +1,6 @@
 # Glossary
 
-本頁是 tt-models 新文件中可重用術語的單一維護來源，不依賴 tt-home。報告首次使用術語時可提供簡短說明，完整定義與計時範圍集中在本頁。歷史實驗保留當時用語，引用時依本頁說明其含義。
+本頁定義 tt-models 的共用術語與計時範圍。報告可在首次使用術語時簡短說明。引用歷史實驗時，保留當時的用語與計時範圍。
 
 數值與格式的例子以 Gemma 4 的 N300d 實驗為限，不代表所有模型或 device。模型設定與量測脈絡見 [結果摘要](experiments/2026-11-23-results-summary.md)與[模型設定](../src/tt_models/models/gemma4/config.py)。
 
@@ -98,6 +98,8 @@
 | Replay time | 未開 profiler 時，從 host 呼叫 blocking `execute_trace` 到返回的時間。 |
 | TPOT | 每個 request 從第一個到最後一個輸出 token 的時間，除以第一個之後的輸出 tokens 數；彙整多個 requests 時註明統計方式。 |
 | TTFT | 從 client 送出 request 到收到第一個輸出 token 的時間。 |
+| Tokens/s per user | 單一使用者的解碼速率，以 1000 除以毫秒為單位的 TPOT 換算。 |
+| Output throughput | 所有 requests 的輸出 token 總數除以整場 serving benchmark 的經過時間，包含 prefill。比較時註明並行數與輸入、輸出長度。 |
 | Output throughput | 整個測試期間每秒總輸出 token 數。 |
 | Microbenchmark | 專測特定路徑的計時。 |
 | Warm-up | 正式量測前預先執行。 |

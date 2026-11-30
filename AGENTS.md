@@ -7,7 +7,7 @@
 
 ## Documentation
 
-- Use [docs/glossary.md](docs/glossary.md) as the source of reusable terminology for new documents. Keep full definitions there; reports may briefly explain a term on first use. Do not depend on tt-home for these definitions.
+- Use [docs/glossary.md](docs/glossary.md) for shared terminology. Define terms there and explain them briefly on first use when a report needs it.
 
 ## Privacy
 
