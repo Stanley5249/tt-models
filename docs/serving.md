@@ -89,6 +89,7 @@ Accuracy needs 3 seeds and speed a same-day baseline ([experiments](experiments/
 
 ## Open work
 
+- **Single-user decode.** The layers are latency-bound, not DRAM-bound, and the full head cannot be pruned exactly; running the dense MLP inside the expert program is the largest saving left ([decode profile](experiments/2026-12-01-gemma4-decode-profile.md)).
 - **32 users.** The programs support 32-row steps, but the experiment they come from saw an intermittent device stall at 32 rows whose cause is not found ([integration](experiments/2026-11-29-gemma4-integration.md)).
 - **KV pool.** The device embedding and the separate prefill copies of the attention and MLP weights leave 2.0 GiB per chip to the KV cache, against 2.5 before the integration.
 - **Prefill.** The all-reduces are bound by one Ethernet link.

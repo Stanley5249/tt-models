@@ -1,0 +1,8 @@
+new: b1 10.075 True b4 14.608 True b16 30.88 True
+base: b1 10.019 True b4 14.619 True b16 30.81 True
+new: b1 10.009 True b4 14.633 True b16 30.932 True
+base: b1 9.937 True b4 14.639 True b16 30.983 True
+new: b1 10.07 True b4 14.559 True b16 30.916 True
+base: b1 10.069 True b4 14.478 True b16 30.816 True
+new: b1 10.07 True b4 14.598 True b16 30.81 True
+base: b1 9.965 True b4 14.666 True b16 30.988 True

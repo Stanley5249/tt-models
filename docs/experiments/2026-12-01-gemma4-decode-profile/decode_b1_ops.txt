@@ -1,0 +1,41 @@
+                                 OP CODE  CORE COUNT    start       dur
+0               GenericOpDeviceOperation        12.0    0.000  8051.825
+1               GenericOpDeviceOperation        24.0   36.050    38.255
+2               GenericOpDeviceOperation        23.0   74.432    16.481
+3               GenericOpDeviceOperation         3.0   76.104    40.232
+4   PagedFusedUpdateCacheDeviceOperation         2.0  116.376    16.405
+5              SdpaDecodeDeviceOperation        48.0  118.041    42.542
+6               GenericOpDeviceOperation        32.0  135.247    28.940
+7               GenericOpDeviceOperation        24.0  162.331    40.876
+8               GenericOpDeviceOperation        31.0  211.562    77.993
+9               GenericOpDeviceOperation        26.0  264.072   139.018
+10              GenericOpDeviceOperation        23.0  403.219    16.913
+11              GenericOpDeviceOperation         3.0  404.903    40.233
+                                 OP CODE  CORE COUNT    start      dur
+8               GenericOpDeviceOperation        31.0  211.562   77.993
+9               GenericOpDeviceOperation        26.0  264.072  139.018
+10              GenericOpDeviceOperation        23.0  403.219   16.913
+11              GenericOpDeviceOperation         3.0  404.903   40.233
+12  PagedFusedUpdateCacheDeviceOperation         2.0  445.287   14.565
+13             SdpaDecodeDeviceOperation        48.0  446.840   40.722
+14              GenericOpDeviceOperation        32.0  462.318   28.921
+15              GenericOpDeviceOperation        24.0  489.337   33.873
+16              GenericOpDeviceOperation        31.0  492.975   71.140
+17              GenericOpDeviceOperation        26.0  544.250  123.308
+18              GenericOpDeviceOperation        23.0  667.708   16.889
+19              GenericOpDeviceOperation         3.0  669.369   40.355
+20  PagedFusedUpdateCacheDeviceOperation         2.0  709.503   15.654
+21             SdpaDecodeDeviceOperation        48.0  711.417   41.508
+22              GenericOpDeviceOperation        32.0  727.646   28.888
+23              GenericOpDeviceOperation        24.0  754.710   33.025
+                             OP CODE  CORE COUNT     start       dur
+240  PagedUpdateCacheDeviceOperation         1.0  7929.775     8.654
+241  PagedUpdateCacheDeviceOperation         1.0  7930.051    15.419
+242        SdpaDecodeDeviceOperation        48.0  7940.111    38.396
+243         GenericOpDeviceOperation        48.0  7947.967    34.410
+244         GenericOpDeviceOperation        24.0  7981.632    47.367
+245         GenericOpDeviceOperation        31.0  7984.103    78.267
+246         GenericOpDeviceOperation        26.0  8049.722   108.379
+247         GenericOpDeviceOperation        25.0  8122.360  1612.833
+248         AllGatherDeviceOperation         1.0  9604.495   159.729
+249         GenericOpDeviceOperation         1.0  9765.766     1.874
