@@ -23,4 +23,4 @@ A doc is a record of its day. When a later change makes one obsolete, add a new 
 The measurement rules every doc follows:
 
 - Decode accuracy is teacher-forced against the fp32 HF reference of the same checkpoint. One run moves 0.04-0.07 KL under a one-ulp input change, so a comparison uses 3 seeds or more (seed 0 plain, others with 2^-9 embedding noise) and the mean ([noise floor](2026-11-17-accuracy-noise-floor.md)).
-- Timing changes are judged against a same-day baseline, with the CPU governor at `performance`.
+- Timing changes are judged against a baseline run with the CPU governor at `performance`.

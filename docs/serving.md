@@ -77,7 +77,7 @@ Run what the change can affect, from the repository root, with no other job on t
 | Preemption | `GEMMA4_KV_POOL_GIB=0.2 just serve-gemma4 --max-model-len 4096`, then `py scripts/serve/serve_check.py preempt` |
 | Serving speed | `py scripts/serve/bench_tis.py <label> c1-128-128-n8 c16-128-128-n64-sampled c1-2048-128-n4 c16-1024-256-n32-sampled` |
 
-Accuracy needs 3 seeds and speed a same-day baseline ([experiments](experiments/README.md)). A change that keeps the numerics leaves `compare.py`'s metrics identical.
+Accuracy needs 3 seeds and speed a baseline run ([experiments](experiments/README.md)). A change that keeps the numerics leaves `compare.py`'s metrics identical.
 
 ## Profiling
 
