@@ -1,0 +1,124 @@
+{
+ "latest-1201": {
+  "c1-128-128-n8": {
+   "r0": {
+    "mean_tpot_ms": 9.78,
+    "mean_ttft_ms": 121.5,
+    "output_tok_s": 93.87,
+    "p99_itl_ms": 29.3,
+    "failed": 0
+   },
+   "r1": {
+    "mean_tpot_ms": 9.78,
+    "mean_ttft_ms": 120.5,
+    "output_tok_s": 93.95,
+    "p99_itl_ms": 29.3,
+    "failed": 0
+   },
+   "r2": {
+    "mean_tpot_ms": 9.77,
+    "mean_ttft_ms": 122.4,
+    "output_tok_s": 93.85,
+    "p99_itl_ms": 29.3,
+    "failed": 0
+   },
+   "mean": {
+    "mean_tpot_ms": 9.78,
+    "mean_ttft_ms": 121.47,
+    "output_tok_s": 93.89,
+    "p99_itl_ms": 29.3,
+    "failed": 0
+   }
+  },
+  "c4-128-128-n32": {
+   "r0": {
+    "mean_tpot_ms": 14.94,
+    "mean_ttft_ms": 270.9,
+    "output_tok_s": 236.09,
+    "p99_itl_ms": 45.2,
+    "failed": 0
+   },
+   "r1": {
+    "mean_tpot_ms": 14.76,
+    "mean_ttft_ms": 270.9,
+    "output_tok_s": 238.55,
+    "p99_itl_ms": 45.0,
+    "failed": 0
+   },
+   "r2": {
+    "mean_tpot_ms": 14.76,
+    "mean_ttft_ms": 270.4,
+    "output_tok_s": 238.57,
+    "p99_itl_ms": 45.0,
+    "failed": 0
+   },
+   "mean": {
+    "mean_tpot_ms": 14.82,
+    "mean_ttft_ms": 270.73,
+    "output_tok_s": 237.74,
+    "p99_itl_ms": 45.07,
+    "failed": 0
+   }
+  },
+  "c8-128-128-n64": {
+   "r0": {
+    "mean_tpot_ms": 19.67,
+    "mean_ttft_ms": 426.9,
+    "output_tok_s": 350.03,
+    "p99_itl_ms": 60.5,
+    "failed": 0
+   },
+   "r1": {
+    "mean_tpot_ms": 19.59,
+    "mean_ttft_ms": 425.8,
+    "output_tok_s": 351.39,
+    "p99_itl_ms": 61.1,
+    "failed": 0
+   },
+   "r2": {
+    "mean_tpot_ms": 19.63,
+    "mean_ttft_ms": 428.4,
+    "output_tok_s": 350.4,
+    "p99_itl_ms": 61.0,
+    "failed": 0
+   },
+   "mean": {
+    "mean_tpot_ms": 19.63,
+    "mean_ttft_ms": 427.03,
+    "output_tok_s": 350.61,
+    "p99_itl_ms": 60.87,
+    "failed": 0
+   }
+  },
+  "c16-128-128-n64": {
+   "r0": {
+    "mean_tpot_ms": 32.52,
+    "mean_ttft_ms": 846.3,
+    "output_tok_s": 411.11,
+    "p99_itl_ms": 136.9,
+    "failed": 0
+   },
+   "r1": {
+    "mean_tpot_ms": 32.27,
+    "mean_ttft_ms": 846.3,
+    "output_tok_s": 413.71,
+    "p99_itl_ms": 136.7,
+    "failed": 0
+   },
+   "r2": {
+    "mean_tpot_ms": 32.62,
+    "mean_ttft_ms": 845.4,
+    "output_tok_s": 410.13,
+    "p99_itl_ms": 134.9,
+    "failed": 0
+   },
+   "mean": {
+    "mean_tpot_ms": 32.47,
+    "mean_ttft_ms": 846.0,
+    "output_tok_s": 411.65,
+    "p99_itl_ms": 136.17,
+    "failed": 0
+   }
+  }
+ }
+}
