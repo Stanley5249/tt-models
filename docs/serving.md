@@ -94,4 +94,4 @@ Accuracy needs 3 seeds and speed a baseline run ([experiments](experiments/READM
 - **KV pool.** The device embedding and the separate prefill copies of the attention and MLP weights leave 2.0 GiB per chip to the KV cache, against 2.5 before the integration.
 - **Prefill.** The all-reduces are bound by one Ethernet link.
 - **Tool choice upstream.** Drop `tool_parser.py` once vLLM sets the structural tag for gemma4 (vllm-project/vllm#53363).
-- **Quality.** More GPQA questions or seeds before comparing precision choices ([GPQA baseline](experiments/2026-11-21-gpqa-baseline.md)).
+- **Quality.** The served build scores 25/40 on GPQA Diamond, 7/10 on upstream's subset; comparing precision choices needs more questions or seeds ([accuracy at `1017069`](experiments/2026-12-01-gemma4-accuracy.md)).
