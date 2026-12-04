@@ -1,6 +1,6 @@
 # Serving Gemma 4 26B-A4B on an N300
 
-How the vLLM backend works, what it supports, and how to check a change. Measurements and the reasons behind each design live in [experiments](experiments/README.md); this guide links to them instead of repeating their numbers. The model is the [2026-11-29 integration](experiments/2026-11-29-gemma4-integration.md); it runs on [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent) and vLLM's Rust frontend.
+How the vLLM backend works, what it supports, and how to check a change. Measurements and the reasons behind each design live in [experiments](experiments/README.md); this guide links to them instead of repeating their numbers. The model is the [2026-11-29 integration](experiments/2026-11-29-gemma4-integration.md); it runs on [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent) and vLLM's Rust frontend, which match the old plugin's serving numbers ([backend comparison](experiments/2026-12-05-vllm-tenstorrent-backend.md)).
 
     just serve-gemma4                                # 127.0.0.1:8000, model "gemma4"
     pixi run python scripts/serve/serve_check.py     # request lifecycle checks
