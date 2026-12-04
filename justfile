@@ -7,44 +7,31 @@ export MESH_DEVICE := env("MESH_DEVICE", "N300")
 host := env("HOST", "127.0.0.1")
 port := env("PORT", "8000")
 export GEMMA4_MODEL := env("GEMMA4_MODEL", "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized")
-qwen3 := "Qwen/Qwen3-8B"
 
 # Install the runtime environment.
 install:
     pixi install
 
-# Chunked prefill in passes of at most 1024 tokens, one decode step after each
-# chunk, and three decode traces per batch size in the trace region
-# (docs/serving.md). worker_l1_size leaves 172 KB of L1 to kernel binaries,
-# which the decode programs need to run back to back. decode_only selects the
-# device sampler. The served name must match the client's model ID.
+# vllm-tenstorrent runs the model and vLLM's Rust frontend serves the API
+# (docs/serving.md). A step holds at most 1024 tokens, so its prefill fits one
+# pass, and vllm-tenstorrent ends prefill chunks on the 128-token KV block
+# grid. A shutdown timeout lets the worker close the mesh and reset the
+# fabric; with vLLM's default of 0 the engine is killed with the device open.
+# The served name must match the client's model ID.
 [doc("Serve Gemma 4 26B-A4B as model \"gemma4\"; extra vllm serve flags pass through.")]
 serve-gemma4 *args:
-    pixi run vllm serve "$GEMMA4_MODEL" \
+    VLLM_USE_RUST_FRONTEND="${VLLM_USE_RUST_FRONTEND:-1}" pixi run vllm serve "$GEMMA4_MODEL" \
         --host "{{ host }}" --port "{{ port }}" \
         --served-model-name gemma4 \
         --block-size 64 \
         --max-num-seqs 16 \
         --max-model-len 32768 \
         --max-num-batched-tokens 1024 \
-        --enable-auto-tool-choice --tool-call-parser gemma4_tt \
+        --language-model-only \
+        --enable-auto-tool-choice --tool-call-parser gemma4 \
         --reasoning-parser gemma4 \
         --default-chat-template-kwargs '{"enable_thinking": true}' \
-        --limit-mm-per-prompt '{"image": 0, "audio": 0, "video": 0}' \
-        --additional-config '{"tt": {"trace_region_size": 80000000, "worker_l1_size": 1287584, "sample_on_device_mode": "decode_only", "decode_interleave_prefill_steps": 1}}' \
-        "$@"
-
-# tt_transformers reads the model ID from HF_MODEL.
-[doc("Serve tt_transformers' Qwen3-8B; extra vllm serve flags pass through.")]
-[env("TT_CACHE_PATH", "cache/Qwen3-8B")]
-serve-qwen3-8b *args:
-    HF_MODEL="{{ qwen3 }}" pixi run vllm serve "{{ qwen3 }}" \
-        --host "{{ host }}" --port "{{ port }}" \
-        --block-size 64 \
-        --max-num-seqs 32 \
-        --max-model-len 32768 \
-        --enable-auto-tool-choice --tool-call-parser hermes \
-        --reasoning-parser qwen3 \
+        --shutdown-timeout 60 \
         "$@"
 
 # Format every source file.

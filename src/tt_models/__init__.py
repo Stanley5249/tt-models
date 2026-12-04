@@ -1,1 +1,1 @@
-"""Tenstorrent model implementations served through vLLM (vllm-tt-plugin)."""
+"""Tenstorrent model implementations served through vLLM (vllm-tenstorrent)."""
