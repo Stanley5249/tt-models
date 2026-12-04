@@ -19,4 +19,4 @@ Seen on this machine; the root causes are unknown.
 
 - After a server stops, the next device job can fail at init with "Timeout waiting for Ethernet core service remote IO request". Reset the card with `tt-smi -r` and log the reset in `logs/card-resets.log`.
 - A host-only ttnn conversion, such as `ttnn.from_torch(..., dtype=ttnn.bfloat4_b)` without a device, starts the device cluster and can break a device job running next to it. CPU-only code emulates BFP formats in torch instead, as `scripts/accuracy/head_bound.py` did at `787eb71`.
-- Killing a wrapper's PID, such as `pixi run bash script.sh`, can leave the server running on its port. Stop the PID that listens on the port, then check that the port is free.
+- Killing a wrapper's PID, such as `pixi run bash script.sh`, can leave the server running. Send SIGTERM to the Python `vllm serve` process (`pgrep -f 'bin/vllm serve'`), not to the port's listener, which is the Rust frontend `vllm-rs`: killing that leaves the engine holding the device. Then check that no `EngineCore` remains and the port is free.

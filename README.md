@@ -6,15 +6,14 @@ TTNN model implementations served through vLLM on Tenstorrent hardware. The one 
 
 Requirements: Linux x86-64 with glibc 2.34 or newer, a Wormhole N300 with the Tenstorrent kernel driver and tt-smi, [pixi](https://pixi.sh) 0.81 or newer, [just](https://just.systems), and for the checks [ruff](https://docs.astral.sh/ruff/), [pyrefly](https://pyrefly.org) and [bun](https://bun.sh) on `PATH` (for example through `pixi global install`).
 
-The pixi workspace in `pyproject.toml` holds Python 3.12 and this package, installed editable. The Tenstorrent stack, a Tracy-enabled ttnn wheel, CPU torch, vLLM, vllm-tt-plugin and the tt-scope profiler, comes from one [tt-scope](https://github.com/Stanley5249/tt-scope) release tag through `tt-scope[stable,vllm]`. To move it, change that tag, copy the `tt-metal` pin and the shared `dependency-overrides` from tt-scope's `pyproject.toml` at the tag, run `pixi lock`, and run the checks in [docs/serving.md](docs/serving.md#checking-a-change). `just --list` shows every recurring command; machine-specific settings go in a git-ignored `.env` (see `.env.example`).
+The pixi workspace in `pyproject.toml` holds Python 3.12 and this package, installed editable. The Tracy-enabled ttnn wheel and the tt-scope profiler come from one [tt-scope](https://github.com/Stanley5249/tt-scope) release tag through `tt-scope[stable]`; vLLM main (built from source with its Rust frontend, which needs `cargo`), CPU torch and [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent) are pinned in `pyproject.toml`. To move a pin, change it, run `pixi lock`, and run the checks in [docs/serving.md](docs/serving.md#checking-a-change). `just --list` shows every recurring command; machine-specific settings go in a git-ignored `.env` (see `.env.example`).
 
     just install
     pixi run hf download google/gemma-4-26B-A4B-it-qat-q4_0-unquantized
 
-The Gemma 4 code reads that checkpoint from the Hugging Face cache and never downloads it; the device tests use random weights but still read its `config.json`. Then start one of the two servers, which both listen on 127.0.0.1:8000:
+The Gemma 4 code reads that checkpoint from the Hugging Face cache and never downloads it; the device tests use random weights but still read its `config.json`. Then start the server, which listens on 127.0.0.1:8000:
 
     just serve-gemma4          # Gemma 4 26B-A4B as model "gemma4"
-    just serve-qwen3-8b        # tt_transformers' Qwen3-8B, downloaded by vLLM on first use
 
 The first Gemma start converts the checkpoint into a ttnn weight cache under `cache/` and builds the prefill programs, which takes a while; later starts load the cache.
 
@@ -23,7 +22,7 @@ The first Gemma start converts the checkpoint into a ttnn weight cache under `ca
 | Path | What |
 | --- | --- |
 | `src/tt_models/common/` | Model-independent helpers: opening the mesh |
-| `src/tt_models/models/gemma4/` | Gemma 4: model, attention, MoE, KV cache, vLLM adapter, tool parser, HF reference |
+| `src/tt_models/models/gemma4/` | Gemma 4: model, attention, MoE, KV cache, vllm-tenstorrent model, HF reference |
 | `src/tt_models/models/gemma4/ops/` | The generic-op programs: weight streams, chip exchange, prefetch, heads, sampling; kernels in `ops/kernels/` |
 | `scripts/serve/` | Checks and benchmarks against a running server |
 | `scripts/accuracy/` | Teacher-forced accuracy against the fp32 reference, greedy checks, GPQA |
@@ -33,7 +32,7 @@ The first Gemma start converts the checkpoint into a ttnn weight cache under `ca
 | `docs/serving.md` | How the backend works, what it supports, how to check a change |
 | `docs/experiments/` | One dated record per decision, with its data |
 
-A new model goes in `src/tt_models/models/<name>/`, with its adapter class added to `MODELS` in `src/tt_models/vllm_plugin.py`. Code that two models share moves to `common/`.
+A new model goes in `src/tt_models/models/<name>/`, with a class that implements vllm-tenstorrent's `Model` interface, registered for its Hugging Face architecture under `[project.entry-points."vllm_tenstorrent.models"]` in `pyproject.toml`. Code that two models share moves to `common/`.
 
 ## Working on it
 

@@ -28,6 +28,9 @@ with the same request run alone:
 - tools: tool_choice auto, required and named, with and without thinking: a
   required or named choice must return a call (the named one) even for a
   prompt that needs no tool, and auto must still answer such a prompt in text.
+  vLLM enforces required and named choices for Gemma 4 only once it sets a
+  structural tag for its tool format (vllm-project/vllm#53363), so those
+  cases fail until then.
 
 The prefix check compares a cache hit with a fresh prefill: the hit reads BFP8
 K/V from the cache where the fresh prefill used BF16 rows, so a near-tie can
@@ -426,7 +429,7 @@ CLOCK = {
 
 
 def check_tools(url: str):
-    """Tool choice is enforced by the structural tag of gemma4_tt/tool_parser.py."""
+    """Tool calls through vLLM's gemma4 parser; see the module docstring."""
     tools = [WEATHER, CLOCK]
     named = {"type": "function", "function": {"name": "get_time"}}
     cases = [  # (prompt, tool_choice, expected call or None for a text answer)
