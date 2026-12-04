@@ -473,6 +473,34 @@
      "failed": 0
     }
    }
+  },
+  "new-fixed": {
+   "c16-1024-256-n32-sampled": {
+    "r0": {
+     "mean_ttft_ms": 3698.9851270309373,
+     "mean_tpot_ms": 47.51148108063681,
+     "p99_itl_ms": 381.1735928761482,
+     "output_throughput": 257.46588456428117,
+     "completed": 32,
+     "failed": 0
+    },
+    "r1": {
+     "mean_ttft_ms": 3703.588690187871,
+     "mean_tpot_ms": 47.16289618161718,
+     "p99_itl_ms": 379.0539891157823,
+     "output_throughput": 258.88579276407825,
+     "completed": 32,
+     "failed": 0
+    },
+    "r2": {
+     "mean_ttft_ms": 3703.5885841557956,
+     "mean_tpot_ms": 47.02101238088592,
+     "p99_itl_ms": 380.9921902963834,
+     "output_throughput": 259.47035117672255,
+     "completed": 32,
+     "failed": 0
+    }
+   }
   }
  },
  "agentic": {
