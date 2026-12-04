@@ -188,7 +188,8 @@ class Gemma4TT:
         # "streams": the packed layouts of the stream programs (ops/), which share
         # names but not layouts with earlier caches of the same precision tag.
         cache_dir = (
-            Path(cache_root) / f"gemma4-26b-qat-tp{self.tp}-{precision.tag()}-streams"
+            Path(cache_root)
+            / f"{ckpt.cache_name}-tp{self.tp}-{precision.tag()}-streams"
         )
         loader = WeightLoader(mesh, cache_dir)
         self.place = place = Placement(mesh)

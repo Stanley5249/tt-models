@@ -57,3 +57,50 @@ def test_host_sampler_is_seeded_by_position():
     assert 0.0 <= uniform(7, 100) < 1.0
     assert uniform(7, 100) != uniform(7, 101)
     assert sample_host(logits, 0.0, 64, 0.95, 7, 100) == int(logits.argmax())
+
+
+def _blocks(m: torch.Tensor) -> list[tuple[float, ...]]:
+    """Sorted rows of 16 values that share a BFP exponent once tilized, all-zero ones left out."""
+    rows = m.reshape(-1, 16)
+    return sorted(tuple(r.tolist()) for r in rows[rows.any(-1)])
+
+
+def test_weight_layouts_keep_bfp_blocks():
+    # A checkpoint quantized for the [in, out] layout that the matmuls read, such as
+    # Xylolabs' BFP4 GPTQ one, packs exactly only if each block of 16 output
+    # channels of one input channel reaches the device as one tile-row block.
+    from tt_models.models.gemma4.ops.dram_linear import linear_blocks
+    from tt_models.models.gemma4.ops.feed_forward import down_blocks, gate_up_units
+
+    E, H, inter, tp = 2, 256, 128, 2
+    gate_up = torch.arange(E * 2 * inter * H, dtype=torch.float32).reshape(
+        E, 2 * inter, H
+    )
+    down = torch.arange(E * H * inter, dtype=torch.float32).reshape(E, H, inter)
+    for packed, source in (
+        (gate_up_units(gate_up, tp), gate_up.transpose(1, 2)),
+        (down_blocks(down, tp, stride=3), down.transpose(1, 2)),
+        (linear_blocks(list(gate_up[0].T.chunk(tp, dim=-1)), cols=3), gate_up[0].T),
+    ):
+        assert _blocks(packed) == _blocks(source)
+    assert _blocks(gate_up) != _blocks(gate_up.transpose(1, 2))  # orientation matters
+
+
+def test_cache_names(tmp_path):
+    from tt_models.models.gemma4.checkpoint import (
+        DEFAULT_MODEL,
+        DEFAULT_REVISION,
+        cache_name,
+    )
+
+    hub = tmp_path / ("models--" + DEFAULT_MODEL.replace("/", "--")) / "snapshots"
+    assert cache_name(hub / DEFAULT_REVISION) == "gemma4-26b-qat"
+    names = {
+        cache_name(hub / "other-revision"),
+        cache_name(tmp_path / "a" / "bfp4-mlp"),
+        cache_name(tmp_path / "b" / "bfp4-mlp"),
+        cache_name(tmp_path / "gemma4-26b-qat"),
+        cache_name(hub / DEFAULT_REVISION / "bfp4-mlp"),
+    }
+    assert len(names) == 5
+    assert "gemma4-26b-qat" not in names

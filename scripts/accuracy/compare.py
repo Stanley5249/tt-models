@@ -108,6 +108,12 @@ def main():
         help='Precision overrides, e.g. "lm_head=bfp4" '
         "(tt_models.models.gemma4.config.Precision)",
     )
+    ap.add_argument(
+        "--model",
+        default=None,
+        help="checkpoint of the device weights (HF repo ID or snapshot directory); "
+        "the text and the reference always come from the default checkpoint",
+    )
     args = ap.parse_args()
     if args.batch < 1:
         ap.error("--batch must be at least 1")
@@ -139,7 +145,7 @@ def main():
         t0 = time.time()
         model = Gemma4TT(
             mesh,
-            ckpt,
+            Checkpoint(args.model) if args.model else ckpt,
             cache_root=ROOT / "cache",
             max_batch=args.batch,
             num_layers=args.layers,

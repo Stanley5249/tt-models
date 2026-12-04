@@ -10,6 +10,8 @@ from tt_models.models.gemma4.checkpoint import attention_dims, resolve_snapshot
 
 
 class FakeCheckpoint:
+    cache_name = "gemma4-26b-qat"  # kept, so existing caches of fake weights stay valid
+
     def __init__(self, layer_types: list[str] | None = None, seed: int = 0):
         cfg = AutoConfig.from_pretrained(resolve_snapshot()).get_text_config()
         assert isinstance(cfg, Gemma4TextConfig)

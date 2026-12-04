@@ -6,6 +6,7 @@ set positional-arguments
 export MESH_DEVICE := env("MESH_DEVICE", "N300")
 host := env("HOST", "127.0.0.1")
 port := env("PORT", "8000")
+export GEMMA4_MODEL := env("GEMMA4_MODEL", "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized")
 qwen3 := "Qwen/Qwen3-8B"
 
 # Install the runtime environment.
@@ -19,7 +20,7 @@ install:
 # device sampler. The served name must match the client's model ID.
 [doc("Serve Gemma 4 26B-A4B as model \"gemma4\"; extra vllm serve flags pass through.")]
 serve-gemma4 *args:
-    pixi run vllm serve google/gemma-4-26B-A4B-it-qat-q4_0-unquantized \
+    pixi run vllm serve "$GEMMA4_MODEL" \
         --host "{{ host }}" --port "{{ port }}" \
         --served-model-name gemma4 \
         --block-size 64 \
