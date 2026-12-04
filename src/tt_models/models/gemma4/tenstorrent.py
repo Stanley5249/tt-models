@@ -226,13 +226,20 @@ class Gemma4:
             m.prefill(torch.zeros(n, dtype=torch.long), 0, m.page_tables(1, n)[:, 0])
         t1 = time.perf_counter()
         groups = m.require_kv().groups
-        for decoder in (m.decoder(b) for b in self.batch_sizes()):
+        # Run every decoder's programs before capturing any trace: capturing one
+        # batch size before the others had compiled left the multi-row SAMPLE
+        # traces drawing wrong tokens (2026-12-05 backend record).
+        decoders = [m.decoder(b) for b in self.batch_sizes()]
+        for decoder in decoders:
             positions = torch.full((decoder.batch,), -1)
             positions[0] = 0
             tables = torch.zeros(
                 groups, decoder.batch, m.table_width, dtype=torch.int32
             )
             decoder.load(torch.zeros(decoder.batch), positions, tables)
+            for kind in decoder.kinds:
+                decoder.step(kind)
+        for decoder in decoders:
             decoder.capture()
         logger.info(
             f"Gemma4 N300: prefill programs in {t1 - t0:.0f} s, decode traces in "
