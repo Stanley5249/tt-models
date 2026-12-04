@@ -42,6 +42,8 @@ The Python frontend loads `gemma4_tt`, which uses xgrammar's `gemma_4` structura
 
 Experts are BFP4 at LoFi; attention, MLP, LM head and KV cache are BFP8; the decode residual stream and its norms stay FP32 inside the programs (`config.Precision`). The checkpoint is Q4_0, which BFP4 cannot hold ([weight formats](experiments/2026-11-17-weight-precision.md), [BFP4](experiments/2026-11-21-bfp4-mixed-precision.md)). The weight prefetcher streams BFP8 tiles only, so other attention or MLP precisions run without it.
 
+`GEMMA4_MODEL` serves another checkpoint with the same tensor names, from a HF repo ID or a local snapshot directory, with its own weight cache. Xylolabs' BFP4 GPTQ checkpoint runs at the default precision without loss but is not more accurate ([Xylolabs BFP4](experiments/2026-12-05-xylolabs-bfp4.md)).
+
 ## Capabilities
 
 | Capability | Status |
@@ -94,4 +96,4 @@ Accuracy needs 3 seeds and speed a baseline run ([experiments](experiments/READM
 - **32 users.** The programs support 32-row steps, but the experiment they come from saw an intermittent device stall at 32 rows whose cause is not found ([integration](experiments/2026-11-29-gemma4-integration.md)).
 - **KV pool.** The device embedding and the separate prefill copies of the attention and MLP weights leave 2.0 GiB per chip to the KV cache, against 2.5 before the integration.
 - **Prefill.** The all-reduces are bound by one Ethernet link.
-- **Quality.** The served build scores 25/40 on GPQA Diamond, 7/10 on upstream's subset; comparing precision choices needs more questions or seeds ([accuracy at `1017069`](experiments/2026-12-01-gemma4-accuracy.md)).
+- **Quality.** The served build scores 128/198 (64.6%) on GPQA Diamond, 25/40 on the first 40 and 7/10 on upstream's subset ([Xylolabs BFP4](experiments/2026-12-05-xylolabs-bfp4.md), [accuracy at `1017069`](experiments/2026-12-01-gemma4-accuracy.md)).
