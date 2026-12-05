@@ -6,7 +6,8 @@ set positional-arguments
 export MESH_DEVICE := env("MESH_DEVICE", "N300")
 host := env("HOST", "127.0.0.1")
 port := env("PORT", "8000")
-export GEMMA4_MODEL := env("GEMMA4_MODEL", "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized")
+export GEMMA4_MODEL := env("GEMMA4_MODEL", "google/gemma-4-26B-A4B-it")
+export GEMMA4_TOKENIZER := env("GEMMA4_TOKENIZER", "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized")
 
 # Install the runtime environment.
 install:
@@ -17,7 +18,9 @@ install:
 # pass, and vllm-tenstorrent ends prefill chunks on the 128-token KV block
 # grid. A shutdown timeout lets the worker close the mesh and reset the
 # fabric; with vLLM's default of 0 the engine is killed with the device open.
-# The served name must match the client's model ID.
+# The served name must match the client's model ID. The tokenizer comes from
+# the QAT snapshot, whose tokenizer_config.json lists Gemma 4's special tokens
+# and which the checkpoint comparison served with.
 [doc("Serve Gemma 4 26B-A4B as model \"gemma4\"; extra vllm serve flags pass through.")]
 serve-gemma4 *args:
     export VLLM_USE_RUST_FRONTEND="${VLLM_USE_RUST_FRONTEND:-0}"; \
@@ -27,6 +30,7 @@ serve-gemma4 *args:
         set -- --tool-call-parser gemma4 "$@"; \
     fi; \
     pixi run vllm serve "$GEMMA4_MODEL" \
+        --tokenizer "$GEMMA4_TOKENIZER" \
         --host "{{ host }}" --port "{{ port }}" \
         --served-model-name gemma4 \
         --block-size 64 \

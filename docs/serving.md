@@ -40,7 +40,7 @@ The Python frontend loads `gemma4_tt`, which uses xgrammar's `gemma_4` structura
 
 ### Precision
 
-Experts are BFP4 at LoFi; attention, MLP, LM head and KV cache are BFP8; the decode residual stream and its norms stay FP32 inside the programs (`config.Precision`). The checkpoint is Q4_0, which BFP4 cannot hold ([weight formats](experiments/2026-11-17-weight-precision.md), [BFP4](experiments/2026-11-21-bfp4-mixed-precision.md)). The weight prefetcher streams BFP8 tiles only, so other attention or MLP precisions run without it.
+Experts are BFP4 at LoFi; attention, MLP, LM head and KV cache are BFP8; the decode residual stream and its norms stay FP32 inside the programs (`config.Precision`). The default checkpoint is Google's original BF16 one, which stays closer to the original model under this packing than the Q4_0 QAT checkpoint or Xylolabs' BFP4 GPTQ export ([checkpoint comparison](experiments/2026-12-05-gemma4-weight-sources.md), [weight formats](experiments/2026-11-17-weight-precision.md), [BFP4](experiments/2026-11-21-bfp4-mixed-precision.md)). The weight prefetcher streams BFP8 tiles only, so other attention or MLP precisions run without it.
 
 `GEMMA4_MODEL` serves another checkpoint with the same tensor names, from a HF repo ID or a local snapshot directory, with its own weight cache. Xylolabs' BFP4 GPTQ checkpoint runs at the default precision without loss but is not more accurate ([Xylolabs BFP4](experiments/2026-12-05-xylolabs-bfp4.md)).
 

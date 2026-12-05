@@ -1,6 +1,6 @@
 # tt-models
 
-TTNN model implementations served through vLLM on Tenstorrent hardware. The one model today is Gemma 4 26B-A4B (the QAT checkpoint) on a Wormhole N300, tensor-parallel over its two chips, with custom generic-op kernels where ttnn ops leave DRAM bandwidth unused.
+TTNN model implementations served through vLLM on Tenstorrent hardware. The one model today is Gemma 4 26B-A4B (Google's original BF16 checkpoint, packed to BFP4 and BFP8 on load) on a Wormhole N300, tensor-parallel over its two chips, with custom generic-op kernels where ttnn ops leave DRAM bandwidth unused.
 
 ## Setup
 
@@ -9,9 +9,10 @@ Requirements: Linux x86-64 with glibc 2.34 or newer, a Wormhole N300 with the Te
 The pixi workspace in `pyproject.toml` holds Python 3.12 and this package, installed editable. The Tracy-enabled ttnn wheel and the tt-scope profiler come from one [tt-scope](https://github.com/Stanley5249/tt-scope) release tag through `tt-scope[stable]`; vLLM main (built from source with its Rust frontend, which needs `cargo`), CPU torch and [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent) are pinned in `pyproject.toml`. To move a pin, change it, run `pixi lock`, and run the checks in [docs/serving.md](docs/serving.md#checking-a-change). `just --list` shows every recurring command; machine-specific settings go in a git-ignored `.env` (see `.env.example`).
 
     just install
+    pixi run hf download google/gemma-4-26B-A4B-it
     pixi run hf download google/gemma-4-26B-A4B-it-qat-q4_0-unquantized
 
-The Gemma 4 code reads that checkpoint from the Hugging Face cache and never downloads it; the device tests use random weights but still read its `config.json`. Then start the server, which listens on 127.0.0.1:8000:
+The Gemma 4 code reads checkpoints from the Hugging Face cache and never downloads them. The server loads the original checkpoint with the QAT checkpoint's tokenizer ([checkpoint comparison](docs/experiments/2026-12-05-gemma4-weight-sources.md)). The accuracy scripts take their input text and default reference from the QAT checkpoint, and the device tests use random weights but still read its `config.json`. Then start the server, which listens on 127.0.0.1:8000:
 
     just serve-gemma4          # Gemma 4 26B-A4B as model "gemma4"
 
