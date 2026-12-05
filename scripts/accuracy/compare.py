@@ -4,7 +4,10 @@ The TT side prefills `--prompt-len` tokens and then decodes the following
 `--decode-steps` reference tokens one at a time, so every compared row has the
 same context on both sides. Reference logits are cached under cache/ref/.
 With several `--offsets`, each one starts a text segment at that token of the
-README and the rows of all segments are pooled (one model load).
+README and the rows of all segments are pooled (one model load). Every segment
+starts with BOS, as Gemma expects. Without it, even BF16 against fp32 arithmetic
+gave KL 0.35, which hid every smaller error
+(docs/experiments/2026-12-05-gemma4-accuracy-protocol.md).
 
     pixi run python scripts/accuracy/compare.py --layers 6 --prompt-len 128 \\
         --decode-steps 8
@@ -25,23 +28,28 @@ from tt_models.models.gemma4.checkpoint import Checkpoint
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def prompt_tokens(ckpt: Checkpoint, n: int) -> torch.Tensor:
+def segments(ckpt: Checkpoint, offsets: list[int], n: int) -> list[torch.Tensor]:
+    """n tokens per offset: BOS, then the README from that token on."""
     tok = AutoTokenizer.from_pretrained(ckpt.root)
     assert tok is not None
     text = (ckpt.root / "README.md").read_text()
-    ids = tok(text, return_tensors="pt").input_ids[0]
-    while ids.shape[0] < n:
+    ids = tok(text, return_tensors="pt", add_special_tokens=False).input_ids[0]
+    while ids.shape[0] < max(offsets) + n:
         ids = torch.cat([ids, ids])
-    return ids[:n]
+    bos = torch.tensor([tok.bos_token_id])
+    return [torch.cat([bos, ids[o : o + n - 1]]) for o in offsets]
 
 
 def reference_logits(
-    ckpt: Checkpoint, ids: torch.Tensor, first: int, layers: int, offset: int = 0
+    ckpt: Checkpoint,
+    ids: torch.Tensor,
+    first: int,
+    layers: int,
+    offset: int = 0,
 ) -> torch.Tensor:
     tag = f"-at{offset}" if offset else ""
-    path = (
-        ROOT / "cache" / "ref" / f"readme{tag}-n{ids.shape[0]}-from{first}-L{layers}.pt"
-    )
+    name = f"readme-bos{tag}-n{ids.shape[0]}-from{first}-L{layers}.pt"
+    path = ROOT / "cache" / "ref" / name
     if path.exists():
         return torch.load(path)
     from tt_models.models.gemma4.reference import Reference
@@ -120,11 +128,10 @@ def main():
 
     ckpt = Checkpoint()
     total = args.prompt_len + args.decode_steps
-    text = prompt_tokens(ckpt, max(args.offsets) + total + 1)
-    segments = []
-    for offset in args.offsets:
-        ids = text[offset : offset + total + 1]
-        segments.append(
+    texts = segments(ckpt, args.offsets, total + 1)
+    cases = []
+    for offset, ids in zip(args.offsets, texts, strict=True):
+        cases.append(
             (
                 offset,
                 ids,
@@ -173,7 +180,7 @@ def main():
         if args.trace:
             decoder.load(torch.zeros(args.batch), torch.full((args.batch,), -1), pt)
             decoder.capture()
-        for offset, ids, ref in segments:
+        for offset, ids, ref in cases:
             t0 = time.time()
             logits = None
             for row in range(args.batch):
