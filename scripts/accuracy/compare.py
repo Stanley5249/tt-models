@@ -46,12 +46,15 @@ def reference_logits(
     first: int,
     layers: int,
     offset: int = 0,
+    suffix: str = "",
 ) -> torch.Tensor:
     tag = f"-at{offset}" if offset else ""
-    name = f"readme-bos{tag}-n{ids.shape[0]}-from{first}-L{layers}.pt"
+    name = f"readme-bos{tag}-n{ids.shape[0]}-from{first}-L{layers}{suffix}.pt"
     path = ROOT / "cache" / "ref" / name
     if path.exists():
         return torch.load(path)
+    if suffix:
+        raise FileNotFoundError(f"Missing reference logits: {path}")
     from tt_models.models.gemma4.reference import Reference
 
     t0 = time.time()
@@ -119,8 +122,13 @@ def main():
     ap.add_argument(
         "--model",
         default=None,
-        help="checkpoint of the device weights (HF repo ID or snapshot directory); "
-        "the text and the reference always come from the default checkpoint",
+        help="checkpoint of the device weights (HF repo ID or snapshot directory)",
+    )
+    ap.add_argument(
+        "--ref-suffix",
+        default="",
+        help="suffix of precomputed reference logits to use for the same input tokens; "
+        "defaults to the reference from the default checkpoint",
     )
     args = ap.parse_args()
     if args.batch < 1:
@@ -136,7 +144,12 @@ def main():
                 offset,
                 ids,
                 reference_logits(
-                    ckpt, ids[:total], args.prompt_len - 1, args.layers, offset
+                    ckpt,
+                    ids[:total],
+                    args.prompt_len - 1,
+                    args.layers,
+                    offset,
+                    args.ref_suffix,
                 ),
             )
         )
