@@ -427,7 +427,7 @@ CLOCK = {
 }
 
 
-def streamed_tool_names(url: str, body: dict[str, object]) -> list[str]:
+def streamed_tool_names(url: str, body: Mapping[str, object]) -> list[str]:
     """Collect tool deltas and verify that each call has object arguments."""
     calls: dict[int, tuple[str, list[str]]] = {}
     with post(

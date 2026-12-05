@@ -12,7 +12,7 @@ export GEMMA4_MODEL := env("GEMMA4_MODEL", "google/gemma-4-26B-A4B-it-qat-q4_0-u
 install:
     pixi install
 
-# vllm-tenstorrent runs the model and vLLM's Rust frontend serves the API
+# vllm-tenstorrent runs the model and vLLM's Python frontend serves the API
 # (docs/serving.md). A step holds at most 1024 tokens, so its prefill fits one
 # pass, and vllm-tenstorrent ends prefill chunks on the 128-token KV block
 # grid. A shutdown timeout lets the worker close the mesh and reset the
@@ -20,7 +20,7 @@ install:
 # The served name must match the client's model ID.
 [doc("Serve Gemma 4 26B-A4B as model \"gemma4\"; extra vllm serve flags pass through.")]
 serve-gemma4 *args:
-    export VLLM_USE_RUST_FRONTEND="${VLLM_USE_RUST_FRONTEND:-1}"; \
+    export VLLM_USE_RUST_FRONTEND="${VLLM_USE_RUST_FRONTEND:-0}"; \
     if [ "$VLLM_USE_RUST_FRONTEND" = 0 ]; then \
         set -- --tool-parser-plugin src/tt_models/models/gemma4/tool_parser.py --tool-call-parser gemma4_tt "$@"; \
     else \

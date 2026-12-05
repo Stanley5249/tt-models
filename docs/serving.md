@@ -1,6 +1,6 @@
 # Serving Gemma 4 26B-A4B on an N300
 
-How the vLLM backend works, what it supports, and how to check a change. Measurements and the reasons behind each design live in [experiments](experiments/README.md); this guide links to them instead of repeating their numbers. The model is the [2026-11-29 integration](experiments/2026-11-29-gemma4-integration.md); it runs on [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent) and vLLM's Rust frontend, which match the old plugin's serving numbers ([backend comparison](experiments/2026-12-05-vllm-tenstorrent-backend.md)).
+The [Gemma 4 integration](experiments/2026-11-29-gemma4-integration.md) runs on [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent). The serving recipe uses vLLM's Python frontend by default. Set `VLLM_USE_RUST_FRONTEND=1` to use Rust. See the [frontend comparison](experiments/2026-12-05-gemma4-serving-frontend.md) and the [backend comparison](experiments/2026-12-05-vllm-tenstorrent-backend.md) for measurements.
 
     just serve-gemma4                                # 127.0.0.1:8000, model "gemma4"
     pixi run python scripts/serve/serve_check.py     # request lifecycle checks
@@ -8,7 +8,7 @@ How the vLLM backend works, what it supports, and how to check a change. Measure
 
 ## Architecture
 
-vllm-tenstorrent, a vLLM platform plugin, runs the scheduler's steps through `src/tt_models/models/gemma4/tenstorrent.py`, which `pyproject.toml` registers for `Gemma4ForConditionalGeneration` under the `vllm_tenstorrent.models` entry point. vLLM's Rust frontend serves the API, with vLLM's gemma4 tool and reasoning parsers. The model (`model.py`, `attention.py`, `moe.py`) runs on a 1x2 mesh with tensor parallelism over the two chips; its decode programs are generic ops in `ops/` with kernels in `ops/kernels/`.
+vllm-tenstorrent, a vLLM platform plugin, runs the scheduler's steps through `src/tt_models/models/gemma4/tenstorrent.py`, which `pyproject.toml` registers for `Gemma4ForConditionalGeneration` under the `vllm_tenstorrent.models` entry point. The model (`model.py`, `attention.py`, `moe.py`) runs on a 1x2 mesh with tensor parallelism over the two chips. Its decode programs are generic ops in `ops/` with kernels in `ops/kernels/`.
 
 ### KV cache
 
@@ -36,7 +36,7 @@ vllm-tenstorrent decides per request: logprobs, penalties, min-p, min-tokens, to
 
 ### Tool choice
 
-vLLM's gemma4 parser extracts tool calls, but vLLM sets no structural tag for Gemma 4's tool format yet (vllm-project/vllm#53363), so `tool_choice="required"` and named tools are not enforced. The old backend's `tool_parser.py` did that with xgrammar's `gemma_4` tag ([tool choice](experiments/2026-11-21-tool-choice.md)).
+The Python frontend loads `gemma4_tt`, which uses xgrammar's `gemma_4` structural tag for required and named tool calls. The Rust frontend uses vLLM's built-in `gemma4` parser and supports automatic tool choice (vllm-project/vllm#53363). Use `pixi run python scripts/serve/serve_check.py tools` to verify forced calls over the Python frontend.
 
 ### Precision
 
@@ -53,8 +53,8 @@ Experts are BFP4 at LoFi; attention, MLP, LM head and KV cache are BFP8; the dec
 | Streaming, stop sequences, EOS, cancellation | Supported |
 | Greedy, temperature, top-k <= 64, top-p, seed | On the device |
 | Penalties, larger top-k, logprobs, structured output | vllm-tenstorrent's host sampler (per request) |
-| Tool calls, reasoning parser | Through vLLM's Rust frontend (gemma4 parsers) |
-| `tool_choice="required"` or a named tool | Not enforced (vllm-project/vllm#53363) |
+| Automatic tool calls and reasoning | Both frontends |
+| `tool_choice="required"` or a named tool | [Python frontend](#tool-choice) |
 | Async scheduling | Supported |
 | Embeddings, `prompt_logprobs`, `bad_words` | No |
 | Device sampling of the first token | No: prefill returns logits |
@@ -94,5 +94,4 @@ Accuracy needs 3 seeds and speed a baseline run ([experiments](experiments/READM
 - **32 users.** The programs support 32-row steps, but the experiment they come from saw an intermittent device stall at 32 rows whose cause is not found ([integration](experiments/2026-11-29-gemma4-integration.md)).
 - **KV pool.** The device embedding and the separate prefill copies of the attention and MLP weights leave 2.0 GiB per chip to the KV cache, against 2.5 before the integration.
 - **Prefill.** The all-reduces are bound by one Ethernet link.
-- **Tool choice upstream.** Required and named tool choice need vLLM to set the structural tag for gemma4 (vllm-project/vllm#53363).
 - **Quality.** The served build scores 25/40 on GPQA Diamond, 7/10 on upstream's subset; comparing precision choices needs more questions or seeds ([accuracy at `1017069`](experiments/2026-12-01-gemma4-accuracy.md)).
