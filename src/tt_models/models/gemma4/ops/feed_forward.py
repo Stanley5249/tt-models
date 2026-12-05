@@ -324,7 +324,7 @@ class FeedForwardOp:
                 "ff_compute.cpp",
                 work_set,
                 compute_config(
-                    ttnn.MathFidelity.HiFi4,
+                    ttnn.MathFidelity.HiFi3,
                     fp32=True,
                     full_sync=True,
                     fp32_cbs=[self.CB_ACC, 11],

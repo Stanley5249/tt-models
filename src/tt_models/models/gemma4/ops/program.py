@@ -90,7 +90,10 @@ def kernel(name: str, cores, config, ct=(), rt=None, defines=()):
 
 
 def compute_config(fidelity, fp32=True, full_sync=False, approx=False, fp32_cbs=()):
-    """`fp32_cbs`: buffers whose tiles are unpacked straight into dest with all 32 bits."""
+    """`fp32_cbs`: buffers whose tiles are unpacked straight into dest with all 32 bits.
+
+    With `fp32`, use at most HiFi3 (see common.HIFI3).
+    """
     modes = [ttnn.UnpackToDestMode.Default] * 64  # one per buffer index
     for i in fp32_cbs:
         modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32

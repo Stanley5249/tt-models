@@ -103,7 +103,7 @@ def qkv_heads(place, x, hq: int, hkv: int, dim: int, gq, gk, rope, eps: float):
         kernel(
             "compute_qkv_heads_norm_rope.cpp",
             where,
-            compute_config(ttnn.MathFidelity.HiFi4, fp32=True, full_sync=True),
+            compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
             compute_ct,
             compute_rt,
         ),

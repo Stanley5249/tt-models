@@ -1,4 +1,4 @@
-// matmul_block with its own math fidelity, so one kernel can stream LoFi matmuls and run HiFi4 norms.
+// matmul_block with its own math fidelity, so one kernel can stream LoFi matmuls and run HiFi3 norms.
 #pragma once
 #include "api/compute/matmul.h"
 

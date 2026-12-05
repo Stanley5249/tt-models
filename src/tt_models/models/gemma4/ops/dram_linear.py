@@ -202,7 +202,7 @@ class DramLinear:
                 "linear_compute.cpp",
                 work_set,
                 compute_config(
-                    ttnn.MathFidelity.HiFi4,
+                    ttnn.MathFidelity.HiFi3,
                     fp32=True,
                     full_sync=True,
                     fp32_cbs=fp32_cbs,

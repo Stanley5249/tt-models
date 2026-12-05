@@ -65,7 +65,9 @@ def compute_config(
 
 
 MAX_CONFIG_ROWS = 32  # tile rows
-HIFI4 = compute_config(ttnn.MathFidelity.HiFi4)
+# HiFi3 is the highest fidelity used: on Wormhole, HiFi4 with fp32 accumulation
+# gives rare matmul outputs off by powers of two (tenstorrent/tt-metal#38306).
+HIFI3 = compute_config(ttnn.MathFidelity.HiFi3)
 HIFI2 = compute_config(ttnn.MathFidelity.HiFi2)
 LOFI = compute_config(ttnn.MathFidelity.LoFi)
 

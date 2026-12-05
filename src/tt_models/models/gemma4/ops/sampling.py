@@ -115,7 +115,7 @@ class SampleHead(DramLinear):
             kernel(
                 "linear_compute.cpp",
                 work_set,
-                compute_config(ttnn.MathFidelity.HiFi4, fp32=True, full_sync=True),
+                compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
                 common,
                 compute_rt,
                 defines,

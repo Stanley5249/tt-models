@@ -114,7 +114,7 @@ def fused_norm(
         kernel(
             "compute_fused_norm_decode.cpp",
             where,
-            compute_config(ttnn.MathFidelity.HiFi4, fp32=True, full_sync=True),
+            compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
             compute_ct,
             dict.fromkeys(cores, compute_rt),
         ),

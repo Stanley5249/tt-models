@@ -99,7 +99,7 @@ def _norm_rows(place, source, gamma, eps, rows, tokens=None, x=None, row=None):
             kernel(
                 "start_compute.cpp",
                 where,
-                compute_config(ttnn.MathFidelity.HiFi4, fp32=True, full_sync=True),
+                compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
                 [COLS],
                 None,
                 defines,

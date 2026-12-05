@@ -20,7 +20,7 @@ from tt_models.models.gemma4.checkpoint import attention_dims
 from tt_models.models.gemma4.common import (
     DRAM,
     HIFI2,
-    HIFI4,
+    HIFI3,
     L1,
     TILE,
     WeightLoader,
@@ -103,7 +103,7 @@ def head_norm(x: ttnn.Tensor, weight, eps: float, memory_config=DRAM) -> ttnn.Te
         weight=weight,
         epsilon=eps,
         memory_config=memory_config,
-        compute_kernel_config=HIFI4,
+        compute_kernel_config=HIFI3,
     )
     return ttnn.reshape(out, shape)
 
@@ -276,7 +276,7 @@ class Attention:
                 k_chunk_size=64,
                 exp_approx_mode=False,
             ),
-            compute_kernel_config=HIFI4,
+            compute_kernel_config=HIFI3,
             memory_config=DRAM,
             **kv.sdpa_args(),
         )
@@ -383,7 +383,7 @@ class Attention:
                 # depend on the batch size up to 4.
                 max_cores_per_head_batch=g.x * g.y // (4 * s.n_kv),
             ),
-            compute_kernel_config=HIFI4,
+            compute_kernel_config=HIFI3,
             memory_config=L1,
             **kv.sdpa_args(),
         )

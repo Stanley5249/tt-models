@@ -17,7 +17,7 @@ import ttnn
 from tt_models.models.gemma4.common import (
     DRAM,
     HIFI2,
-    HIFI4,
+    HIFI3,
     L1,
     TILE,
     WeightLoader,
@@ -201,19 +201,19 @@ class FeedForward:
             weight=w,
             epsilon=self.eps,
             memory_config=DRAM,
-            compute_kernel_config=HIFI4,
+            compute_kernel_config=HIFI3,
         )
 
     def route(self, residual: ttnn.Tensor) -> ttnn.Tensor:
         """Compact routing of the prefill tokens [1, 1, T, H]."""
         normed = ttnn.rms_norm(
-            residual, epsilon=self.eps, memory_config=DRAM, compute_kernel_config=HIFI4
+            residual, epsilon=self.eps, memory_config=DRAM, compute_kernel_config=HIFI3
         )
         logits = ttnn.linear(
             normed,
             self.router,
             program_config=matmul_config(normed, self.router),
-            compute_kernel_config=HIFI4,
+            compute_kernel_config=HIFI3,
             memory_config=L1,
             dtype=ttnn.float32,
         )

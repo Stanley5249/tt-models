@@ -20,7 +20,7 @@ from tt_models.models.gemma4.attention import Attention, AttentionOps, PrefillGr
 from tt_models.models.gemma4.checkpoint import Checkpoint, WeightSource
 from tt_models.models.gemma4.common import (
     DRAM,
-    HIFI4,
+    HIFI3,
     L1,
     TILE,
     WeightLoader,
@@ -98,7 +98,7 @@ class DecoderLayer:
             weight=w,
             epsilon=self.eps,
             memory_config=DRAM,
-            compute_kernel_config=HIFI4,
+            compute_kernel_config=HIFI3,
         )
 
     def prefill(self, x, rope, kv, group: PrefillGroup):

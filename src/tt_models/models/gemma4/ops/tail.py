@@ -87,7 +87,7 @@ class Tail:
         return kernel(
             "tail_hub_compute.cpp",
             core_set([hub]),
-            compute_config(ttnn.MathFidelity.HiFi4, fp32=True, full_sync=True),
+            compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
             [workers],
             {hub: [f32_bits(self.eps), f32_bits(1.0 / width)]},
             self.defines() + [("TILE_H", str(rows))],
