@@ -4,7 +4,7 @@
 
 **Setup.** 2026-12-05, N300d, CPU governor `powersave` for every run, nothing else running on the host.
 
-- Old: `main` at `548d02f` (the backend of f6af3ab), Python frontend, `just serve-gemma4`.
+- Old: the plugin backend of f6af3ab, Python frontend, `just serve-gemma4`.
 - New: `feat/vllm-tenstorrent` at bd7fb67 with vllm-tenstorrent at 0f60ccd and vLLM d865a269, Rust frontend, `just serve-gemma4`.
 - `new-rs` is the same new backend before its grid scheduler (vllm-tenstorrent ed5ffa6), kept to show the TTFT regression and its fix.
 
