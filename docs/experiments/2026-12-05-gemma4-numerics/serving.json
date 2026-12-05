@@ -1,0 +1,159 @@
+{
+ "bench_tis": {
+  "c1-128-128-n8": {
+   "r0": {
+    "in_tok": 144.2,
+    "mean_ttft": 151.7,
+    "mean_tpot": 9.53,
+    "tput_user": 104.94,
+    "tput": 93.89
+   },
+   "r1": {
+    "in_tok": 144.4,
+    "mean_ttft": 148.8,
+    "mean_tpot": 9.53,
+    "tput_user": 104.92,
+    "tput": 94.07
+   },
+   "r2": {
+    "in_tok": 144.2,
+    "mean_ttft": 150.1,
+    "mean_tpot": 9.54,
+    "tput_user": 104.83,
+    "tput": 93.99
+   }
+  },
+  "c16-128-128-n64": {
+   "r0": {
+    "in_tok": 144.4,
+    "mean_ttft": 1303.6,
+    "mean_tpot": 28.7,
+    "tput_user": 34.84,
+    "tput": 413.02
+   },
+   "r1": {
+    "in_tok": 144.4,
+    "mean_ttft": 1294.4,
+    "mean_tpot": 28.41,
+    "tput_user": 35.19,
+    "tput": 415.94
+   },
+   "r2": {
+    "in_tok": 144.4,
+    "mean_ttft": 1194.0,
+    "mean_tpot": 28.5,
+    "tput_user": 35.09,
+    "tput": 424.37
+   }
+  },
+  "c16-1024-256-n32-sampled": {
+   "r0": {
+    "in_tok": 1040.5,
+    "mean_ttft": 3708.3,
+    "mean_tpot": 47.33,
+    "tput_user": 21.13,
+    "tput": 257.91
+   },
+   "r1": {
+    "in_tok": 1040.4,
+    "mean_ttft": 3708.0,
+    "mean_tpot": 47.2,
+    "tput_user": 21.19,
+    "tput": 257.62
+   },
+   "r2": {
+    "in_tok": 1040.3,
+    "mean_ttft": 3708.3,
+    "mean_tpot": 47.16,
+    "tput_user": 21.2,
+    "tput": 258.29
+   }
+  }
+ },
+ "agentic": {
+  "c1": {
+   "args": {
+    "label": "hifi3-c1",
+    "base_url": "http://127.0.0.1:8000",
+    "model": "gemma4",
+    "tokenizer": "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized",
+    "clients": "1",
+    "conversations": "4",
+    "turns": "8",
+    "system_tokens": "4096",
+    "message_min": "128",
+    "message_max": "1024",
+    "output_tokens": "128",
+    "temperature": "0.0",
+    "seed": "0",
+    "out": "artifacts/agentic"
+   },
+   "wall_s": 67.05638369300868,
+   "summary": {
+    "requests": 32,
+    "ttft": {
+     "mean": 0.6397711069380421,
+     "p50": 0.5379658510064473,
+     "p90": 0.8511266779969446
+    },
+    "ttft_later_turns": {
+     "mean": 0.5442999224287632,
+     "p50": 0.5212911470007384,
+     "p90": 0.8462918650038773
+    },
+    "tpot": {
+     "mean": 0.010799273240403936,
+     "p50": 0.010804532968561077,
+     "p90": 0.010946187448750184
+    },
+    "itl_p99": 0.011860144004458562,
+    "mean_prompt_tokens": 8008.75,
+    "output_tokens": 4096
+   },
+   "gaps_over_100ms": 0,
+   "gaps": 4062
+  },
+  "c4": {
+   "args": {
+    "label": "hifi3-c4",
+    "base_url": "http://127.0.0.1:8000",
+    "model": "gemma4",
+    "tokenizer": "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized",
+    "clients": "4",
+    "conversations": "8",
+    "turns": "8",
+    "system_tokens": "4096",
+    "message_min": "128",
+    "message_max": "1024",
+    "output_tokens": "128",
+    "temperature": "0.0",
+    "seed": "0",
+    "out": "artifacts/agentic"
+   },
+   "wall_s": 58.67110224699718,
+   "summary": {
+    "requests": 64,
+    "ttft": {
+     "mean": 1.092304465610141,
+     "p50": 0.7730419930012431,
+     "p90": 2.111517190001905
+    },
+    "ttft_later_turns": {
+     "mean": 1.1271199190544263,
+     "p50": 0.8327406009921106,
+     "p90": 2.125233191996813
+    },
+    "tpot": {
+     "mean": 0.018956179333411736,
+     "p50": 0.017429182362191813,
+     "p90": 0.02377168323632007
+    },
+    "itl_p99": 0.01998811100202147,
+    "mean_prompt_tokens": 8151.921875,
+    "output_tokens": 8192
+   },
+   "gaps_over_100ms": 37,
+   "gaps": 8125
+  }
+ }
+}
