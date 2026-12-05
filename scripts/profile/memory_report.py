@@ -31,11 +31,15 @@ def main():
     ap.add_argument("--users", type=int, default=16)
     ap.add_argument("--context", type=int, default=4096)
     ap.add_argument("--prefill", type=int, default=4096)
+    ap.add_argument("--model", help="Hugging Face repo ID or local snapshot directory")
     args = ap.parse_args()
     with open_n300(trace_region_size=100_000_000) as mesh:
         report(mesh, "mesh open")
         model = Gemma4TT(
-            mesh, Checkpoint(), max_batch=args.users, max_seq_len=args.context
+            mesh,
+            Checkpoint(args.model) if args.model else Checkpoint(),
+            max_batch=args.users,
+            max_seq_len=args.context,
         )
         report(mesh, "weights")
         tables = model.allocate_kv_cache(args.users, args.context)
