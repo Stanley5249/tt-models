@@ -4,6 +4,8 @@ Both the dense MLP (intermediate 2112) and every expert (intermediate 704)
 are split over the intermediate dimension (TP=2), so each chip reads half of
 every selected expert and the load is always balanced. Both partial sums are
 all-reduced, because each branch has its own post-norm that needs the full sum.
+Prefill instead keeps a whole copy of the dense MLP on every chip, so only the
+experts need an all-reduce there.
 
 In decode, both branches run as one `FeedForwardOp` program each. The experts program
 computes the union of the experts that the tokens selected, and routing weights of zero
@@ -123,21 +125,17 @@ class FeedForward:
             ops.mlp.d_tiles,
         )
 
-        # prefill copies of the MLP, for the multicast matmuls that suit many rows
-        def mlp_gate_up():
-            g, u = mlp("gate")[0].T, mlp("up")[0].T  # [H, I]
-            n = g.shape[1] // tp
-            parts = [w[:, c * n : (c + 1) * n] for c in range(tp) for w in (g, u)]
-            return torch.cat(parts, -1)[None, None]
-
+        # Prefill copies of the MLP, for the multicast matmuls that suit many rows.
+        # Every chip holds the whole MLP, so prefill skips its all-reduce.
         self.mlp_gate_up = put(
-            f"L{layer_idx}.mlp_gate_up", mlp_gate_up, ops.mlp.dtype, shard_dim=-1
+            f"L{layer_idx}.mlp_gate_up_full",
+            lambda: torch.cat([mlp("gate")[0].T, mlp("up")[0].T], -1)[None, None],
+            ops.mlp.dtype,
         )
         self.mlp_down = put(
-            f"L{layer_idx}.mlp_down",
+            f"L{layer_idx}.mlp_down_full",
             lambda: mlp("down")[0].T.contiguous()[None, None],
             ops.mlp.dtype,
-            shard_dim=-2,
         )
         self.exp_gu = units(
             "exp_gu",
@@ -224,7 +222,7 @@ class FeedForward:
         return out
 
     def _mlp(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """Partial MLP output of many rows [1, 1, T, H]."""
+        """MLP output of many rows [1, 1, T, H]."""
 
         def linear(a, w):
             return ttnn.linear(
@@ -260,7 +258,6 @@ class FeedForward:
         )
         for x in (mlp_in, exp_in, routing):
             x.deallocate(True)
-        mlp = all_reduce(self.ops.place, mlp)
         experts = all_reduce(self.ops.place, experts)
         a = self._rms(mlp, self.post_ff1)
         b = self._rms(experts, self.post_ff2)
