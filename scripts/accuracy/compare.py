@@ -79,9 +79,12 @@ def metrics(tt: torch.Tensor, ref: torch.Tensor) -> dict[str, bool | int | float
     tt, ref = tt.float(), ref.float()
     pcc = torch.corrcoef(torch.stack([tt, ref]))[0, 1].item()
     t5, r5 = tt.topk(5).indices, ref.topk(5).indices
-    p_ref = torch.softmax(ref, -1)
-    kl = torch.sum(
-        p_ref * (torch.log_softmax(ref, -1) - torch.log_softmax(tt, -1))
+    # Peaked logits over the full vocabulary can lose probability mass
+    # precision in FP32 softmax. Normalize and accumulate KL in FP64.
+    log_p = torch.log_softmax(ref.double(), -1)
+    log_q = torch.log_softmax(tt.double(), -1)
+    kl = torch.nn.functional.kl_div(
+        log_q, log_p, reduction="sum", log_target=True
     ).item()
     return {
         "pcc": round(pcc, 5),
