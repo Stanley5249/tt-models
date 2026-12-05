@@ -1,0 +1,248 @@
+diff --git a/scripts/compare_samplers.py b/scripts/compare_samplers.py
+new file mode 100644
+index 0000000..3eb672e
+--- /dev/null
++++ b/scripts/compare_samplers.py
+@@ -0,0 +1,242 @@
++"""Compare the vLLM d865a269 CPU and Tenstorrent host samplers."""
++
++import argparse
++import json
++import os
++import statistics
++import sys
++import time
++from types import SimpleNamespace
++
++import numpy as np
++import torch
++
++from vllm import platforms
++from vllm_tenstorrent import platform_plugin
++from vllm_tenstorrent.platform import TTPlatform
++
++
++def configure_platform():
++    """Register the real TT platform without installing its model dependencies."""
++    assert "VLLM_TARGET_DEVICE" not in os.environ
++    original_loader = platforms.load_plugins_by_group
++    platforms.load_plugins_by_group = lambda group: {
++        **original_loader(group),
++        "tenstorrent": platform_plugin,
++    }
++    assert isinstance(platforms.current_platform, TTPlatform)
++    no_op = TTPlatform.import_kernels
++
++    def import_kernels():
++        # The production platform method is an empty-build no-op. Load the
++        # CPU kernels once without selecting CPU as the runtime platform.
++        TTPlatform.import_kernels = staticmethod(no_op)
++        from vllm.platforms.cpu import CpuPlatform
++
++        CpuPlatform.import_kernels()
++
++    TTPlatform.import_kernels = staticmethod(import_kernels)
++
++
++configure_platform()
++
++from vllm.config import VllmConfig
++from vllm.sampling_params import SamplingParams, StructuredOutputsParams
++from vllm.v1.worker.cpu.input_batch import InputBatch, InputBuffers
++from vllm.v1.worker.cpu.sampler import CPUSampler
++from vllm.v1.worker.cpu.states import CPURequestState
++from vllm.v1.worker.cpu.structured_outputs import CPUStructuredOutputsWorker
++
++from vllm_tenstorrent import sampler as tt
++
++VOCAB = 262144
++HISTORY = [7, 8, 9, 10, 7, 11, 11, 12]
++PROMPT = 4
++CASES = {
++    "greedy": {"temperature": 0},
++    "temp_topk_topp": {"temperature": 0.8, "top_k": 80, "top_p": 0.91},
++    "min_p": {"temperature": 0.85, "min_p": 0.1},
++    "penalties": {
++        "repetition_penalty": 1.15,
++        "frequency_penalty": 0.5,
++        "presence_penalty": 0.35,
++    },
++    "bias": {"logit_bias": {9: 0.7, 11: 2.5, 16: -4.5}},
++    "allowed": {"temperature": 0, "allowed_token_ids": [10, 16, 18, 756]},
++    "min_tokens": {"temperature": 0, "min_tokens": 6, "stop_token_ids": [16]},
++    "logprobs": {"temperature": 0.9, "logprobs": 5, "logit_bias": {9: 3.5}},
++    "grammar": {"temperature": 0},
++}
++
++
++def benchmark_case(config, raw, name, options, iterations):
++    rows = raw.shape[0]
++    device = raw.device
++    histories = [torch.tensor(HISTORY, dtype=torch.int32)] * rows
++    state = CPURequestState(rows, 32, rows, VOCAB, device)
++    upstream = CPUSampler(config, rows, VOCAB, device, state)
++    grammar = CPUStructuredOutputsWorker(rows, VOCAB, device, mask_stride=1)
++    batch = InputBatch.make_dummy(rows, rows, InputBuffers(rows, rows, device))
++    batch.positions.fill_(len(HISTORY) - 1)
++    batch.input_ids.fill_(HISTORY[-1])
++    batch.seq_lens.fill_(len(HISTORY))
++    batch.seq_lens_cpu_upper_bound.fill_(len(HISTORY))
++    tt_rows = []
++    for row, req_id in enumerate(batch.req_ids):
++        params = SamplingParams(seed=80 + row, **options)
++        tt_rows.append(tt.row_params(params, PROMPT, VOCAB, params.seed))
++        state.add_request(req_id, PROMPT, HISTORY, len(HISTORY) - 1, 16)
++        slot = state.req_id_to_index[req_id]
++        upstream.add_request(slot, params)
++        batch.idx_mapping[row] = slot
++        batch.idx_mapping_np[row] = slot
++    assert batch.expanded_idx_mapping is batch.idx_mapping
++
++    active = name.startswith("grammar")
++    allowed = [7, 9, 12, 31, 32, 63, VOCAB - 1]
++    if name == "grammar_min_tokens":
++        allowed = [16]
++    mask = np.zeros(VOCAB // 32, dtype=np.uint32)
++    for token in allowed:
++        mask[token // 32] |= np.uint32(1 << (token % 32))
++    masks = np.repeat(mask.view(np.int32)[None], rows, axis=0)
++    tt_masks = list(masks) if active else [None] * rows
++
++    def cpu_input(logits):
++        if active:
++            grammar.apply_grammar_bitmask(logits, batch, batch.req_ids, masks)
++        return logits
++
++    def run_cpu(logits):
++        return upstream(cpu_input(logits), batch)
++
++    def run_tt(logits):
++        return tt.sample(logits, tt_rows, histories, tt_masks)
++
++    tt_logits = raw.clone()
++    tt_tokens, tt_lp = run_tt(tt_logits)
++    cpu_output = run_cpu(raw.clone())
++    cpu_tokens = cpu_output.sampled_token_ids.flatten()
++    cpu_logits = upstream.apply_sampling_params(
++        cpu_input(raw.clone()),
++        batch.expanded_idx_mapping,
++        batch.idx_mapping,
++        batch.idx_mapping_np,
++        batch.positions,
++        batch.input_ids,
++        batch.expanded_local_pos,
++        batch.seq_lens_cpu_upper_bound.numpy(),
++    )
++    if name == "grammar_min_tokens":
++        assert tt_logits.isneginf().all() and (cpu_tokens == 16).all()
++        print(json.dumps({"edge": name, "tt_ids": tt_tokens.tolist(), "cpu_ids": cpu_tokens.tolist()}))
++        return None
++    if name == "grammar_logprobs":
++        assert torch.equal(tt_tokens, cpu_tokens)
++        cpu_lp = cpu_output.logprobs_tensors
++        assert not torch.equal(torch.from_numpy(tt_lp.logprobs), cpu_lp.logprobs)
++        print(json.dumps({
++            "edge": name,
++            "tt_sampled_rank": tt_lp.sampled_token_ranks.item(),
++            "cpu_sampled_rank": cpu_lp.selected_token_ranks.item(),
++            "tt_sampled_logprob": float(tt_lp.logprobs[0, 0]),
++            "cpu_sampled_logprob": float(cpu_lp.logprobs[0, 0]),
++        }))
++        return None
++    if name == "tied_ranks":
++        assert torch.equal(tt_tokens, cpu_tokens)
++        cpu_rank = cpu_output.logprobs_tensors.selected_token_ranks.item()
++        tt_rank = tt_lp.sampled_token_ranks.item()
++        assert (tt_rank, cpu_rank) == (1, 2), (tt_rank, cpu_rank)
++        print(json.dumps({"edge": name, "tt_rank": tt_rank, "cpu_rank": cpu_rank}))
++        return None
++    assert torch.equal(torch.isfinite(tt_logits), torch.isfinite(cpu_logits))
++    probability_error = (tt_logits.softmax(-1) - cpu_logits.softmax(-1)).abs().max().item()
++    assert probability_error < 1e-7, probability_error
++    matched = torch.equal(tt_tokens, cpu_tokens)
++    if options.get("temperature") == 0:
++        assert matched
++    else:
++        for ids in (tt_tokens, cpu_tokens):
++            assert cpu_logits.gather(1, ids.long()[:, None]).isfinite().all()
++    if name == "min_tokens":
++        assert (cpu_tokens != 16).all()
++    if name == "allowed":
++        assert torch.isin(cpu_tokens, torch.tensor(options["allowed_token_ids"])).all()
++    if name == "grammar":
++        assert torch.isin(cpu_tokens, torch.tensor(allowed)).all()
++    if name == "logprobs":
++        cpu_lp = cpu_output.logprobs_tensors
++        reference = raw.log_softmax(-1)
++        expected_top = raw.topk(5, dim=1).indices
++        for ids, values, ranks, picks in (
++            (cpu_lp.logprob_token_ids, cpu_lp.logprobs, cpu_lp.selected_token_ranks, cpu_tokens),
++            (
++                torch.from_numpy(tt_lp.logprob_token_ids),
++                torch.from_numpy(tt_lp.logprobs),
++                torch.from_numpy(tt_lp.sampled_token_ranks),
++                tt_tokens,
++            ),
++        ):
++            assert torch.equal(ids[:, 1:], expected_top)
++            assert torch.equal(ids[:, 0], picks)
++            torch.testing.assert_close(values, reference.gather(1, ids.long()), atol=8e-6, rtol=0)
++            expected_rank = (raw > raw.gather(1, picks.long()[:, None])).sum(-1) + 1
++            assert torch.equal(ranks, expected_rank), (ranks, expected_rank)
++
++    elapsed = [[], []]
++    for repeat in range(3 + iterations):
++        order = (0, 1) if repeat % 2 == 0 else (1, 0)
++        for index in order:
++            logits = raw.clone()
++            start = time.perf_counter_ns()
++            (run_tt, run_cpu)[index](logits)
++            took = (time.perf_counter_ns() - start) / 1e6
++            if repeat >= 3:
++                elapsed[index].append(took)
++    return {
++        "case": name,
++        "rows": rows,
++        "tt_ms": round(statistics.median(elapsed[0]), 4),
++        "cpu_ms": round(statistics.median(elapsed[1]), 4),
++        "max_probability_error": probability_error,
++        "same_draws": matched,
++    }
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--threads", type=int, default=1)
++    parser.add_argument("--iterations", type=int, default=20)
++    args = parser.parse_args()
++    torch.set_num_threads(args.threads)
++    torch.set_num_interop_threads(1)
++    assert "ttnn" not in sys.modules
++    if not hasattr(torch.ops._C, "gumbel_sample_cpu"):
++        raise RuntimeError("vLLM CPU sampling kernels did not register")
++    config = VllmConfig()
++    generator = torch.Generator().manual_seed(93982)
++    logits = torch.randn(16, VOCAB, generator=generator)
++    # Make the test's penalties, bias and stop mask affect a high-score token.
++    logits[:, 7:13] += 3.2
++    logits[:, 16] = 5.5
++    for name, options in CASES.items():
++        for rows in (1, 4, 16):
++            result = benchmark_case(config, logits[:rows], name, options, args.iterations)
++            print(json.dumps(result), flush=True)
++    benchmark_case(config, logits[:1], "grammar_logprobs", {"temperature": 0, "logprobs": 5}, 0)
++    benchmark_case(
++        config, logits[:1], "grammar_min_tokens",
++        {"temperature": 0, "min_tokens": 6, "stop_token_ids": [16],
++         "structured_outputs": StructuredOutputsParams(regex="a")},
++        0,
++    )
++    tied = logits[:1].clone()
++    tied[0, :2] = 10
++    benchmark_case(config, tied, "tied_ranks", {"temperature": 0, "logprobs": 0}, 0)
++    assert "ttnn" not in sys.modules
++
++
++if __name__ == "__main__":
++    with torch.inference_mode():
++        main()

@@ -46,15 +46,12 @@ def reference_logits(
     first: int,
     layers: int,
     offset: int = 0,
-    suffix: str = "",
 ) -> torch.Tensor:
     tag = f"-at{offset}" if offset else ""
-    name = f"readme-bos{tag}-n{ids.shape[0]}-from{first}-L{layers}{suffix}.pt"
+    name = f"readme-bos{tag}-n{ids.shape[0]}-from{first}-L{layers}.pt"
     path = ROOT / "cache" / "ref" / name
     if path.exists():
         return torch.load(path)
-    if suffix:
-        raise FileNotFoundError(f"{path}: make it with emulate_ref.py")
     from tt_models.models.gemma4.reference import Reference
 
     t0 = time.time()
@@ -120,12 +117,6 @@ def main():
         "(tt_models.models.gemma4.config.Precision)",
     )
     ap.add_argument(
-        "--ref-suffix",
-        default="",
-        help="score against another reference, such as -device-fp32 from "
-        "emulate_ref.py, instead of the fp32 reference",
-    )
-    ap.add_argument(
         "--model",
         default=None,
         help="checkpoint of the device weights (HF repo ID or snapshot directory); "
@@ -145,12 +136,7 @@ def main():
                 offset,
                 ids,
                 reference_logits(
-                    ckpt,
-                    ids[:total],
-                    args.prompt_len - 1,
-                    args.layers,
-                    offset,
-                    args.ref_suffix,
+                    ckpt, ids[:total], args.prompt_len - 1, args.layers, offset
                 ),
             )
         )

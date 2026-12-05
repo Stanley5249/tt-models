@@ -1,0 +1,30 @@
+{"case": "greedy", "rows": 1, "tt_ms": 0.155, "cpu_ms": 0.1069, "max_probability_error": 0.0, "same_draws": true}
+{"case": "greedy", "rows": 4, "tt_ms": 0.7927, "cpu_ms": 0.5596, "max_probability_error": 0.0, "same_draws": true}
+{"case": "greedy", "rows": 16, "tt_ms": 3.7888, "cpu_ms": 3.7757, "max_probability_error": 0.0, "same_draws": true}
+{"case": "temp_topk_topp", "rows": 1, "tt_ms": 18.4366, "cpu_ms": 17.3289, "max_probability_error": 0.0, "same_draws": false}
+{"case": "temp_topk_topp", "rows": 4, "tt_ms": 75.8389, "cpu_ms": 69.9486, "max_probability_error": 0.0, "same_draws": false}
+{"case": "temp_topk_topp", "rows": 16, "tt_ms": 298.5104, "cpu_ms": 305.7952, "max_probability_error": 0.0, "same_draws": false}
+{"case": "min_p", "rows": 1, "tt_ms": 3.8013, "cpu_ms": 2.6267, "max_probability_error": 0.0, "same_draws": false}
+{"case": "min_p", "rows": 4, "tt_ms": 15.3785, "cpu_ms": 10.5464, "max_probability_error": 0.0, "same_draws": false}
+{"case": "min_p", "rows": 16, "tt_ms": 61.7243, "cpu_ms": 45.2661, "max_probability_error": 0.0, "same_draws": false}
+{"case": "penalties", "rows": 1, "tt_ms": 4.313, "cpu_ms": 2.3267, "max_probability_error": 0.0, "same_draws": false}
+{"case": "penalties", "rows": 4, "tt_ms": 17.5633, "cpu_ms": 9.1048, "max_probability_error": 0.0, "same_draws": false}
+{"case": "penalties", "rows": 16, "tt_ms": 71.078, "cpu_ms": 39.9232, "max_probability_error": 0.0, "same_draws": false}
+{"case": "bias", "rows": 1, "tt_ms": 3.4267, "cpu_ms": 2.2654, "max_probability_error": 0.0, "same_draws": false}
+{"case": "bias", "rows": 4, "tt_ms": 13.8195, "cpu_ms": 8.9095, "max_probability_error": 0.0, "same_draws": false}
+{"case": "bias", "rows": 16, "tt_ms": 55.993, "cpu_ms": 39.6318, "max_probability_error": 0.0, "same_draws": false}
+{"case": "allowed", "rows": 1, "tt_ms": 0.2136, "cpu_ms": 0.1972, "max_probability_error": 0.0, "same_draws": true}
+{"case": "allowed", "rows": 4, "tt_ms": 0.8736, "cpu_ms": 0.746, "max_probability_error": 0.0, "same_draws": true}
+{"case": "allowed", "rows": 16, "tt_ms": 3.8847, "cpu_ms": 7.0283, "max_probability_error": 0.0, "same_draws": true}
+{"case": "min_tokens", "rows": 1, "tt_ms": 0.1622, "cpu_ms": 0.147, "max_probability_error": 0.0, "same_draws": true}
+{"case": "min_tokens", "rows": 4, "tt_ms": 0.6912, "cpu_ms": 0.5467, "max_probability_error": 0.0, "same_draws": true}
+{"case": "min_tokens", "rows": 16, "tt_ms": 3.7492, "cpu_ms": 7.9101, "max_probability_error": 0.0, "same_draws": true}
+{"case": "logprobs", "rows": 1, "tt_ms": 4.2006, "cpu_ms": 3.0674, "max_probability_error": 0.0, "same_draws": false}
+{"case": "logprobs", "rows": 4, "tt_ms": 18.94, "cpu_ms": 13.3875, "max_probability_error": 0.0, "same_draws": false}
+{"case": "logprobs", "rows": 16, "tt_ms": 87.8849, "cpu_ms": 67.1544, "max_probability_error": 0.0, "same_draws": false}
+{"case": "grammar", "rows": 1, "tt_ms": 2.0794, "cpu_ms": 2.2978, "max_probability_error": 0.0, "same_draws": true}
+{"case": "grammar", "rows": 4, "tt_ms": 8.5649, "cpu_ms": 6.5826, "max_probability_error": 0.0, "same_draws": true}
+{"case": "grammar", "rows": 16, "tt_ms": 35.6388, "cpu_ms": 60.3132, "max_probability_error": 0.0, "same_draws": true}
+{"edge": "grammar_logprobs", "tt_sampled_rank": 17, "cpu_sampled_rank": 1, "tt_sampled_logprob": -9.037382125854492, "cpu_sampled_logprob": -0.7978358268737793}
+{"edge": "grammar_min_tokens", "tt_ids": [0], "cpu_ids": [16]}
+{"edge": "tied_ranks", "tt_rank": 1, "cpu_rank": 2}

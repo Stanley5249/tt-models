@@ -1,0 +1,6 @@
+memory_report.py --users 16 --context 4096 --prefill 4096, with the replicated MLP (3a6015)
+mesh open                    per chip:   0.00 GiB used of 11.87 GiB, largest free 11.87 GiB
+weights                      per chip:   9.35 GiB used of 11.87 GiB, largest free 2.53 GiB
+kv 3153 blocks               per chip:  11.39 GiB used of 11.87 GiB, largest free 0.48 GiB
+decode traces up to B=16     per chip:  11.43 GiB used of 11.87 GiB, largest free 0.44 GiB
+after prefill 4096           per chip:  11.43 GiB used of 11.87 GiB, largest free 0.44 GiB

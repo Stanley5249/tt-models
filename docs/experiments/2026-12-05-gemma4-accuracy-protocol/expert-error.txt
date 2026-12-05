@@ -1,0 +1,18 @@
+Relative Frobenius error per expert against Google's weights (down_proj with
+router.per_expert_scale folded in, as Xylolabs store it). RTN is BFP4 round to
+nearest along the device's block axis. The 12 experts where Xylolabs' error is
+largest relative to RTN:
+
+ratio layer tensor     expert xylo   rtn   | layer median xylo rtn
+ 2.10 L6  down_proj     e9   0.205 0.098 | 0.114 0.098
+ 1.90 L3  down_proj     e42  0.196 0.103 | 0.116 0.099
+ 1.87 L2  down_proj     e49  0.183 0.098 | 0.119 0.100
+ 1.84 L4  down_proj     e17  0.183 0.099 | 0.120 0.099
+ 1.83 L1  down_proj     e122 0.176 0.096 | 0.116 0.098
+ 1.71 L5  down_proj     e16  0.175 0.102 | 0.115 0.099
+ 1.68 L0  down_proj     e65  0.157 0.094 | 0.116 0.098
+ 1.39 L14 down_proj     e86  0.138 0.100 | 0.107 0.098
+ 1.39 L27 down_proj     e76  0.143 0.103 | 0.104 0.097
+ 1.37 L7  down_proj     e37  0.144 0.105 | 0.114 0.100
+ 1.36 L21 down_proj     e53  0.154 0.113 | 0.106 0.097
+ 1.32 L12 down_proj     e118 0.132 0.100 | 0.109 0.099
