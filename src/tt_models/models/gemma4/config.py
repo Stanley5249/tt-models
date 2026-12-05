@@ -16,6 +16,13 @@ class Precision:
     kv_cache: ttnn.DataType = ttnn.bfloat8_b
     expert_fidelity: str = "LoFi"  # compute fidelity of the expert matmuls
 
+    def __post_init__(self):
+        # The expert matmuls accumulate in fp32 (see common.HIFI3).
+        if self.expert_fidelity not in ("LoFi", "HiFi2", "HiFi3"):
+            raise ValueError(
+                f"expert_fidelity {self.expert_fidelity} is not LoFi, HiFi2 or HiFi3"
+            )
+
     @classmethod
     def parse(cls, spec: str) -> "Precision":
         """From "experts=bfp4,expert_fidelity=HiFi2"-style overrides."""
