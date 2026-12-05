@@ -1,4 +1,4 @@
-# Gemma 4 prefill: where a 1024-token pass goes, and the all-reduce link limit
+# Gemma 4 prefill: where a 1024-token pass goes, and the cost of the all-reduce
 
 **Question.** A 1024-token prefill step delays every running decode by about 350 ms, which shows up as long gaps in streamed agentic output ([backend record](2026-12-05-vllm-tenstorrent-backend.md)). Is the pass bound by the host, by compute, or by the chip-to-chip reduction, and is there a cheap fix?
 
