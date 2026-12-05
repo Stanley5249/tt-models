@@ -1,0 +1,504 @@
+{
+  "qat": {
+    "teacher_forced": [
+      {
+        "seed": 0,
+        "kl": 1.41363447265625,
+        "top1": 0.6171875,
+        "decode_ms": 11.021484375,
+        "kl_by_offset": [
+          1.593006171875,
+          1.455925390625,
+          1.1662015625,
+          1.439404765625
+        ]
+      },
+      {
+        "seed": 1,
+        "kl": 1.4124162890625,
+        "top1": 0.615234375,
+        "decode_ms": 11.052734375,
+        "kl_by_offset": [
+          1.5758759375,
+          1.493251171875,
+          1.1722653125,
+          1.4082727343750001
+        ]
+      },
+      {
+        "seed": 2,
+        "kl": 1.425707890625,
+        "top1": 0.625,
+        "decode_ms": 11.078125,
+        "kl_by_offset": [
+          1.622893125,
+          1.507591328125,
+          1.14656046875,
+          1.425786640625
+        ]
+      }
+    ],
+    "gpqa": {
+      "correct": 13,
+      "correct_ids": [
+        0,
+        1,
+        2,
+        4,
+        5,
+        6,
+        9,
+        10,
+        11,
+        14,
+        16,
+        18,
+        19
+      ],
+      "truncated": 0,
+      "completion_tokens": 18029,
+      "seconds": 189.8
+    },
+    "timing": {
+      "c1-128-128-n8": [
+        {
+          "num_prompts": 8,
+          "completed": 8,
+          "failed": 0,
+          "total_input_tokens": 1154,
+          "total_output_tokens": 1024,
+          "mean_ttft_ms": 121.98474099932355,
+          "mean_tpot_ms": 9.775120062010151,
+          "p99_itl_ms": 29.339749796199612,
+          "output_throughput": 93.86883337676075,
+          "seed": 0
+        },
+        {
+          "num_prompts": 8,
+          "completed": 8,
+          "failed": 0,
+          "total_input_tokens": 1155,
+          "total_output_tokens": 1024,
+          "mean_ttft_ms": 119.71911224827636,
+          "mean_tpot_ms": 9.782297879918207,
+          "p99_itl_ms": 29.366581918438897,
+          "output_throughput": 93.9625051434041,
+          "seed": 1
+        },
+        {
+          "num_prompts": 8,
+          "completed": 8,
+          "failed": 0,
+          "total_input_tokens": 1154,
+          "total_output_tokens": 1024,
+          "mean_ttft_ms": 121.55815424921457,
+          "mean_tpot_ms": 9.780645534421609,
+          "p99_itl_ms": 29.36279913308681,
+          "output_throughput": 93.8504272634689,
+          "seed": 2
+        }
+      ],
+      "c4-128-128-n16": [
+        {
+          "num_prompts": 16,
+          "completed": 16,
+          "failed": 0,
+          "total_input_tokens": 2308,
+          "total_output_tokens": 2048,
+          "mean_ttft_ms": 240.922143249918,
+          "mean_tpot_ms": 14.761253949329802,
+          "p99_itl_ms": 45.1473527145572,
+          "output_throughput": 241.86237314168133,
+          "seed": 0
+        },
+        {
+          "num_prompts": 16,
+          "completed": 16,
+          "failed": 0,
+          "total_input_tokens": 2310,
+          "total_output_tokens": 2048,
+          "mean_ttft_ms": 225.1256796243979,
+          "mean_tpot_ms": 15.004119835643584,
+          "p99_itl_ms": 45.64708783756942,
+          "output_throughput": 240.1127345986665,
+          "seed": 1
+        },
+        {
+          "num_prompts": 16,
+          "completed": 16,
+          "failed": 0,
+          "total_input_tokens": 2307,
+          "total_output_tokens": 2048,
+          "mean_ttft_ms": 235.49818899937236,
+          "mean_tpot_ms": 14.809417113668125,
+          "p99_itl_ms": 45.50654024569667,
+          "output_throughput": 241.80159153333565,
+          "seed": 2
+        }
+      ]
+    },
+    "memory_per_chip": {
+      "mesh open": {
+        "used_gib": 0.0,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 11.87
+      },
+      "weights": {
+        "used_gib": 9.08,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 2.79
+      },
+      "kv 3153 blocks": {
+        "used_gib": 11.13,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 0.75
+      },
+      "decode traces up to B=16": {
+        "used_gib": 11.17,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 0.71
+      },
+      "after prefill 4096": {
+        "used_gib": 11.17,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 0.71
+      }
+    }
+  },
+  "bf16": {
+    "teacher_forced": [
+      {
+        "seed": 0,
+        "kl": 0.77892865234375,
+        "top1": 0.783203125,
+        "decode_ms": 11.025390625,
+        "kl_by_offset": [
+          1.159654375,
+          0.54115953125,
+          0.71495015625,
+          0.699950546875
+        ]
+      },
+      {
+        "seed": 1,
+        "kl": 0.755507109375,
+        "top1": 0.779296875,
+        "decode_ms": 11.050781249999998,
+        "kl_by_offset": [
+          1.107137734375,
+          0.5427664062499999,
+          0.605040625,
+          0.767083671875
+        ]
+      },
+      {
+        "seed": 2,
+        "kl": 0.76202853515625,
+        "top1": 0.775390625,
+        "decode_ms": 11.033203125,
+        "kl_by_offset": [
+          1.138230546875,
+          0.567209765625,
+          0.666111171875,
+          0.67656265625
+        ]
+      }
+    ],
+    "gpqa": {
+      "correct": 15,
+      "correct_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        9,
+        11,
+        13,
+        14,
+        16,
+        18,
+        19
+      ],
+      "truncated": 0,
+      "completion_tokens": 16828,
+      "seconds": 176.5
+    },
+    "timing": {
+      "c1-128-128-n8": [
+        {
+          "num_prompts": 8,
+          "completed": 8,
+          "failed": 0,
+          "total_input_tokens": 1154,
+          "total_output_tokens": 1024,
+          "mean_ttft_ms": 119.54950337349146,
+          "mean_tpot_ms": 9.778617084664331,
+          "p99_itl_ms": 29.290190761676055,
+          "output_throughput": 94.00189646712039,
+          "seed": 0
+        },
+        {
+          "num_prompts": 8,
+          "completed": 8,
+          "failed": 0,
+          "total_input_tokens": 1155,
+          "total_output_tokens": 1024,
+          "mean_ttft_ms": 117.85056112421444,
+          "mean_tpot_ms": 9.783773266749414,
+          "p99_itl_ms": 29.380303724319674,
+          "output_throughput": 94.07747462827234,
+          "seed": 1
+        },
+        {
+          "num_prompts": 8,
+          "completed": 8,
+          "failed": 0,
+          "total_input_tokens": 1154,
+          "total_output_tokens": 1024,
+          "mean_ttft_ms": 119.8941941238445,
+          "mean_tpot_ms": 9.780184431106388,
+          "p99_itl_ms": 29.341278105857782,
+          "output_throughput": 93.96883820534914,
+          "seed": 2
+        }
+      ],
+      "c4-128-128-n16": [
+        {
+          "num_prompts": 16,
+          "completed": 16,
+          "failed": 0,
+          "total_input_tokens": 2308,
+          "total_output_tokens": 2048,
+          "mean_ttft_ms": 233.28478731218638,
+          "mean_tpot_ms": 14.877926997033633,
+          "p99_itl_ms": 44.513889997615486,
+          "output_throughput": 241.06494851762764,
+          "seed": 0
+        },
+        {
+          "num_prompts": 16,
+          "completed": 16,
+          "failed": 0,
+          "total_input_tokens": 2310,
+          "total_output_tokens": 2048,
+          "mean_ttft_ms": 232.5953428126013,
+          "mean_tpot_ms": 14.764427680111254,
+          "p99_itl_ms": 44.225450966041535,
+          "output_throughput": 242.79438277658855,
+          "seed": 1
+        },
+        {
+          "num_prompts": 16,
+          "completed": 16,
+          "failed": 0,
+          "total_input_tokens": 2307,
+          "total_output_tokens": 2048,
+          "mean_ttft_ms": 231.8079936248978,
+          "mean_tpot_ms": 14.72775429625099,
+          "p99_itl_ms": 44.41676250222372,
+          "output_throughput": 243.43297400544517,
+          "seed": 2
+        }
+      ]
+    },
+    "memory_per_chip": {
+      "mesh open": {
+        "used_gib": 0.0,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 11.87
+      },
+      "weights": {
+        "used_gib": 9.08,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 2.79
+      },
+      "kv 3153 blocks": {
+        "used_gib": 11.13,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 0.75
+      },
+      "decode traces up to B=16": {
+        "used_gib": 11.17,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 0.71
+      },
+      "after prefill 4096": {
+        "used_gib": 11.17,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 0.71
+      }
+    }
+  },
+  "gptq": {
+    "teacher_forced": [
+      {
+        "seed": 0,
+        "kl": 1.29021017578125,
+        "top1": 0.68359375,
+        "decode_ms": 11.0625,
+        "kl_by_offset": [
+          1.64636921875,
+          1.048828046875,
+          1.259983515625,
+          1.205659921875
+        ]
+      },
+      {
+        "seed": 1,
+        "kl": 1.45812416015625,
+        "top1": 0.677734375,
+        "decode_ms": 11.0625,
+        "kl_by_offset": [
+          2.11373296875,
+          1.0456134375,
+          1.377843046875,
+          1.2953071875
+        ]
+      },
+      {
+        "seed": 2,
+        "kl": 1.3833826953125,
+        "top1": 0.6796875,
+        "decode_ms": 11.029296874999998,
+        "kl_by_offset": [
+          1.798188046875,
+          1.08735359375,
+          1.25050640625,
+          1.397482734375
+        ]
+      }
+    ],
+    "gpqa": {
+      "correct": 15,
+      "correct_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        8,
+        9,
+        11,
+        13,
+        14,
+        16,
+        18,
+        19
+      ],
+      "truncated": 0,
+      "completion_tokens": 18215,
+      "seconds": 191.7
+    },
+    "timing": {
+      "c1-128-128-n8": [
+        {
+          "num_prompts": 8,
+          "completed": 8,
+          "failed": 0,
+          "total_input_tokens": 1154,
+          "total_output_tokens": 1024,
+          "mean_ttft_ms": 118.87458112323657,
+          "mean_tpot_ms": 9.785483686046494,
+          "p99_itl_ms": 29.452204656990943,
+          "output_throughput": 93.9915750275943,
+          "seed": 0
+        },
+        {
+          "num_prompts": 8,
+          "completed": 8,
+          "failed": 0,
+          "total_input_tokens": 1155,
+          "total_output_tokens": 1024,
+          "mean_ttft_ms": 118.35017112207424,
+          "mean_tpot_ms": 9.78076325792624,
+          "p99_itl_ms": 29.313574949046597,
+          "output_throughput": 94.07074466511841,
+          "seed": 1
+        },
+        {
+          "num_prompts": 8,
+          "completed": 8,
+          "failed": 0,
+          "total_input_tokens": 1154,
+          "total_output_tokens": 1024,
+          "mean_ttft_ms": 119.77008324902272,
+          "mean_tpot_ms": 9.778708538381286,
+          "p99_itl_ms": 29.380311850691214,
+          "output_throughput": 93.99075953345066,
+          "seed": 2
+        }
+      ],
+      "c4-128-128-n16": [
+        {
+          "num_prompts": 16,
+          "completed": 16,
+          "failed": 0,
+          "total_input_tokens": 2308,
+          "total_output_tokens": 2048,
+          "mean_ttft_ms": 234.26265225316456,
+          "mean_tpot_ms": 14.721700051662147,
+          "p99_itl_ms": 44.51964499312453,
+          "output_throughput": 243.2384873494641,
+          "seed": 0
+        },
+        {
+          "num_prompts": 16,
+          "completed": 16,
+          "failed": 0,
+          "total_input_tokens": 2310,
+          "total_output_tokens": 2048,
+          "mean_ttft_ms": 221.14605318711256,
+          "mean_tpot_ms": 14.907580716559226,
+          "p99_itl_ms": 44.6969870815519,
+          "output_throughput": 241.9573513742478,
+          "seed": 1
+        },
+        {
+          "num_prompts": 16,
+          "completed": 16,
+          "failed": 0,
+          "total_input_tokens": 2307,
+          "total_output_tokens": 2048,
+          "mean_ttft_ms": 232.18731924953318,
+          "mean_tpot_ms": 14.459407761804204,
+          "p99_itl_ms": 43.1486671626044,
+          "output_throughput": 247.37494988782456,
+          "seed": 2
+        }
+      ]
+    },
+    "memory_per_chip": {
+      "mesh open": {
+        "used_gib": 0.0,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 11.87
+      },
+      "weights": {
+        "used_gib": 9.08,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 2.79
+      },
+      "kv 3153 blocks": {
+        "used_gib": 11.13,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 0.75
+      },
+      "decode traces up to B=16": {
+        "used_gib": 11.17,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 0.71
+      },
+      "after prefill 4096": {
+        "used_gib": 11.17,
+        "capacity_gib": 11.87,
+        "largest_free_gib": 0.71
+      }
+    }
+  }
+}

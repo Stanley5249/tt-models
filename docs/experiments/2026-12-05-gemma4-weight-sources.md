@@ -1,0 +1,68 @@
+# Gemma 4 checkpoint comparison on the N300d
+
+Use Google's original BF16 checkpoint with the existing TTNN packing as the default. Compared with Q4_0 QAT, it reduces mean KL to the original FP32 reference by 46%, improves top-1 agreement by 16.0 percentage points, and uses the same DRAM. Both non-QAT checkpoints answered 15 of the first 20 GPQA Diamond questions correctly, compared with 13 for Q4_0 QAT. The GPQA sample gives a two-question margin, so the recommendation rests chiefly on the consistent teacher-forced improvement and similar serving cost.
+
+This N300d run tests Google's original BF16 weights and the Xylolabs GPTQ export derived from those weights. The earlier Xylolabs run used a QAT-derived export and predates the corrected teacher-forced comparison. [Earlier Xylolabs run](2026-12-05-xylolabs-bfp4.md)
+
+**Checkpoints.** All checkpoint files came from the default Hugging Face cache. The two Google snapshots each contain 51.61 GB of weight shards and the Xylolabs snapshot contains 53.09 GB. The revision pins below identify the exact snapshots.
+
+| Label | Checkpoint | Revision |
+| --- | --- | --- |
+| Q4_0 QAT | [Google Q4_0 QAT, unquantized export](https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-unquantized/tree/f1e06dc520982d9b9edd76859fdb7ab209449949) | f1e06d |
+| Google BF16 | [Google original instruction-tuned BF16](https://huggingface.co/google/gemma-4-26B-A4B-it/tree/4d7ae4984b7db7de8f8457170b3f1a419ee76d52) | 4d7ae4 |
+| Xylolabs GPTQ | [Xylolabs non-QAT export, `bfp4/`](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-it-Tenstorrent-Tensix/tree/f368fbdf2493a423fa6d99a2a8a4bc38963bc118/bfp4) | f368fb |
+
+Xylolabs names Google's original instruction-tuned checkpoint as its source. The two non-QAT snapshots have byte-identical model configurations. The tied embedding, final norm, and three norm or router tensors per layer also match bit for bit. The export's manifest specifies GPTQ with exponent search for attention, shared MLP and routed-expert projections. The safetensors store the resulting BFP4-grid values as BF16. The intended TTNN pack transposes each projection to `[in, out]`, then tilizes it with groups of 16 adjacent output values sharing an exponent. The publisher's helper round-tripped all 205 matched attention and MLP projections through device DRAM with zero changes. The project's `bfp_grid.py` checked 295 tensors in the backend's prefill and decode layouts and found zero off-grid tensors. This covered the routed experts, whose keys lack the publisher's required `.weight` suffix. The backend's tile-aligned layout preserves each exponent block. TTNN can store those same BFP4-grid values in BFP8 for attention and the shared MLP. The publisher folds each expert's router scale into its down projection before quantizing and writes the corresponding scale as 1.0. [Quantization manifest](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-it-Tenstorrent-Tensix/blob/f368fbdf2493a423fa6d99a2a8a4bc38963bc118/bfp4/quant4.json), [Xylolabs packing script](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-it-Tenstorrent-Tensix/blob/f368fbdf2493a423fa6d99a2a8a4bc38963bc118/bfp4/pack_tensix.py)
+
+**Setup.** N300d, Wormhole TP=2, tt-models inference at 548d02, with the beginning-of-sequence fix from a53934 applied in 1996a0. The original-reference pass uses the precomputed reference selector from 0629cd. The runtime uses TTNN 0.82.0+conda.1 and vLLM 0.32.0. All runs use the existing expert BFP4 and attention, shared MLP, output head and KV BFP8 settings, plus the default BF16 tensors and LoFi expert matmuls.
+
+- Teacher-forced evaluation uses batch 1 with tracing, 128 prompt tokens, 128 decode positions at each offset (0, 1024, 2048, 3072), and perturbation seeds 0–2. Every window begins with a beginning-of-sequence token. All three checkpoints use the same four logit files, computed with FP32 arithmetic from Google's original non-QAT BF16 snapshot. Divergence is KL(reference || candidate). The input tokens come from the corrected comparison's existing README windows and tokenizer for all runs.
+- GPQA Diamond uses IDs 0–19 at the pinned dataset revision used by `gpqa_eval.py`. Every server uses the pinned QAT tokenizer and chat template, temperature 1, top-p 0.95, top-k 20, seed 42, thinking off, and a 32,768-token cap. Scoring is exact match.
+- Serving timing uses the original `bench_tis.py` greedy workloads with nominal 128 input and 128 output tokens, at concurrency 1 and 4. The first run of each point warms up the server. The next three use seeds 0–2. The chat template brings the mean input length to 144 tokens. All three checkpoints use the same CPU governor (`powersave`).
+- DRAM is TTNN allocator usage per chip. The standalone memory run holds weights, KV for 16 users at 4,096 tokens, and decode traces through batch 16. It samples at stage boundaries and after a 4,096-token prefill.
+
+```sh
+pixi run python scripts/accuracy/compare.py --model "$snapshot" --trace \
+    --decode-steps 128 --offsets 0 1024 2048 3072 --perturb "$seed" \
+    --ref-suffix=-original-4d7ae4-fp32 --out "$file"
+pixi run python scripts/profile/memory_report.py --model "$snapshot" \
+    --users 16 --context 4096 --prefill 4096
+GEMMA4_MODEL="$snapshot" just serve-gemma4 --tokenizer "$qat_snapshot"
+pixi run --script scripts/accuracy/gpqa_eval.py -- --count 20 --out "$out"
+pixi run python scripts/serve/bench_tis.py "$label" c1-128-128-n8 c4-128-128-n16
+```
+
+To regenerate the four logit files, use the experiment reference script with the original checkpoint snapshot as its argument. It runs the existing layer-streaming `Reference` in FP32 over the corrected evaluation's input windows. [Reference script](2026-12-05-gemma4-weight-sources/source-reference.sh) The reference hashes are recorded with the data.
+
+## Accuracy
+
+The teacher-forced scores average 1,536 decode positions per checkpoint (four windows × 128 steps × three seeds). Prefill rows are in the raw data.
+
+| Checkpoint    | KL to original FP32 ↓ | Top-1 agreement ↑ | GPQA Diamond |
+| ------------- | --------------------: | ----------------: | -----------: |
+| Q4_0 QAT      |                 1.417 |             61.9% |  13/20 (65%) |
+| Google BF16   |                 0.765 |             77.9% |  15/20 (75%) |
+| Xylolabs GPTQ |                 1.377 |             68.0% |  15/20 (75%) |
+
+Google BF16 has the lowest KL in every window and at each matched seed. Its mean KL is 44% lower than Xylolabs GPTQ. The result applies to the whole published GPTQ export, including its BFP4-grid attention and shared MLP.
+
+Each alternative gets three QAT misses right and misses one QAT correct answer. The two alternatives disagree on two questions and win one apiece. All runs finish within the cap. Mean completion lengths are 901 tokens for QAT, 841 for Google BF16, and 911 for Xylolabs GPTQ.
+
+## Serving and DRAM
+
+Values are means of the three measured repeats. Time to first token (TTFT) includes prefill. Time per output token (TPOT) excludes the first token. Throughput counts output tokens across all requests.
+
+| Checkpoint    | Concurrency | TTFT (ms) | TPOT (ms) | Output tok/s |
+| ------------- | ----------: | --------: | --------: | -----------: |
+| Q4_0 QAT      |           1 |     121.1 |      9.78 |         93.9 |
+| Google BF16   |           1 |     119.1 |      9.78 |         94.0 |
+| Xylolabs GPTQ |           1 |     119.0 |      9.78 |         94.0 |
+| Q4_0 QAT      |           4 |     233.8 |     14.86 |        241.3 |
+| Google BF16   |           4 |     232.6 |     14.79 |        242.4 |
+| Xylolabs GPTQ |           4 |     229.2 |     14.70 |        244.2 |
+
+All timing requests succeeded. The three checkpoints differ by at most 1.2% in mean output throughput at concurrency 4. All three used 9.08 GiB per chip for weights, 11.13 GiB after KV allocation, and 11.17 GiB after trace capture and prefill, out of 11.87 GiB. The serving runs each reported 3,101 KV blocks.
+
+## Data
+
+The data contains KL and top-1 agreement by position, per-question GPQA scores, per-repeat serving and memory measurements, reference hashes, and the packing and grid checks. GPQA records contain scores and token counts. [Experiment data](2026-12-05-gemma4-weight-sources/)
