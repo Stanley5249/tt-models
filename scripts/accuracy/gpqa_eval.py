@@ -63,6 +63,12 @@ def main():
     ap.add_argument("--model", default="gemma4")
     ap.add_argument("--count", type=int, default=10)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument(
+        "--sampling-seed",
+        type=int,
+        default=SEED,
+        help="request seed; the choice shuffle stays at seed 42",
+    )
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "summary.json").unlink(
@@ -83,7 +89,7 @@ def main():
                 "temperature": 1.0,
                 "top_p": 0.95,
                 "top_k": 20,
-                "seed": SEED,
+                "seed": args.sampling_seed,
                 "chat_template_kwargs": {"enable_thinking": False},
                 "stop": stops,
             }
@@ -111,6 +117,7 @@ def main():
     correct = sum(r["correct"] for r in rows)
     summary = {
         "questions": len(rows),
+        "sampling_seed": args.sampling_seed,
         "correct": correct,
         "accuracy": correct / len(rows),
         "first10_correct": sum(r["correct"] for r in rows[:10]),
