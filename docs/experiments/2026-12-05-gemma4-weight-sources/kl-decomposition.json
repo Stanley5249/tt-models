@@ -1,0 +1,126 @@
+{
+  "model_change_original_fp32_vs_qat_fp32": [
+    {
+      "offset": 0,
+      "prefill_kl": 0.2728114181411044,
+      "decode_kl": 1.5953892067029045,
+      "decode_top1": 0.625
+    },
+    {
+      "offset": 1024,
+      "prefill_kl": 0.9432949140773866,
+      "decode_kl": 1.3756649808674193,
+      "decode_top1": 0.6328125
+    },
+    {
+      "offset": 2048,
+      "prefill_kl": 0.0029320797984011783,
+      "decode_kl": 1.149624763944069,
+      "decode_top1": 0.6796875
+    },
+    {
+      "offset": 3072,
+      "prefill_kl": 3.575227541478003,
+      "decode_kl": 1.4278240378414608,
+      "decode_top1": 0.625
+    }
+  ],
+  "bfp_weights_qat_vs_qat_fp32": {
+    "bfp-projections": {
+      "decode_kl": 0.1573,
+      "decode_top1": 0.8633
+    },
+    "tt-vs-bfp-projections": {
+      "decode_kl": 0.0667,
+      "decode_top1": 0.9258
+    },
+    "packed-device": {
+      "decode_kl": 0.1447,
+      "decode_top1": 0.8652
+    },
+    "tt-vs-packed-device": {
+      "decode_kl": 0.0592,
+      "decode_top1": 0.9355
+    },
+    "tt-vs-exact": {
+      "decode_kl": 0.144,
+      "decode_top1": 0.8496
+    }
+  },
+  "bfp_weights_original_vs_original_fp32": {
+    "bfp-projections": {
+      "decode_kl": 0.7164,
+      "decode_top1": 0.7793
+    },
+    "tt-vs-bfp-projections": {
+      "decode_kl": 0.3569,
+      "decode_top1": 0.8691
+    },
+    "bfp-dense-only": {
+      "decode_kl": 0.3231,
+      "decode_top1": 0.8809
+    },
+    "bfp-experts-only": {
+      "decode_kl": 0.7287,
+      "decode_top1": 0.7871
+    },
+    "packed-device": {
+      "decode_kl": 0.7383,
+      "decode_top1": 0.7754
+    },
+    "tt-vs-packed-device": {
+      "decode_kl": 0.3752,
+      "decode_top1": 0.8633
+    },
+    "tt-vs-exact": {
+      "decode_kl": 0.7789,
+      "decode_top1": 0.7832
+    }
+  },
+  "cpu_bf16_arithmetic_vs_own_fp32": {
+    "qat": [
+      {
+        "offset": 0,
+        "decode_kl": 0.10759002999410117,
+        "decode_top1": 0.8984375
+      },
+      {
+        "offset": 1024,
+        "decode_kl": 0.03287223080182099,
+        "decode_top1": 0.9140625
+      },
+      {
+        "offset": 2048,
+        "decode_kl": 0.022615020358697967,
+        "decode_top1": 0.9765625
+      },
+      {
+        "offset": 3072,
+        "decode_kl": 0.047108849269602585,
+        "decode_top1": 0.9375
+      }
+    ],
+    "original": [
+      {
+        "offset": 0,
+        "decode_kl": 0.43987515504906993,
+        "decode_top1": 0.8515625
+      },
+      {
+        "offset": 1024,
+        "decode_kl": 0.12370235363037554,
+        "decode_top1": 0.90625
+      },
+      {
+        "offset": 2048,
+        "decode_kl": 0.40500975682851204,
+        "decode_top1": 0.8984375
+      },
+      {
+        "offset": 3072,
+        "decode_kl": 0.2209059139484486,
+        "decode_top1": 0.8984375
+      }
+    ]
+  }
+}

@@ -1,6 +1,6 @@
 # Gemma 4 checkpoint comparison on the N300d
 
-Use Google's original BF16 checkpoint with the existing TTNN packing as the default. Compared with Q4_0 QAT, it reduces mean KL to the original FP32 reference by 46%, improves top-1 agreement by 16.0 percentage points, and uses the same DRAM. Both non-QAT checkpoints answered 15 of the first 20 GPQA Diamond questions correctly, compared with 13 for Q4_0 QAT. The GPQA sample gives a two-question margin, so the recommendation rests chiefly on the consistent teacher-forced improvement and similar serving cost.
+Google's original BF16 checkpoint, packed by TTNN with the existing precision settings, stays closest to the original Gemma 4 in FP32. Its mean KL is 0.765, against 1.377 for Xylolabs GPTQ and 1.417 for Q4_0 QAT, at the same DRAM and speed. Three GPQA sampling seeds on the first 20 questions give 46/60, 44/60 and 41/60 in that order. These GPQA gaps come from five questions and are not significant. Q4_0 QAT is not a quantized copy of the original. It differs from the original by KL 1.387 before any TT quantization, but it loses far less than the original under the same BFP4/BFP8 packing (0.157 against 0.716).
 
 This N300d run tests Google's original BF16 weights and the Xylolabs GPTQ export derived from those weights. The earlier Xylolabs run used a QAT-derived export and predates the corrected teacher-forced comparison. [Earlier Xylolabs run](2026-12-05-xylolabs-bfp4.md)
 
@@ -36,17 +36,28 @@ To regenerate the four logit files, use the experiment reference script with the
 
 ## Accuracy
 
-The teacher-forced scores average 1,536 decode positions per checkpoint (four windows × 128 steps × three seeds). Prefill rows are in the raw data.
+The teacher-forced scores average 1,536 decode positions per checkpoint (four windows × 128 steps × three perturbation seeds). Prefill rows are in the raw data. GPQA uses the first 20 questions with sampling seeds 42, 0 and 1. The choice shuffle stays at seed 42.
 
-| Checkpoint    | KL to original FP32 ↓ | Top-1 agreement ↑ | GPQA Diamond |
-| ------------- | --------------------: | ----------------: | -----------: |
-| Q4_0 QAT      |                 1.417 |             61.9% |  13/20 (65%) |
-| Google BF16   |                 0.765 |             77.9% |  15/20 (75%) |
-| Xylolabs GPTQ |                 1.377 |             68.0% |  15/20 (75%) |
+| Checkpoint | KL to original FP32 ↓ | Top-1 agreement ↑ | GPQA seed 42 | Seed 0 | Seed 1 | GPQA total |
+| --- | --: | --: | --: | --: | --: | --: |
+| Q4_0 QAT | 1.417 | 61.9% | 13 | 16 | 12 | 41/60 |
+| Google BF16 | 0.765 | 77.9% | 15 | 17 | 14 | 46/60 |
+| Xylolabs GPTQ | 1.377 | 68.0% | 15 | 15 | 14 | 44/60 |
 
 Google BF16 has the lowest KL in every window and at each matched seed. Its mean KL is 44% lower than Xylolabs GPTQ. The result applies to the whole published GPTQ export, including its BFP4-grid attention and shared MLP.
 
-Each alternative gets three QAT misses right and misses one QAT correct answer. The two alternatives disagree on two questions and win one apiece. All runs finish within the cap. Mean completion lengths are 901 tokens for QAT, 841 for Google BF16, and 911 for Xylolabs GPTQ.
+The sampling seed alone moves a checkpoint's GPQA score by up to four questions. Per question, Google BF16 and Q4_0 QAT differ on five of the 20, and Google BF16 scores higher on four of them. One Q4_0 QAT run reached the 32,768-token cap. The first-20 sample cannot separate the three checkpoints.
+
+**KL decomposition.** KL to the original FP32 reference mixes the difference between the checkpoints themselves with the quantization loss. The parent of Google BF16 and Xylolabs GPTQ is the original checkpoint. The parent of Q4_0 QAT is its own unquantized export. All runs below use the same four windows and the unperturbed seed. "BFP weights" runs the parent's layers on CPU in FP32 with the projection weights read back from the device, so it isolates the weight quantization from TT arithmetic.
+
+| Checkpoint | Parent vs original, FP32 | BF16 arithmetic vs parent | BFP weights vs parent | TT vs parent | TT vs original |
+| --- | --: | --: | --: | --: | --: |
+| Q4_0 QAT | 1.387 | 0.053 | 0.145 | 0.144 | 1.417 |
+| Google BF16 | 0 | 0.297 | 0.738 | 0.779 | 0.765 |
+
+The two parents agree on the top token at only 64.1% of positions. For Q4_0 QAT, the weight packing alone accounts for its whole TT loss (0.145 against 0.144), and BF16 arithmetic costs 0.053. The original checkpoint is about five times as sensitive to both. Its expert BFP4 packing alone gives 0.729, and the BFP8 attention and shared MLP alone give 0.323. The relative error of the packed expert weights is similar (0.116 for the original and 0.101 for Q4_0 QAT), so the difference lies in how the model responds to the error, not in the error's size. The last column for Google BF16 is the three-seed mean, and the others are the unperturbed seed.
+
+The audit also checked the evaluation. Recomputing KL in FP64 changed per-row values by at most 0.0024 (fix 758ae2). Shifting the reference by one token raised KL above 11 in every window. The original FP32 reference regenerated bit for bit.
 
 ## Serving and DRAM
 
@@ -65,4 +76,4 @@ All timing requests succeeded. The three checkpoints differ by at most 1.2% in m
 
 ## Data
 
-The data contains KL and top-1 agreement by position, per-question GPQA scores, per-repeat serving and memory measurements, reference hashes, and the packing and grid checks. GPQA records contain scores and token counts. [Experiment data](2026-12-05-gemma4-weight-sources/)
+The data contains KL and top-1 agreement by position, per-question GPQA scores for every seed, the KL decomposition, per-repeat serving and memory measurements, reference hashes, and the packing and grid checks. GPQA records contain scores and token counts. `gpqa-seeds.sh` serves one checkpoint and runs GPQA for each sampling seed. The decomposition scripts stay with the raw logits in the root checkout's untracked `artifacts/`: `checkpoint-choice-1205/model_change.py` compares the cached FP32 references, `kl-audit-1205/cpu_audit.py` runs BF16 arithmetic and `kl-audit-1205/packed_audit.py` reads the device weights back into the CPU model. [Experiment data](2026-12-05-gemma4-weight-sources/)
