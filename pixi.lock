@@ -47,12 +47,12 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
       - conda: https://github.com/Stanley5249/tt-metal/releases/download/v0.82.0-conda.1/tt-metal-0.82.0%2Bconda.1-0.conda
-      - pypi: ../../../../vllm-tenstorrent
       - pypi: ./
       - pypi: direct+https://download.pytorch.org/whl/cpu/torch-2.14.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: direct+https://download.pytorch.org/whl/cpu/torchvision-0.29.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.82.0-conda.1/ttnn-0.82.0%2Bconda.1-cp312-cp312-linux_x86_64.whl
       - pypi: git+https://github.com/Stanley5249/tt-scope.git?tag=v0.5.0#85cf8bb9eea4e4677b27fa777d030292c0698a44
+      - pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=880b0567016bb32acea65b1ae35edb81fa20c433#880b0567016bb32acea65b1ae35edb81fa20c433
       - pypi: git+https://github.com/vllm-project/vllm.git?rev=d865a269aa219b5cdebd9a6388711e90cc603e07#d865a269aa219b5cdebd9a6388711e90cc603e07
       - pypi: https://files.pythonhosted.org/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/05/6d/78dc67a9e779e594b49bf62604034d3a6aa428a55afc729cafda4b7333e1/googleapis_common_protos-1.76.0-py3-none-any.whl
@@ -697,14 +697,6 @@ packages:
   - zstd
   license: Apache-2.0
   timestamp: 1795260434316
-- pypi: ../../../../vllm-tenstorrent
-  name: vllm-tenstorrent
-  requires_dist:
-  - numpy
-  - torch
-  - ttnn
-  - vllm
-  requires_python: '>=3.12,<3.13'
 - pypi: ./
   name: tt-models
   requires_python: '>=3.12'
@@ -763,6 +755,15 @@ packages:
   - transformers>=5.16.1,<5.17 ; extra == 'vllm'
   - vllm @ git+https://github.com/vllm-project/vllm.git@v0.32.0 ; extra == 'vllm'
   - vllm-tt-plugin @ git+https://github.com/tenstorrent/vllm-tt-plugin.git@0c12fd04f7a9b8d96169f5df4f0928e544e12fa9 ; extra == 'vllm'
+  requires_python: '>=3.12,<3.13'
+- pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=880b0567016bb32acea65b1ae35edb81fa20c433#880b0567016bb32acea65b1ae35edb81fa20c433
+  name: vllm-tenstorrent
+  version: 0.1.0
+  requires_dist:
+  - numpy
+  - torch
+  - ttnn
+  - vllm
   requires_python: '>=3.12,<3.13'
 - pypi: git+https://github.com/vllm-project/vllm.git?rev=d865a269aa219b5cdebd9a6388711e90cc603e07#d865a269aa219b5cdebd9a6388711e90cc603e07
   name: vllm
