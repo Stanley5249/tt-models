@@ -17,7 +17,7 @@ Each point has one discarded warm-up and three measured runs with seeds 0 to 2. 
 **Result.** Serving points, mean of three runs:
 
 | Point | TTFT old | TTFT new | TPOT old | TPOT new | p99 gap old | p99 gap new | tok/s old | tok/s new |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| --- | --: | --: | --: | --: | --: | --: | --: | --: |
 | c1-128 | 149 ms | 148 ms | 9.6 ms | 9.6 ms | 29.3 ms | 17.2 ms | 93.9 | 94.0 |
 | c1-2048 | 757 ms | 752 ms | 10.2 ms | 10.2 ms | 31.3 ms | 21.0 ms | 62.2 | 62.3 |
 | c4-128 | 361 ms | 359 ms | 14.1 ms | 14.2 ms | 44.5 ms | 29.1 ms | 237.7 | 237.3 |
@@ -29,12 +29,12 @@ No request failed. The range of three runs, max minus min over the mean, was und
 
 Agentic, TTFT over all turns and TPOT:
 
-| Run | TTFT old | TTFT new | TPOT old | TPOT new |
-| --- | ---: | ---: | ---: | ---: |
-| 1 client (old: two runs, equal) | 0.646 s | 0.634 s | 10.9 ms | 10.9 ms |
-| 4 clients, 1st after the 1-client run | 0.850 s | 0.889 s | 21.4 ms | 22.2 ms |
-| 4 clients, 2nd | 1.333 s | 1.134 s | 23.5 ms | 25.1 ms |
-| 4 clients, 3rd | 1.250 s | 1.282 s | 24.1 ms | 23.8 ms |
+| Run                                   | TTFT old | TTFT new | TPOT old | TPOT new |
+| ------------------------------------- | -------: | -------: | -------: | -------: |
+| 1 client (old: two runs, equal)       |  0.646 s |  0.634 s |  10.9 ms |  10.9 ms |
+| 4 clients, 1st after the 1-client run |  0.850 s |  0.889 s |  21.4 ms |  22.2 ms |
+| 4 clients, 2nd                        |  1.333 s |  1.134 s |  23.5 ms |  25.1 ms |
+| 4 clients, 3rd                        |  1.250 s |  1.282 s |  24.1 ms |  23.8 ms |
 
 At 4 clients the TTFT of one server's runs ranges by 57% of the lowest run on the old backend (4 runs with `old-py`) and 44% on the new one, with a prefix cache hit rate of about 90% in the logs of both. They differ in how many gaps between streamed tokens exceed 100 ms: 74 to 126 on the old backend and 99 to 148 on the new one, out of 8128. The client does not see which server step caused a gap; a decode waiting behind a prefill step is consistent with their 300 to 700 ms length. The p99 gap lands on such a gap or just below it, so it jumps between 20 ms and 460 ms and is not a useful 4-client metric here. These runs do not resolve a backend difference at 4 clients. The old backend's baseline run earlier that day (`old-py`, 0.870 s) matches its first run here.
 
