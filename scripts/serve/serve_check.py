@@ -28,9 +28,8 @@ with the same request run alone:
 - tools: tool_choice auto, required and named, with and without thinking: a
   required or named choice must return a call (the named one) even for a
   prompt that needs no tool, and auto must still answer such a prompt in text.
-  vLLM enforces required and named choices for Gemma 4 only once it sets a
-  structural tag for its tool format (vllm-project/vllm#53363), so those
-  cases fail until then.
+  Also checks streamed forced calls. Use the Python frontend for enforcement
+  through the Gemma 4 structural tag (vllm-project/vllm#53363).
 
 The prefix check compares a cache hit with a fresh prefill: the hit reads BFP8
 K/V from the cache where the fresh prefill used BF16 rows, so a near-tie can
@@ -428,6 +427,31 @@ CLOCK = {
 }
 
 
+def streamed_tool_names(url: str, body: dict[str, object]) -> list[str]:
+    """Collect tool deltas and verify that each call has object arguments."""
+    calls: dict[int, tuple[str, list[str]]] = {}
+    with post(
+        url, "/v1/chat/completions", {**body, "stream": True}, stream=True
+    ) as response:
+        for raw in response:
+            line = raw.decode().strip()
+            if not line.startswith("data: ") or line == "data: [DONE]":
+                continue
+            for choice in json.loads(line[6:])["choices"]:
+                for call in choice["delta"].get("tool_calls") or []:
+                    function = call.get("function") or {}
+                    index = call["index"]
+                    name, args = calls.get(index, ("", []))
+                    args.append(function.get("arguments") or "")
+                    calls[index] = (function.get("name") or name, args)
+    names = []
+    for name, args in calls.values():
+        if not name or not isinstance(json.loads("".join(args)), dict):
+            raise ValueError("invalid streamed tool call")
+        names.append(name)
+    return names
+
+
 def check_tools(url: str):
     """Tool calls through vLLM's gemma4 parser; see the module docstring."""
     tools = [WEATHER, CLOCK]
@@ -481,6 +505,18 @@ def check_tools(url: str):
                 flush=True,
             )
             ok &= good
+            if not thinking and choice != "auto":
+                streamed = streamed_tool_names(url, body)
+                good = bool(streamed) and (
+                    set(streamed) <= want
+                    if isinstance(want, set)
+                    else streamed == [want]
+                )
+                print(
+                    f"[{'OK' if good else 'DIFF'}] streamed {label}: {streamed}",
+                    flush=True,
+                )
+                ok &= good
     return ok
 
 

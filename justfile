@@ -20,7 +20,13 @@ install:
 # The served name must match the client's model ID.
 [doc("Serve Gemma 4 26B-A4B as model \"gemma4\"; extra vllm serve flags pass through.")]
 serve-gemma4 *args:
-    VLLM_USE_RUST_FRONTEND="${VLLM_USE_RUST_FRONTEND:-1}" pixi run vllm serve "$GEMMA4_MODEL" \
+    export VLLM_USE_RUST_FRONTEND="${VLLM_USE_RUST_FRONTEND:-1}"; \
+    if [ "$VLLM_USE_RUST_FRONTEND" = 0 ]; then \
+        set -- --tool-parser-plugin src/tt_models/models/gemma4/tool_parser.py --tool-call-parser gemma4_tt "$@"; \
+    else \
+        set -- --tool-call-parser gemma4 "$@"; \
+    fi; \
+    pixi run vllm serve "$GEMMA4_MODEL" \
         --host "{{ host }}" --port "{{ port }}" \
         --served-model-name gemma4 \
         --block-size 64 \
@@ -28,7 +34,7 @@ serve-gemma4 *args:
         --max-model-len 32768 \
         --max-num-batched-tokens 1024 \
         --language-model-only \
-        --enable-auto-tool-choice --tool-call-parser gemma4 \
+        --enable-auto-tool-choice \
         --reasoning-parser gemma4 \
         --default-chat-template-kwargs '{"enable_thinking": true}' \
         --shutdown-timeout 60 \
