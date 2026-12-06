@@ -114,3 +114,13 @@ def test_tool_parser_replaces_gemma4():
     parser = ToolParserManager.get_tool_parser("gemma4")
     assert parser is tool_parser.Gemma4ToolParser
     assert parser.structural_tag_model == tool_parser.TAG_MODEL
+
+
+def test_gemma4_config_rejects_unknown_keys():
+    from pydantic import ValidationError
+
+    from tt_models.models.gemma4.tenstorrent import Gemma4Config
+
+    assert Gemma4Config.model_validate({"kv_pool_gib": "0.2"}).kv_pool_gib == 0.2
+    with pytest.raises(ValidationError):
+        Gemma4Config.model_validate({"kv_pool": 1})

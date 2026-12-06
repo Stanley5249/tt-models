@@ -356,7 +356,8 @@ def check_fallback(url: str):
 def check_preempt(url: str):
     """Start the server with a pool too small for four of these requests:
 
-        GEMMA4_KV_POOL_GIB=0.2 just serve-gemma4 --max-model-len 4096
+        just serve-gemma4 google/gemma-4-26B-A4B-it --max-model-len 4096 \
+            --additional-config.tenstorrent.kv_pool_gib 0.2
 
     vLLM admits a request only when its prompt fits, so the four short prompts
     start together and run out of KV pages as they grow: at 1,560 tokens each

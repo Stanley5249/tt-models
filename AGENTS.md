@@ -5,6 +5,10 @@
 - `just check` runs the format checks, ruff and pyrefly.
 - `just test` runs the host tests, and `pixi run pytest -m device` the N300 ones.
 
+## Configuration
+
+Follow vllm-tenstorrent's configuration rules in its `AGENTS.md`: vLLM settings stay vLLM flags or config files, and model settings are keys of `additional_config["tenstorrent"]` in the model's Pydantic `config_type`, such as `Gemma4Config`. Add no `GEMMA4_` environment variables. Declare every third-party package that `src/` imports in `[project.dependencies]`, and the scripts' imports in the `dev` group.
+
 ## Documentation
 
 - Use [docs/glossary.md](docs/glossary.md) for shared terminology. Define terms there and explain them briefly on first use when a report needs it.

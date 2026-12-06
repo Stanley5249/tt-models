@@ -77,7 +77,7 @@ Run what the change can affect, from the repository root, with no other job on t
 | Standalone speed | `py scripts/bench/decode.py --batches 1 4 16 --steps 100 [--kind sample]`, `py scripts/bench/prefill.py` |
 | Decode stalls | `py scripts/bench/stress.py --rows 16 --waves 200` |
 | Serving lifecycle | `py scripts/serve/serve_check.py` against a running server |
-| Preemption | `GEMMA4_KV_POOL_GIB=0.2 just serve-gemma4 --max-model-len 4096`, then `py scripts/serve/serve_check.py preempt` |
+| Preemption | `just serve-gemma4 google/gemma-4-26B-A4B-it --max-model-len 4096 --additional-config.tenstorrent.kv_pool_gib 0.2`, then `py scripts/serve/serve_check.py preempt` |
 | Serving speed | `py scripts/serve/bench_tis.py <label> c1-128-128-n8 c16-128-128-n64-sampled c1-2048-128-n4 c16-1024-256-n32-sampled` |
 
 Accuracy needs 3 seeds and speed a baseline run ([experiments](experiments/README.md)). A change that keeps the numerics leaves `compare.py`'s metrics identical.

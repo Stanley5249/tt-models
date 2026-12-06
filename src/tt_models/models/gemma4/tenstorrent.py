@@ -13,14 +13,14 @@ replays without host input while its rows stay the same. Any other sampling
 reads the logits to the host.
 """
 
-import os
 import time
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 import numpy as np
 import torch
 from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 from vllm.config import VllmConfig
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -28,7 +28,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheLayerConfig
-from vllm_tenstorrent.model import Batch, MeshSpec, StepOutput
+from vllm_tenstorrent.model import Batch, MeshSpec, StepOutput, model_settings
 
 from tt_models.common.mesh import KERNEL_CONFIG
 from tt_models.models.gemma4.checkpoint import Checkpoint, attention_dims
@@ -45,15 +45,24 @@ from tt_models.models.gemma4.model import (
 )
 from tt_models.models.gemma4.ops.sampling import MAX_TOP_K
 
-# Device DRAM per chip for the shared KV pool; the rest of the 11.87 GiB holds the
-# weights, prefill activations, decode traces and their inputs.
-# GEMMA4_KV_POOL_GIB overrides it, for example to force preemption in a test.
-KV_POOL_BYTES = int(float(os.environ.get("GEMMA4_KV_POOL_GIB", "2.0")) * 2**30)
 BFP8_BYTES = 1088 / 1024  # per value: BFP8 tiles carry one exponent per 16 values
 # Three decode traces per batch size (greedy, sampled, full logits).
 TRACE_REGION_BYTES = 80_000_000
 # The sliding layers' block size; the global layers' blocks hold the same bytes.
 BLOCK_SIZE = 64
+
+
+class Gemma4Config(BaseModel):
+    """Gemma 4's keys of vLLM's `additional_config["tenstorrent"]`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    # Device DRAM per chip for the shared KV pool; the rest of the 11.87 GiB
+    # holds the weights, prefill activations, decode traces and their inputs.
+    # 0.2 forces preemption in a test.
+    kv_pool_gib: float = Field(default=2.0, gt=0)
+    # Log every step's prefill and decode time.
+    timing: bool = False
 
 
 @dataclass
@@ -86,13 +95,16 @@ class _Tokens:
 
 class Gemma4:
     max_device_top_k = MAX_TOP_K
+    config_type: ClassVar[type[BaseModel]] = Gemma4Config
 
-    def __init__(self, model: Gemma4TT, text: Gemma4TextConfig) -> None:
+    def __init__(
+        self, model: Gemma4TT, text: Gemma4TextConfig, settings: Gemma4Config
+    ) -> None:
         self.model = model
         self.text = text
+        self.settings = settings
         self.last: _Decode | None = None
-        # GEMMA4_TIMING=1 logs every step's prefill and decode time.
-        self.timing = os.environ.get("GEMMA4_TIMING") == "1"
+        self.timing = settings.timing
 
     # -- setup ---------------------------------------------------------------
 
@@ -123,7 +135,7 @@ class Gemma4:
         model = Gemma4TT(mesh, ckpt, max_batch=max_batch, max_seq_len=cfg.max_model_len)
         text = cfg.hf_config.get_text_config()
         assert isinstance(text, Gemma4TextConfig)
-        return cls(model, text)
+        return cls(model, text, model_settings(vllm_config, Gemma4Config))
 
     def kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         """One spec per layer, so vLLM forms 5 sliding groups and 1 global group.
@@ -154,8 +166,9 @@ class Gemma4:
         return out
 
     def kv_cache_memory(self) -> int:
-        """KV_POOL_BYTES of BFP8 blocks, in the bytes of the bfloat16 specs."""
-        return int(KV_POOL_BYTES * 2 / BFP8_BYTES)  # bfloat16 is 2 bytes a value
+        """The KV pool of BFP8 blocks, in the bytes of the bfloat16 specs."""
+        pool = self.settings.kv_pool_gib * 2**30
+        return int(pool * 2 / BFP8_BYTES)  # bfloat16 is 2 bytes a value
 
     def init_kv_cache(self, config: KVCacheConfig) -> None:
         """Allocate vLLM's plan: layers whose pages start at the same byte share a

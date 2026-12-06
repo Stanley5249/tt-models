@@ -337,7 +337,7 @@ class Gemma4TT:
             raise ValueError(
                 f"a KV pool of {kv.num_blocks} blocks cannot address "
                 f"{self.max_seq_len} positions in {min(kv.block_sizes)}-token "
-                "blocks; enlarge GEMMA4_KV_POOL_GIB or lower --max-model-len"
+                "blocks; enlarge kv_pool_gib or lower --max-model-len"
             )
         self.kv = kv
 
