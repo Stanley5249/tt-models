@@ -117,6 +117,7 @@ def _norm_rows(place, source, gamma, eps, rows, tokens=None, x=None, row=None):
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         for chip, owners, others, size in program_links:
             link = ttnn.setup_fabric_connection(
+                mesh_device=place.mesh,
                 src_fabric_node_id=place.nodes[chip],
                 dst_fabric_node_id=place.nodes[1 - chip],
                 link_idx=0,

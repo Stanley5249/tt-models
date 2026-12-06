@@ -68,6 +68,7 @@ class Exchange:
         ct = [self.workers, self.bytes, PACKET]
         # The second Ethernet link carries the dispatch traffic of the remote chip.
         link = ttnn.setup_fabric_connection(
+            mesh_device=place.mesh,
             src_fabric_node_id=place.nodes[chip],
             dst_fabric_node_id=place.nodes[1 - chip],
             link_idx=0,

@@ -70,6 +70,7 @@ def _program(place, x, out, chip, first, pages):
     peer = place.noc(sender)
     coords = [v for a in adders for v in (place.noc(a).x, place.noc(a).y)]
     link = ttnn.setup_fabric_connection(
+        mesh_device=place.mesh,
         src_fabric_node_id=place.nodes[chip],
         dst_fabric_node_id=place.nodes[1 - chip],
         link_idx=0,  # the second link carries the dispatch traffic of the remote chip
