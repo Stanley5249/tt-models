@@ -104,3 +104,13 @@ def test_cache_names(tmp_path):
     }
     assert len(names) == 5
     assert "gemma4-26b-qat" not in names
+
+
+def test_tool_parser_replaces_gemma4():
+    from vllm.tool_parsers import ToolParserManager
+
+    from tt_models.models.gemma4 import tool_parser
+
+    parser = ToolParserManager.get_tool_parser("gemma4")
+    assert parser is tool_parser.Gemma4ToolParser
+    assert parser.structural_tag_model == tool_parser.TAG_MODEL

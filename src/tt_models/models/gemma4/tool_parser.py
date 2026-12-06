@@ -1,4 +1,10 @@
-"""Gemma 4 tool parser for the vLLM Python frontend."""
+"""Gemma 4 tool parser for the vLLM Python frontend.
+
+It replaces vLLM's `gemma4` parser, because eager registrations win over lazy
+ones, and adds xgrammar's `gemma_4` structural tag, so required and named tool
+choices are enforced. The Rust frontend ignores Python plugins and keeps the
+native parser. Drop this file once vLLM sets `structural_tag_model` for gemma4.
+"""
 
 from typing import TYPE_CHECKING
 
@@ -51,8 +57,8 @@ def gemma4_structural_tag(
     )
 
 
-@ToolParserManager.register_module("gemma4_tt")
-class Gemma4TTToolParser(Gemma4EngineToolParser):
+@ToolParserManager.register_module("gemma4")
+class Gemma4ToolParser(Gemma4EngineToolParser):
     """Parse Gemma 4 tool calls and provide guided decoding tags."""
 
     structural_tag_model = TAG_MODEL

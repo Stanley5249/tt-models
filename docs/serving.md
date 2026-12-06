@@ -36,7 +36,7 @@ vllm-tenstorrent decides per request: logprobs, penalties, min-p, min-tokens, to
 
 ### Tool choice
 
-The Python frontend loads `gemma4_tt`, which uses xgrammar's `gemma_4` structural tag for required and named tool calls. The Rust frontend uses vLLM's built-in `gemma4` parser and supports automatic tool choice (vllm-project/vllm#53363). Use `pixi run python scripts/serve/serve_check.py tools` to verify forced calls over the Python frontend.
+On the Python frontend, `tool_parser.py` replaces vLLM's `gemma4` parser with one that adds xgrammar's `gemma_4` structural tag, so required and named tool calls are enforced. The Rust frontend ignores Python plugins and keeps the built-in `gemma4` parser, which supports automatic tool choice only (vllm-project/vllm#53363). Use `pixi run python scripts/serve/serve_check.py tools` to verify forced calls over the Python frontend.
 
 ### Precision
 
