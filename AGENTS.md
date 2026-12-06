@@ -3,7 +3,7 @@
 ## Checks
 
 - `just check` runs the format checks, ruff and pyrefly.
-- `just test` runs the host tests, and `just test -m device` the N300 ones.
+- `just test` runs the host tests, and `pixi run pytest -m device` the N300 ones.
 
 ## Documentation
 
