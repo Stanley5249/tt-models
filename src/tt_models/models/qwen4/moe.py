@@ -47,6 +47,7 @@ class MoeOps:
             dtype,
             fidelity,
             silu=True,
+            compact_down=True,
         )
         self.scale = ttnn.from_torch(
             torch.ones(1, 1, 1, ROUTER_COLS),
@@ -85,7 +86,7 @@ class Moe:
         def down():
             shared = get("shared_expert.down_proj.weight")[None]
             return down_blocks(
-                torch.cat([get("experts.down_proj"), shared]), tp, op.stride
+                torch.cat([get("experts.down_proj"), shared]), tp, op.down_stride
             )
 
         def router():
@@ -104,7 +105,7 @@ class Moe:
             )
 
         self.gate_up = put("moe_gu", gate_up, op.dtype, op.gu_tiles)
-        self.down = put("moe_d", down, op.dtype, op.d_tiles)
+        self.down = put("moe_dc", down, op.dtype, op.d_tiles)
         self.router = put(
             "moe_router",
             router,
