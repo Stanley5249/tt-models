@@ -21,12 +21,14 @@ from tt_models.models.gemma4.ops.program import (
     core_set,
     kernel,
     row_tiles,
+    writer_config,
 )
 
 KERNELS = Path(__file__).with_name("kernels")
 TILE = 32
 WORKERS = 32
-MAX_ROWS = 8  # the reducers' input buffers grow with the rows
+# Token counts with gamma pages on the device; the reducer's input buffers grow with the rows.
+GAMMA_ROWS = (1, 2, 4, 8)
 
 
 @dataclass
@@ -34,7 +36,7 @@ class HyperWeights:
     """Device weights of one Gated Residual."""
 
     blocks: ttnn.Tensor  # DRAM, one shard per worker: Wd block then Wu block
-    gamma: ttnn.Tensor  # [1, 1, 32, W * K_T * 32] bf16, gamma / S on every row
+    gamma: dict[int, ttnn.Tensor]  # per token count, one page per worker in its bank
     combine: bool
 
 
@@ -49,7 +51,7 @@ def pack_hyper(
     """Host layouts from the checkpoint tensors.
 
     norm [S*H] (stored as w, applied as 1 + w), down [L, S*H], up [S*H, L], inject [S, S*H] or None.
-    Returns the weight blocks [1, 1, W * 32, B * 32] and the gamma tiles [1, 1, 32, W * K_T * 32].
+    Returns the weight blocks [1, 1, W * 32, B * 32] and gamma / S per worker [W, K_T * 32].
     """
     width = norm.shape[0]
     hidden = width // streams
@@ -59,11 +61,12 @@ def pack_hyper(
     low = down.shape[0]
     low_t = low // TILE
     gamma = 1.0 + norm.float()
-    wd = (down.float() * gamma[None, :]).T / streams  # [S*H, L]
+    wd = down.float().T  # [S*H, L]; the inputs carry gamma / S
     if inject is not None:
-        wi = (inject.float() * gamma[None, :]).T / streams  # [S*H, S]
+        wi = inject.float().T  # [S*H, S]
         wd = torch.cat([wd, torch.nn.functional.pad(wi, (0, TILE - streams))], dim=1)
     wd_cols = wd.shape[1] // TILE
+    pass0 = (wd_cols + 1) // 2
     wu = up.float().T  # [L, S*H]
 
     def tiles(m: torch.Tensor) -> torch.Tensor:
@@ -73,26 +76,35 @@ def pack_hyper(
 
     wd_t, wu_t = tiles(wd), tiles(wu)
     blocks, gammas = [], []
-    g_t = tiles((gamma / streams).reshape(1, -1).expand(TILE, -1))[0]  # [S*H_T, 32, 32]
+    g_t = (gamma / streams).reshape(-1, TILE)  # [S*H_T, 32]
     for q in range(workers):
         cols = [s * h_t + q * ncol + j for s in range(streams) for j in range(ncol)]
-        d = wd_t[cols].reshape(-1, TILE, TILE)  # (k, c) order
-        u = wu_t[:, cols].reshape(-1, TILE, TILE)  # (k, col) order
-        assert d.shape[0] == len(cols) * wd_cols and u.shape[0] == low_t * len(cols)
+        d = wd_t[cols]  # [K_T, wd_cols, 32, 32]
+        # two dest passes of the down projection, each in (k, c) order
+        d = torch.cat(
+            [d[:, :pass0].reshape(-1, TILE, TILE), d[:, pass0:].reshape(-1, TILE, TILE)]
+        )
+        u = wu_t[:, cols].reshape(-1, TILE, TILE)  # (low tile, k) order
+        assert u.shape[0] == low_t * len(cols)
         blocks.append(torch.cat([d, u]))
-        gammas.append(g_t[cols])
+        gammas.append(g_t[cols].reshape(-1))
     block = torch.stack(blocks)  # [W, B, 32, 32]
     block = block.permute(0, 2, 1, 3).reshape(1, 1, workers * TILE, -1)
-    g = torch.cat(gammas).permute(1, 0, 2).reshape(1, 1, TILE, -1)
-    return block.to(torch.bfloat16), g.to(torch.bfloat16)
+    return block.to(torch.bfloat16), torch.stack(gammas)
+
+
+def gamma_pages(gamma: torch.Tensor, rows: int) -> torch.Tensor:
+    """gamma / S per worker [W, K_T * 32] -> row q holds worker q's K_T tiles of `rows` equal rows."""
+    pages = [to_row_tiles(g.reshape(1, -1).expand(rows, -1)).reshape(-1) for g in gamma]
+    return torch.stack(pages).reshape(1, 1, len(pages), -1)
 
 
 class HyperMix:
     """The program; one instance serves every Gated Residual of the model."""
 
     CB = dict(
-        X=0, Y=1, WI=2, W=3, G=4, XN=5, SQ=6, U=7, INV=8, LOW=9, XS=10, MIX=11,
-        RIN=12, CONST=13, RSUM=14, RU=15, RINV=16, RTMP=17, ROUT=18,
+        X=0, Y=1, WI=2, W=3, G=4, XN=5, SQ=6, SEL=7, SUM=8, INV=9, XS=10, U=11, LOW=12, MIX=13,
+        RIN=14, RSEL=15, CONST=16, RTOT=17, RINV=18, RLOW=19, RW=20, RU=21,
     )  # fmt: skip
 
     def __init__(
@@ -114,13 +126,28 @@ class HyperMix:
         self.workers = workers
         self.ncol = self.h_t // workers
         self.k_t = streams * self.ncol
-        # Workers first next to the banks that hold their blocks, reducers on the remaining cores.
-        self.cores, self._reducers = [], []
+        # Workers first next to the banks that hold their blocks, the reducer on a spare core.
+        self.cores, self._reducer = [], []
         for chip, (bank_workers, _hub) in enumerate(place.chips):
             pool = [c for _, _, c in bank_workers]
             pool += place.idle[chip] + [place.gateways[chip]]
+            assert len(pool) > workers
             self.cores.append(pool[:workers])
-            self._reducers.append(pool[workers:])
+            self._reducer.append(pool[workers])
+        # The stream selectors (ones in column s) as one page per worker, read with gamma before the
+        # weight streams fill the banks; building them with stores takes a few microseconds.
+        sel = torch.zeros(streams, TILE, TILE)
+        for i in range(streams):
+            sel[i, :, i] = 1.0
+        page = to_row_tiles(sel.permute(1, 0, 2).reshape(TILE, -1)).reshape(1, -1)
+        self.sel = ttnn.from_torch(
+            page.expand(workers, -1).reshape(1, 1, workers, -1).to(torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=place.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(place.mesh),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
 
     def block_tiles(self, combine: bool) -> int:
         wd_cols = self.low_t + (1 if combine else 0)
@@ -138,14 +165,18 @@ class HyperMix:
             mesh_mapper=replicate,
             memory_config=self.place.shard_memory_config(self.block_tiles(combine)),
         )
-        g = ttnn.from_torch(
-            gamma,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            mesh_mapper=replicate,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        # interleaved row-major pages: worker q's page lands in bank q % banks, next to the worker
+        g = {
+            rows: ttnn.from_torch(
+                gamma_pages(gamma, rows),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh,
+                mesh_mapper=replicate,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for rows in GAMMA_ROWS
+        }
         return HyperWeights(blocks, g, combine)
 
     def __call__(self, x, weights: HyperWeights, y=None, w_in=None):
@@ -156,12 +187,14 @@ class HyperMix:
         """
         mesh = self.place.mesh
         rows = x.shape[3] // TILE
-        assert rows <= MAX_ROWS
+        assert rows in weights.gamma, rows
         inject = y is not None
         x_out = row_tiles(mesh, self.streams * self.h_t, rows) if inject else None
         mixed = self.place.row_tiles(self.h_t, rows)
         w_out = row_tiles(mesh, self.streams, rows) if weights.combine else None
-        ins = [x, weights.blocks, weights.gamma] + ([y, w_in] if inject else [])
+        ins = [x, weights.blocks, weights.gamma[rows], self.sel] + (
+            [y, w_in] if inject else []
+        )
         outs = [t for t in (x_out, w_out) if t is not None] + [mixed]
         self.place.run(
             ins + outs,
@@ -178,8 +211,8 @@ class HyperMix:
         combine = weights.combine
         inject = y is not None
         wd_cols = self.low_t + (1 if combine else 0)
-        reducers = self._reducers[chip][:wd_cols]
-        assert len(reducers) == wd_cols
+        red = self._reducer[chip]
+        gamma = weights.gamma[rows]
         S, K_T, NCOL, LOW_T = self.streams, self.k_t, self.ncol, self.low_t
         bf16, f32 = ttnn.bfloat16, ttnn.float32
         block = self.block_tiles(combine)
@@ -195,18 +228,22 @@ class HyperMix:
             rt(cbi["G"], K_T, bf16),
             rt(cbi["XN"], K_T, bf16),
             rt(cbi["SQ"], S, f32),
-            rt(cbi["U"], wd_cols * S, f32),
+            cb(cbi["SEL"], S, bf16, everywhere),
+            rt(cbi["SUM"], 1, f32),
             rt(cbi["INV"], S, f32),
+            rt(cbi["XS"], K_T, bf16),
+            rt(cbi["U"], wd_cols, f32),
             rt(cbi["LOW"], LOW_T, bf16),
-            rt(cbi["XS"], K_T, f32),
             rt(cbi["MIX"], NCOL, bf16),
-            rt(cbi["RIN"], self.workers * 2 * S, f32),
-            cb(cbi["CONST"], S + 1, bf16, everywhere),
-            rt(cbi["RSUM"], S, f32),
-            rt(cbi["RU"], S, f32),
+            # the workers write to the reducer's buffers at their own addresses of them
+            cb(cbi["RIN"], rows, f32, everywhere),
+            cb(cbi["RU"], wd_cols * rows, f32, everywhere),
+            rt(cbi["RSEL"], rows, bf16),
+            cb(cbi["CONST"], S, bf16, everywhere),
+            rt(cbi["RTOT"], 1, f32),
             rt(cbi["RINV"], S, f32),
-            rt(cbi["RTMP"], 1, bf16),
-            rt(cbi["ROUT"], S, bf16),
+            rt(cbi["RLOW"], LOW_T, bf16),
+            rt(cbi["RW"], S, bf16),
         ]
         sems = [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, everywhere, 0)
@@ -226,9 +263,9 @@ class HyperMix:
         wi_t = w_in if inject else x
         xo_t = x_out if inject else x
         wo_t = w_out if combine else x
-        reader_ct = common + accessor_args(x, y_t, wi_t, weights.gamma) + [self.h_t]
+        reader_ct = common + accessor_args(x, y_t, wi_t, gamma, self.sel) + [self.h_t]
         writer_ct = common + accessor_args(xo_t, mixed) + [self.h_t]
-        red_coords = [v for c in reducers for v in _xy(place.noc(c))]
+        red_xy = list(_xy(place.noc(red)))
         reader_rt, writer_rt, compute_rt = {}, {}, {}
         for q, core in enumerate(workers):
             bank = q % place.banks
@@ -237,7 +274,8 @@ class HyperMix:
                 x.buffer_address(),
                 y_t.buffer_address(),
                 wi_t.buffer_address(),
-                weights.gamma.buffer_address(),
+                gamma.buffer_address(),
+                self.sel.buffer_address(),
                 weights.blocks.buffer_address(),
                 bank,
                 offset,
@@ -247,13 +285,10 @@ class HyperMix:
                 xo_t.buffer_address(),
                 mixed.buffer_address(),
                 q,
-            ] + red_coords
-        red_rt = {c: [i, wo_t.buffer_address()] for i, c in enumerate(reducers)}
-        red_compute_rt = {
-            c: [i, f32_bits(self.eps), f32_bits(1.0 / (self.h_t * TILE))]
-            for i, c in enumerate(reducers)
-        }
-        work_set, red_set = core_set(workers), core_set(reducers)
+            ] + red_xy
+        red_rt = {red: [wo_t.buffer_address()]}
+        red_compute_rt = {red: [f32_bits(self.eps), f32_bits(1.0 / (self.h_t * TILE))]}
+        work_set, red_set = core_set(workers), core_set([red])
         kernels = [
             kernel(
                 str(KERNELS / "hyper_reader.cpp"),
@@ -276,13 +311,13 @@ class HyperMix:
                 work_set,
                 compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
                 common,
-                None,
+                {},
                 defines,
             ),
             kernel(
                 str(KERNELS / "hyper_reduce.cpp"),
                 red_set,
-                ttnn.WriterConfigDescriptor(),
+                writer_config(1),  # the multicast rectangle is ordered for NoC 1
                 common + place.mcast_args() + accessor_args(wo_t),
                 red_rt,
                 defines,

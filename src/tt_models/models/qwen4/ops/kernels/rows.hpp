@@ -25,12 +25,14 @@ constexpr uint32_t full_tile_offset(uint32_t row, uint32_t col, uint32_t size) {
 }
 
 #if !defined(UCK_CHLKC_UNPACK) && !defined(UCK_CHLKC_MATH) && !defined(UCK_CHLKC_PACK)
-// Zeroes a full bf16 tile.
-FORCE_INLINE void zero_full_tile(uint32_t addr) {
-    volatile tt_l1_ptr uint32_t* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
-    for (uint32_t i = 0; i < 512; ++i) {
-        words[i] = 0;
+// Zeroes `bytes` of L1 by reads of the core's zero region, which is far faster than stores from a
+// RISC (about 6 us per 8 KB). Waits for every outstanding read.
+FORCE_INLINE void zero_l1(uint32_t addr, uint32_t bytes) {
+    const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
+    for (uint32_t i = 0; i < bytes; i += MEM_ZEROS_SIZE) {
+        noc_async_read(zeros, addr + i, bytes - i < MEM_ZEROS_SIZE ? bytes - i : MEM_ZEROS_SIZE);
     }
+    noc_async_read_barrier();
 }
 
 // Sets entry (row, col) of a full bf16 tile to one.

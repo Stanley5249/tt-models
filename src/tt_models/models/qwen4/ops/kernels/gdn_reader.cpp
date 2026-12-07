@@ -121,7 +121,7 @@ void kernel_main() {
     cb_reserve_back(CB_ONES, 1);
     {
         const uint32_t ones = get_write_ptr(CB_ONES);
-        zero_full_tile(ones);
+        zero_l1(ones, FULL_BF16_TILE);
         for (uint32_t r = 0; r < 32; ++r) {
             set_full_one(ones, r, 0);
         }
