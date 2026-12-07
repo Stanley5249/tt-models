@@ -4,7 +4,7 @@ import torch
 import ttnn
 
 from tt_models.models.gemma4.common import HIFI3
-from tt_models.models.qwen4.tile_columns import stream_mix
+from tt_models.models.qwen4.tile_columns import inject_streams, stream_mix
 
 
 class GatedResidual:
@@ -66,16 +66,18 @@ class GatedResidual:
         mixed = stream_mix(combined, gates, self.count)
         if not self.has_injection:
             return mixed, None
+        return mixed, (residual, projected)
+
+    def inject(self, block_output, state):
+        """Add the gated block output to each original residual stream."""
+        residual, projected = state
+        if self.rank % 32 == 0 and self.count <= 16:
+            return inject_streams(residual, block_output, projected, self.rank)
+        rows = block_output.shape[-2]
         weights = ttnn.slice(
             projected, [0, 0, 0, self.rank], [1, 1, rows, self.rank + self.count]
         )
         weights = ttnn.sigmoid(weights) * 2
-        return mixed, (residual, weights)
-
-    def inject(self, block_output, state):
-        """Add the gated block output to each original residual stream."""
-        residual, weights = state
-        rows = block_output.shape[-2]
         gate = ttnn.reshape(weights, (1, rows, self.count, 1))
         block = ttnn.reshape(block_output, (1, rows, 1, self.hidden))
         return residual + ttnn.reshape(block * gate, residual.shape)
