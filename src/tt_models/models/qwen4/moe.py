@@ -1,0 +1,128 @@
+"""Qwen4 sparse MoE block in decode: 256 routed experts (top-8) and a shared expert.
+
+The shared expert has the shape of a routed expert, so it is expert 256 of the experts program, and
+its routing weight is the sigmoid of its gate: one more column of the router matmul. Each chip holds
+half of the intermediate columns of every expert (TP=2), and the experts program adds the other
+chip's partial output, so the output is the whole block output on both chips.
+"""
+
+import torch
+import ttnn
+
+from tt_models.models.gemma4.common import TILE, WeightLoader
+from tt_models.models.gemma4.ops.feed_forward import (
+    FeedForwardOp,
+    down_blocks,
+    gate_up_units,
+)
+from tt_models.models.gemma4.ops.placement import Placement
+from tt_models.models.gemma4.ops.router import PARTS, DecodeRouter, router_shards
+from tt_models.models.qwen4.checkpoint import Weights
+
+ROUTER_COLS = 288  # router columns: the routed experts, the shared gate, zeros
+
+
+class MoeOps:
+    """The programs of the block, shared by all layers."""
+
+    def __init__(
+        self,
+        place: Placement,
+        cfg,
+        dtype=ttnn.bfloat4_b,
+        fidelity=ttnn.MathFidelity.LoFi,
+    ):
+        self.place = place
+        self.routed = cfg.num_experts
+        self.top_k = cfg.num_experts_per_tok
+        assert cfg.norm_topk_prob
+        assert cfg.shared_expert_intermediate_size == cfg.moe_intermediate_size
+        assert self.routed < ROUTER_COLS
+        tp = place.mesh.get_num_devices()
+        self.experts = FeedForwardOp(
+            place,
+            cfg.hidden_size,
+            cfg.moe_intermediate_size // tp,
+            ROUTER_COLS,
+            dtype,
+            fidelity,
+            silu=True,
+        )
+        self.scale = ttnn.from_torch(
+            torch.ones(1, 1, 1, ROUTER_COLS),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=place.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(place.mesh),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+
+class Moe:
+    def __init__(
+        self, loader: WeightLoader, weights: Weights, cfg, idx: int, ops: MoeOps
+    ):
+        self.ops = ops
+        p = f"model.language_model.layers.{idx}.mlp."
+        tp = loader.tp
+        op = ops.experts
+        place = ops.place
+
+        def get(name):
+            return weights.tensor(p + name)
+
+        def gate_up():
+            shared = torch.cat(
+                [
+                    get("shared_expert.gate_proj.weight"),
+                    get("shared_expert.up_proj.weight"),
+                ]
+            )
+            return gate_up_units(
+                torch.cat([get("experts.gate_up_proj"), shared[None]]), tp
+            )
+
+        def down():
+            shared = get("shared_expert.down_proj.weight")[None]
+            return down_blocks(
+                torch.cat([get("experts.down_proj"), shared]), tp, op.stride
+            )
+
+        def router():
+            w = torch.zeros(cfg.hidden_size, ROUTER_COLS)
+            w[:, : ops.routed] = get("gate.weight").float().T
+            w[:, ops.routed] = get("shared_expert_gate.weight").float()[0]
+            return router_shards(w, tp)
+
+        def put(name, build, dtype, tiles):
+            return loader.put(
+                f"L{idx}.{name}",
+                build,
+                dtype,
+                shard_dim=0,
+                memory_config=place.shard_memory_config(tiles),
+            )
+
+        self.gate_up = put("moe_gu", gate_up, op.dtype, op.gu_tiles)
+        self.down = put("moe_d", down, op.dtype, op.d_tiles)
+        self.router = put(
+            "moe_router",
+            router,
+            ttnn.bfloat16,
+            cfg.hidden_size // TILE // PARTS,
+        )
+
+    def decode(self, x: ttnn.Tensor, cur_pos: ttnn.Tensor) -> ttnn.Tensor:
+        """x: the mixed block input as `row_tiles` -> the block output as `row_tiles`, on both chips."""
+        ops = self.ops
+        place = ops.place
+        router = DecodeRouter(
+            x, self.router, ops.scale, cur_pos, ops.top_k, ranked=ops.routed, gate=True
+        )
+        place.run(
+            router.io() + [router.out],
+            lambda chip, _w, _h: router.program(place, chip),
+        )
+        out = ops.experts(x, router.out, self.gate_up, self.down, exchange=True)
+        router.out.deallocate(True)
+        return out
