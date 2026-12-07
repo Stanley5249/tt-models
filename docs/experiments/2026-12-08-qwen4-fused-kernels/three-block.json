@@ -1,0 +1,1 @@
+{"tokens_per_step": 2, "layers": [4, 5, 6], "eager": {"median_us": 8663.804000207165, "min_us": 8434.06600142771}, "trace": {"median_us": 5822.317500133067, "min_us": 5748.174000473227}, "max_abs_error": 0.328125, "mean_relative_l2": 0.12127321089307468}
