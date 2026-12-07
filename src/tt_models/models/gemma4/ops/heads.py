@@ -33,13 +33,15 @@ def heads_memory_config(place, batch: int, head_dim: int, first: int = 0):
     )
 
 
-def qkv_heads(place, x, hq: int, hkv: int, dim: int, gq, gk, rope, eps: float):
+def qkv_heads(
+    place, x, hq: int, hkv: int, dim: int, gq, gk, rope, eps: float, raw_v: bool = False
+):
     """x: `row_tiles` tensor of B rows and (hq + 2 hkv) * dim columns in L1 -> q [1, B, hq, dim],
     k and v [1, B, hkv, dim].
 
     q and k are RMS-normalized with gammas `gq` / `gk` ([1, 1, 1, dim]) and rotated; v is only
-    normalized. rope: (cos table, sin table, ids): row-major [1, 1, positions, dim] tables and the
-    uint32 [1, B] table row of every user.
+    normalized, or with `raw_v` left as it is. rope: (cos table, sin table, ids): row-major
+    [1, 1, positions, dim] tables and the uint32 [1, B] table row of every user.
     """
     cos, sin, rope_ids = rope
     device = x.device()
@@ -106,6 +108,7 @@ def qkv_heads(place, x, hq: int, hkv: int, dim: int, gq, gk, rope, eps: float):
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
             compute_ct,
             compute_rt,
+            [("RAW_V", "1")] if raw_v else [],
         ),
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)

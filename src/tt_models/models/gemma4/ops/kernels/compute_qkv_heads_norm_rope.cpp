@@ -9,6 +9,7 @@
 // compile-time args: [cb_x, cb_out, cb_g, cb_cos, cb_sin, cb_scaler, cb_sq, cb_inv, cols_t, half_t, eps_bits,
 //                     inv_d_bits, cb_n]
 // runtime args: [t0, t_count] (tensors 0 q, 1 k, 2 v of this core's work, in sequence)
+// RAW_V: v goes out as it came in, for models that do not normalize it.
 #include <cstdint>
 #include "norm_rope_stages.hpp"
 
@@ -38,6 +39,26 @@ void kernel_main() {
     CircularBuffer cx(CB_X), cs(CB_SCALER), cg(CB_G), ccos(CB_COS), csin(CB_SIN);
     for (uint32_t t = t0; t < t0 + t_count; ++t) {
         cx.wait_front(COLS_T);
+#ifdef RAW_V
+        if (t == 2) {
+            CircularBuffer cout(CB_OUT);
+            pack_reconfig_data_format(CB_OUT);
+            cout.reserve_back(COLS_T);
+            for (uint32_t c = 0; c < COLS_T; ++c) {
+                tile_regs_acquire();
+                reconfig_data_format_srca(CB_X);
+                copy_init(CB_X);
+                copy_tile(CB_X, c, 0);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, CB_OUT, c);
+                tile_regs_release();
+            }
+            cout.push_back(COLS_T);
+            cx.pop_front(COLS_T);
+            continue;
+        }
+#endif
         row_rsqrt(CB_X);
         if (t < 2) {
             normalize(CB_X, CB_G, true, CB_N);
