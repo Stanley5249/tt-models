@@ -1,13 +1,13 @@
-"""Single-token tensor-parallel Qwen4 Gated DeltaNet attention."""
+"""Tensor-parallel Qwen4 Gated DeltaNet attention for decode and verification."""
 
 from dataclasses import dataclass
 
 import torch
 import ttnn
 
-from tt_models.models.gemma4.common import HIFI2, WeightLoader, all_reduce
+from tt_models.models.gemma4.common import HIFI2, HIFI3, WeightLoader, all_reduce
 from tt_models.models.qwen4.checkpoint import Weights
-from tt_models.models.qwen4.gdn import gdn_step
+from tt_models.models.qwen4.gdn import recurrent_step
 
 
 @dataclass(frozen=True)
@@ -18,12 +18,12 @@ class GDNState:
     projections. A step returns a new state, leaving its input usable for rollback.
     """
 
-    history: tuple[tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor], ...]
+    history: tuple[ttnn.Tensor, ...]
     recurrent: ttnn.Tensor
 
 
 class DeviceGDN:
-    """Resident TP2 weights and a functional single-token attention step."""
+    """Resident TP2 weights and functional recurrent attention steps."""
 
     def __init__(
         self, loader: WeightLoader, weights: Weights, prefix: str, config, place
@@ -57,23 +57,45 @@ class DeviceGDN:
         def put(name, build, dtype=ttnn.bfloat16, shard_dim=None):
             return loader.put(prefix + ".device_gdn." + name, build, dtype, shard_dim)
 
-        def projection(name, tensor):
-            return put(
-                name, lambda: tensor().T.contiguous()[None, None], ttnn.bfloat8_b, 3
+        self.widths = tuple(width // loader.tp for width in sizes)
+        self.qkv_width = sum(self.widths)
+        self.z_width = self.widths[-1]
+        self.value_heads = self.v_heads // loader.tp
+        # Each projection starts on a whole tile column on each chip.
+        self.gate_width = (self.value_heads + 31) // 32 * 32
+
+        def head_shards(w, widths):
+            return zip(
+                *(part.chunk(loader.tp) for part in w.split(widths)), strict=True
             )
 
-        self.qkv = tuple(
-            projection(
-                name,
-                lambda i=i: weights.tensor(prefix + ".in_proj_qkv.weight").split(
-                    sizes, dim=0
-                )[i],
+        def packed_input():
+            qkv = weights.tensor(prefix + ".in_proj_qkv.weight")
+            z, a, b = (
+                weights.tensor(prefix + ".in_proj_" + name + ".weight").chunk(loader.tp)
+                for name in ("z", "a", "b")
             )
-            for i, name in enumerate(("q", "k", "v"))
-        )
-        self.z = projection("z", lambda: weights.tensor(prefix + ".in_proj_z.weight"))
-        self.a = projection("a", lambda: weights.tensor(prefix + ".in_proj_a.weight"))
-        self.b = projection("b", lambda: weights.tensor(prefix + ".in_proj_b.weight"))
+            return torch.cat(
+                [
+                    torch.cat(
+                        (
+                            *local,
+                            z_chip,
+                            *(
+                                torch.nn.functional.pad(
+                                    gate, (0, 0, 0, self.gate_width - self.value_heads)
+                                )
+                                for gate in (a_chip, b_chip)
+                            ),
+                        )
+                    )
+                    for local, z_chip, a_chip, b_chip in zip(
+                        head_shards(qkv, sizes), z, a, b, strict=True
+                    )
+                ]
+            ).T.contiguous()[None, None]
+
+        self.input = put("packed_input", packed_input, ttnn.bfloat8_b, 3)
         self.out = put(
             "out",
             lambda: weights.tensor(prefix + ".out_proj.weight").T.contiguous()[
@@ -82,20 +104,16 @@ class DeviceGDN:
             ttnn.bfloat8_b,
             2,
         )
+
+        def conv_tap(tap):
+            w = weights.tensor(prefix + ".conv1d.weight")[:, 0, tap]
+            return torch.cat(
+                [torch.cat(local) for local in head_shards(w, sizes)]
+            ).reshape(1, 1, 1, -1)
+
         self.conv = tuple(
-            tuple(
-                put(
-                    f"conv_{part}_{tap}",
-                    lambda part=part, tap=tap: (
-                        weights.tensor(prefix + ".conv1d.weight")
-                        .split(sizes, dim=0)[part][:, 0, tap]
-                        .reshape(1, 1, 1, -1)
-                    ),
-                    shard_dim=3,
-                )
-                for tap in range(self.kernel)
-            )
-            for part in range(3)
+            put(f"packed_conv_{tap}", lambda tap=tap: conv_tap(tap), shard_dim=3)
+            for tap in range(self.kernel)
         )
         self.dt = put(
             "dt",
@@ -111,79 +129,145 @@ class DeviceGDN:
             ttnn.float32,
             3,
         )
+        self.qk_norm = put(
+            "qk_l2_scale",
+            lambda: torch.full((1, 1, 1, self.k_dim), self.k_dim**-0.5),
+            ttnn.float32,
+        )
         self.norm = put(
             "norm", lambda: weights.tensor(prefix + ".norm.weight").reshape(1, 1, 1, -1)
         )
 
+    def _upload(self, value, dim):
+        return ttnn.from_torch(
+            value.contiguous(),
+            device=self.mesh,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=dim),
+        )
+
     def initial_state(self):
         """Allocate a fresh state for one independent sequence."""
+        history = torch.zeros(
+            1, self.qkv_width * self.loader.tp, self.kernel - 1, dtype=torch.bfloat16
+        )
+        recurrent = torch.zeros(1, self.v_heads, self.k_dim, self.v_dim)
+        return self.import_state(history, recurrent)
 
-        def upload(x, dim):
-            return ttnn.from_torch(
-                x,
-                device=self.mesh,
-                layout=ttnn.TILE_LAYOUT,
-                mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=dim),
+    def import_state(self, history: torch.Tensor, recurrent: torch.Tensor) -> GDNState:
+        """Move the most recent convolution taps and recurrent state onto the mesh."""
+        tp = self.loader.tp
+        retained = history[..., -(self.kernel - 1) :].transpose(-2, -1)
+        split = retained.split(tuple(width * tp for width in self.widths), dim=-1)
+        chips = zip(*(plane.chunk(tp, dim=-1) for plane in split), strict=True)
+        packed = torch.cat([torch.cat(chip, dim=-1) for chip in chips], dim=-1)
+        return GDNState(
+            tuple(self._upload(row.reshape(1, 1, 1, -1), 3) for row in packed[0]),
+            self._upload(recurrent, 1),
+        )
+
+    def export_state(self, state: GDNState) -> tuple[torch.Tensor, torch.Tensor]:
+        """Move state back to the Transformers host cache layout."""
+
+        def download(tensor, dim):
+            return ttnn.to_torch(
+                tensor, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=dim)
             )
 
-        widths = (
-            self.k_heads * self.k_dim,
-            self.k_heads * self.k_dim,
-            self.v_heads * self.v_dim,
+        packed = torch.cat([download(tap, 3) for tap in state.history], dim=-2)[0]
+        parts = zip(
+            *(
+                part.split(self.widths, dim=-1)
+                for part in packed.chunk(self.loader.tp, dim=-1)
+            ),
+            strict=True,
         )
-        history = tuple(
-            tuple(
-                upload(torch.zeros(1, 1, 1, width, dtype=torch.bfloat16), 3)
-                for width in widths
-            )
-            for _ in range(self.kernel - 1)
-        )
-        recurrent = upload(torch.zeros(1, self.v_heads, self.k_dim, self.v_dim), 1)
-        return GDNState(history, recurrent)
+        history = torch.cat(
+            [torch.cat(columns, dim=-1) for columns in parts], dim=-1
+        ).transpose(-2, -1)
+        # Host causal convolution retains an extra oldest column that the next step discards.
+        return torch.nn.functional.pad(history, (1, 0)), download(state.recurrent, 1)
 
     def __call__(self, hidden, state: GDNState):
         """Consume replicated [1, 1, 1, hidden] and return replicated output and state."""
         if tuple(hidden.shape)[:3] != (1, 1, 1):
             raise ValueError("DeviceGDN accepts one token for one sequence")
+        projected = ttnn.matmul(hidden, self.input, compute_kernel_config=HIFI2)
+        local, next_state = self._step(projected, state)
+        return self._output(local), next_state
 
-        def project(w):
-            return ttnn.matmul(hidden, w, compute_kernel_config=HIFI2)
-
-        current = tuple(project(w) for w in self.qkv)
-        window = (*state.history, current)
-        convolved = []
-        for part in range(3):
-            terms = [
-                window[tap][part] * self.conv[part][tap] for tap in range(self.kernel)
-            ]
-            total = terms[0]
-            for term in terms[1:]:
-                total = total + term
-            convolved.append(ttnn.silu(total))
-        q, k, v = (
-            ttnn.transpose(ttnn.reshape(x, (1, 1, heads // 2, dim)), 1, 2)
-            for x, heads, dim in zip(
-                convolved,
-                (self.k_heads, self.k_heads, self.v_heads),
-                (self.k_dim, self.k_dim, self.v_dim),
-                strict=True,
+    def verify(self, hidden, state: GDNState):
+        """Verify two tokens together and return the state after each token."""
+        if tuple(hidden.shape)[:3] != (1, 1, 2):
+            raise ValueError(
+                "DeviceGDN verification requires two tokens for one sequence"
             )
+        projection = ttnn.matmul(hidden, self.input, compute_kernel_config=HIFI2)
+        width = projection.shape[-1]
+        first = ttnn.slice(projection, [0, 0, 0, 0], [1, 1, 1, width])
+        second = ttnn.slice(projection, [0, 0, 1, 0], [1, 1, 2, width])
+        local_first, accepted = self._step(first, state)
+        local_second, complete = self._step(second, accepted)
+        return self._output(ttnn.concat((local_first, local_second), dim=2)), (
+            accepted,
+            complete,
         )
-        beta = ttnn.sigmoid(project(self.b))
-        a = ttnn.typecast(project(self.a), ttnn.float32) + self.dt
-        g = ttnn.neg(self.decay * ttnn.softplus(a))
-        beta = ttnn.reshape(beta, (1, self.v_heads // 2, 1, 1))
-        g = ttnn.reshape(g, (1, self.v_heads // 2, 1, 1))
-        core, recurrent = gdn_step(q, k, v, g, beta, state.recurrent)
-        z = ttnn.transpose(
-            ttnn.reshape(project(self.z), (1, 1, self.v_heads // 2, self.v_dim)), 1, 2
+
+    def _output(self, local):
+        partial = ttnn.matmul(local, self.out, compute_kernel_config=HIFI2)
+        return all_reduce(self.place, partial)
+
+    def _step(self, projection, state: GDNState):
+        def columns(x, first, count):
+            return ttnn.slice(x, [0, 0, 0, first], [1, 1, 1, first + count])
+
+        current = columns(projection, 0, self.qkv_width)
+        window = (*state.history, current)
+        conv = window[0] * self.conv[0]
+        for sample, tap in zip(window[1:], self.conv[1:], strict=True):
+            conv = ttnn.addcmul(conv, sample, tap)
+        conv = ttnn.silu(conv)
+        q_width, k_width, v_width = self.widths
+        q = columns(conv, 0, q_width)
+        k = columns(conv, q_width, k_width)
+        v = columns(conv, q_width + k_width, v_width)
+
+        def heads(x, count, dim):
+            return ttnn.reshape(x, (1, 1, count, dim))
+
+        gate_start = self.qkv_width + self.z_width
+        a = (
+            ttnn.typecast(
+                columns(projection, gate_start, self.value_heads), ttnn.float32
+            )
+            + self.dt
+        )
+        beta = ttnn.sigmoid(
+            columns(projection, gate_start + self.gate_width, self.value_heads)
+        )
+        g = ttnn.reshape(
+            ttnn.neg(self.decay * ttnn.softplus(a)), (1, 1, self.value_heads)
+        )
+        beta = ttnn.reshape(beta, (1, 1, self.value_heads))
+        core, recurrent = recurrent_step(
+            heads(q, self.k_heads // 2, self.k_dim),
+            heads(k, self.k_heads // 2, self.k_dim),
+            heads(v, self.value_heads, self.v_dim),
+            g,
+            beta,
+            state.recurrent,
+            norm_weight=self.qk_norm,
+        )
+        z = heads(
+            columns(projection, self.qkv_width, self.z_width),
+            self.value_heads,
+            self.v_dim,
         )
         core32 = ttnn.typecast(core, ttnn.float32)
-        variance = ttnn.mean(ttnn.square(core32), dim=-1, keepdim=True)
-        normalized = ttnn.typecast(core32 * ttnn.rsqrt(variance + self.eps), core.dtype)
-        gated = normalized * self.norm * self.output_gate(z)
-        flat = ttnn.reshape(
-            ttnn.transpose(gated, 1, 2), (1, 1, 1, self.v_heads * self.v_dim // 2)
+        normalized = ttnn.typecast(
+            ttnn.rms_norm(core32, epsilon=self.eps, compute_kernel_config=HIFI3),
+            core.dtype,
         )
-        partial = ttnn.matmul(flat, self.out, compute_kernel_config=HIFI2)
-        return all_reduce(self.place, partial), GDNState(window[1:], recurrent)
+        gated = normalized * self.norm * self.output_gate(z)
+        flat = ttnn.reshape(gated, (1, 1, 1, self.value_heads * self.v_dim))
+        return flat, GDNState(window[1:], recurrent)

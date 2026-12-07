@@ -17,7 +17,9 @@ from vllm_tenstorrent.model import MeshSpec, StepOutput, model_settings
 
 from tt_models.models.gemma4.common import WeightLoader
 from tt_models.models.qwen4.dense import configure_dense
+from tt_models.models.qwen4.device_block import DeviceBlock
 from tt_models.models.qwen4.experts import DeviceExperts
+from tt_models.models.qwen4.gdn_cache import DeviceGDNCache, ResidentGDNBlock
 from tt_models.models.qwen4.head import Head
 from tt_models.models.qwen4.mtp import Predictor
 from tt_models.models.qwen4.qsa import ATTENTION, install_qsa_fast_path, new_cache
@@ -37,6 +39,7 @@ class Qwen4Config(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     int4_ple: bool = True
+    resident_gdn_blocks: bool = False
     dense_int8_mib: int = Field(default=512, ge=0)
     prefill_chunk: int = Field(default=64, ge=32, le=256, multiple_of=32)
 
@@ -96,10 +99,6 @@ class Qwen4:
             Predictor(self.target.config, self.target.weights) if speculative else None
         )
         install_qsa_fast_path(self.target.model)
-        if self.settings.dense_int8_mib:
-            configure_dense(
-                self.target.model, cache_bytes=self.settings.dense_int8_mib * 2**20
-            )
         if self.predictor is not None:
             install_qsa_fast_path(self.predictor)
         self.slots: dict[int, _Sequence] = {}
@@ -132,6 +131,29 @@ class Qwen4:
                 ),
             )
 
+        kinds = self.target.config.layer_types
+        assert kinds is not None
+        self.device_gdn_layers = [
+            i
+            for i, kind in enumerate(kinds)
+            if self.settings.resident_gdn_blocks
+            and kind == "linear_attention"
+            and i + 1 not in (self.target.config.ple_layer_ids or [])
+        ]
+        for i in self.device_gdn_layers:
+            layer = self.target.model.layers[i]
+            block = DeviceBlock(
+                loader, self.target.weights, i, self.target.config, layer
+            )
+            self.target.model.layers[i] = ResidentGDNBlock(
+                layer, block, i, run_end=i + 1 not in self.device_gdn_layers
+            )
+
+        if self.settings.dense_int8_mib:
+            configure_dense(
+                self.target.model, cache_bytes=self.settings.dense_int8_mib * 2**20
+            )
+
     def kv_cache_layer_configs(self):
         # Each indexed layer stores BF16 K/V and one raw indexer key per token.
         cfg = self.target.config
@@ -160,14 +182,23 @@ class Qwen4:
         del config
         self.slots.clear()
 
+    def _new_cache(self):
+        cache = new_cache(self.target.config)
+        for idx in self.device_gdn_layers:
+            cache.layers[idx] = DeviceGDNCache()
+        return cache
+
     @torch.inference_mode()
     def warmup(self):
-        cache = new_cache(self.target.config)
+        cache = self._new_cache()
         draft_cache = self.predictor.new_cache() if self.predictor is not None else None
         for length in (self.settings.prefill_chunk, 1, 2):
             ids = torch.zeros(1, length, dtype=torch.long)
             streams = self.target.model(
-                input_ids=ids, cache=cache, use_cache=True
+                input_ids=ids,
+                cache=cache,
+                use_cache=True,
+                device_decode=bool(self.device_gdn_layers and length <= 2),
             ).last_hidden_state
             hidden = self.mixer(streams[:, -min(length, 2) :])
             if self.predictor is None:
@@ -215,7 +246,7 @@ class Qwen4:
         if seq is None or start == 0 or not torch.equal(seq.tokens, tokens[:start]):
             seq = _Sequence(
                 tokens[:0],
-                new_cache(self.target.config),
+                self._new_cache(),
                 self.predictor.new_cache() if self.predictor else None,
             )
             self.slots[slot] = seq
@@ -250,10 +281,15 @@ class Qwen4:
             verify = bool(drafts) and idx == len(groups) - 1
             if verify:
                 seq.cache.activate_past_recording(recurrent_states_to_keep=2)
-            streams = self.target.model(
-                input_ids=group[None], cache=seq.cache, use_cache=True
-            ).last_hidden_state
             sample = bool(batch.sample[row]) and idx == len(groups) - 1
+            streams = self.target.model(
+                input_ids=group[None],
+                cache=seq.cache,
+                use_cache=True,
+                device_decode=bool(
+                    self.device_gdn_layers and sample and offset and len(group) <= 2
+                ),
+            ).last_hidden_state
             logits = None
             if sample:
                 n = 2 if verify else 1

@@ -16,6 +16,7 @@ from tt_models.models.gemma4.common import WeightLoader
 from tt_models.models.gemma4.ops.placement import Placement
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.device_gdn import DeviceGDN
+from tt_models.models.qwen4.gdn_cache import DeviceGDNCache
 
 pytestmark = pytest.mark.device
 
@@ -49,18 +50,50 @@ def test_checkpoint_gdn_steps(tmp_path):
             WeightLoader(mesh, tmp_path), weights, prefix, config, Placement(mesh)
         )
         state = device.initial_state()
-        for token in tokens:
-            expected = reference(token[None], cache=cache)
-            inputs = ttnn.from_torch(
-                token[None, None],
+
+        def upload(token):
+            return ttnn.from_torch(
+                token,
                 device=mesh,
                 layout=ttnn.TILE_LAYOUT,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
             )
-            actual, state = device(inputs, state)
+
+        def check(actual, expected):
             result = ttnn.to_torch(
                 actual, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)
-            )[0, 0]
+            )[0]
             torch.testing.assert_close(
-                result.float(), expected[0].float(), atol=0.08, rtol=0.12
+                result.float(), expected.float(), atol=0.08, rtol=0.12
             )
+
+        expected = reference(tokens[0][None], cache=cache)
+        actual, state = device(upload(tokens[0][None, None]), state)
+        check(actual, expected)
+        history = cache.get_conv_state(layer)
+        recurrent = cache.get_recurrent_state(layer)
+        assert history is not None
+        assert recurrent is not None
+        state = device.import_state(history, recurrent)
+        restored_history, restored_recurrent = device.export_state(state)
+        torch.testing.assert_close(
+            restored_history[..., 1:], history[..., 1:], atol=0, rtol=0
+        )
+        torch.testing.assert_close(restored_recurrent, recurrent, atol=0, rtol=0)
+
+        expected = reference(tokens[1][None], cache=cache)
+        # Run a tentative second token and retain the state after the first.
+        batch = torch.cat((tokens[1], tokens[0]), dim=0)
+        actual, (accepted, complete) = device.verify(upload(batch[None, None]), state)
+        check(ttnn.slice(actual, [0, 0, 0, 0], [1, 1, 1, config.hidden_size]), expected)
+
+        resident = DeviceGDNCache()
+        resident.device_state, resident.accepted_state = complete, accepted
+        resident.cumulative_length_linear.fill_(3)
+        resident.crop(-1)
+        assert resident.device_state is accepted
+        assert resident.get_seq_length() == 2
+
+        expected = reference(tokens[2][None], cache=cache)
+        actual, _ = device(upload(tokens[2][None, None]), resident.device_state)
+        check(actual, expected)

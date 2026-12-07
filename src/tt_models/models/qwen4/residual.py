@@ -3,6 +3,8 @@
 import torch
 import ttnn
 
+from tt_models.models.gemma4.common import HIFI3
+
 
 class GatedResidual:
     """Replicated gated residual weights on a mesh.
@@ -10,8 +12,7 @@ class GatedResidual:
     Inputs and outputs are replicated tiled BF16 tensors shaped [1, 1, T, H*C].
     ``mix`` returns [1, 1, T, H] and an opaque injection state; pass that state
     and the block output to ``inject``. The original input remains caller-owned.
-    Weights are BFP8 except the small injection projection and norm weights,
-    which use BF16. Construct once per checkpoint mixer and keep it resident.
+    Projections use BFP8 and the norm weights use FP32. Construct once per checkpoint mixer and keep it resident.
     """
 
     def __init__(self, mesh, module, *, eps: float = 1e-6):
@@ -29,58 +30,53 @@ class GatedResidual:
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
             )
 
-        self.norm = [
-            upload((1 + w.float()).bfloat16().reshape(1, 1, 1, -1), ttnn.bfloat16)
-            for w in module.hc_norm.weight.detach().chunk(self.count)
-        ]
-        self.down = upload(
-            module.input_mix_weight_down.weight.detach().T, ttnn.bfloat8_b
+        self.norm = upload(
+            (1 + module.hc_norm.weight.detach().float())
+            .bfloat16()
+            .reshape(1, 1, 1, -1),
+            ttnn.bfloat16,
         )
-        self.up = upload(module.input_mix_weight_up.weight.detach().T, ttnn.bfloat8_b)
-        self.injection = None
-        if module.block_inject_weight is not None:
+        down = module.input_mix_weight_down.weight.detach().T
+        self.rank = down.shape[-1]
+        self.has_injection = module.block_inject_weight is not None
+        if self.has_injection:
             weight = module.block_inject_weight.weight.detach().T
-            # Tiled matmul requires a full tile of output columns.
-            weight = torch.nn.functional.pad(weight, (0, 32 - self.count))
-            self.injection = upload(weight, ttnn.bfloat16)
-
-    def _parts(self, x):
-        shape = list(x.shape)
-        return [
-            ttnn.slice(
-                x, [0, 0, 0, i * self.hidden], shape[:-1] + [(i + 1) * self.hidden]
-            )
-            for i in range(self.count)
-        ]
+            injection = torch.nn.functional.pad(weight, (0, 32 - self.count))
+            down = torch.cat((down, injection), dim=-1)
+        self.down = upload(down / self.count, ttnn.bfloat8_b)
+        self.up = upload(module.input_mix_weight_up.weight.detach().T, ttnn.bfloat8_b)
 
     def mix(self, residual):
         """Return mixed block input and state needed for injection, or None."""
-        parts = self._parts(residual)
-        normed = [
-            ttnn.rms_norm(part, weight=weight, epsilon=self.eps)
-            for part, weight in zip(parts, self.norm, strict=True)
-        ]
-        combined = ttnn.concat(normed, dim=-1)
-        low = ttnn.silu(ttnn.matmul(combined, self.down) * (1 / self.count))
-        gates = self._parts(ttnn.sigmoid(ttnn.matmul(low, self.up)))
-        mixed = normed[0] * gates[0]
-        for part, gate in zip(normed[1:], gates[1:], strict=True):
-            mixed = mixed + part * gate
-        mixed = mixed * (1 / self.count)
-        if self.injection is None:
-            return mixed, None
-        weights = (
-            ttnn.sigmoid(ttnn.matmul(combined, self.injection) * (1 / self.count)) * 2
+        rows = residual.shape[-2]
+        streams = ttnn.reshape(residual, (1, 1, rows * self.count, self.hidden))
+        normed = ttnn.rms_norm(ttnn.typecast(streams, ttnn.float32), epsilon=self.eps)
+        combined = ttnn.typecast(
+            ttnn.reshape(normed, residual.shape) * self.norm, ttnn.bfloat16
         )
+        projected = ttnn.matmul(combined, self.down, compute_kernel_config=HIFI3)
+        low = (
+            ttnn.slice(projected, [0, 0, 0, 0], [1, 1, rows, self.rank])
+            if self.has_injection
+            else projected
+        )
+        low = ttnn.silu(low)
+        gates = ttnn.sigmoid(ttnn.matmul(low, self.up, compute_kernel_config=HIFI3))
+        mixed = ttnn.reshape(combined * gates, (1, rows, self.count, self.hidden))
+        mixed = ttnn.sum(mixed, dim=2, keepdim=True)
+        mixed = ttnn.reshape(mixed, (1, 1, rows, self.hidden)) * (1 / self.count)
+        if not self.has_injection:
+            return mixed, None
+        weights = ttnn.slice(
+            projected, [0, 0, 0, self.rank], [1, 1, rows, self.rank + self.count]
+        )
+        weights = ttnn.sigmoid(weights) * 2
         return mixed, (residual, weights)
 
     def inject(self, block_output, state):
         """Add the gated block output to each original residual stream."""
         residual, weights = state
-        shape = list(weights.shape)
-        parts = self._parts(residual)
-        result = []
-        for i, part in enumerate(parts):
-            gate = ttnn.slice(weights, [0, 0, 0, i], shape[:-1] + [i + 1])
-            result.append(part + block_output * gate)
-        return ttnn.concat(result, dim=-1)
+        rows = block_output.shape[-2]
+        gate = ttnn.reshape(weights, (1, rows, self.count, 1))
+        block = ttnn.reshape(block_output, (1, rows, 1, self.hidden))
+        return residual + ttnn.reshape(block * gate, residual.shape)

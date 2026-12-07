@@ -1,39 +1,49 @@
-"""One Qwen4 Gated DeltaNet recurrent step on a head-sharded N300 mesh."""
+"""Qwen4 Gated DeltaNet recurrence on a head-sharded N300 mesh."""
 
 import ttnn
 
+from tt_models.models.gemma4.common import HIFI3
 
-def _normalized_heads(x: ttnn.Tensor) -> ttnn.Tensor:
+
+def _normalized_heads(x: ttnn.Tensor, norm_weight) -> ttnn.Tensor:
     x = ttnn.typecast(x, ttnn.float32)
+    if norm_weight is not None:
+        # RMSNorm with a 1/sqrt(D) weight and eps/D is L2 normalization.
+        return ttnn.rms_norm(
+            x,
+            weight=norm_weight,
+            epsilon=1e-6 / x.shape[-1],
+            compute_kernel_config=HIFI3,
+        )
     norm_squared = ttnn.sum(ttnn.square(x), dim=-1, keepdim=True)
     return x * ttnn.rsqrt(norm_squared + 1e-6)
 
 
-def gdn_step(query, key, value, log_decay, beta, state):
-    """Advance the local recurrent heads, returning (attention output, next state).
-
-    Post-convolution Q/K/V have shape [batch, heads, 1, dim] per chip.
-    log_decay and the sigmoid gate beta are [batch, value_heads, 1, 1].
-    The previous FP32 state [batch, value_heads, key_dim, value_dim] remains
-    available to restart from an accepted speculative prefix.
-    """
-    key_dim = key.shape[-1]
-    # The native recurrence consumes [batch, token, head, dim] and owns a new
-    # final-state allocation, so callers can retain the input for rollback.
-    q = ttnn.transpose(_normalized_heads(query), 1, 2)
-    k = ttnn.transpose(_normalized_heads(key), 1, 2)
-    v = ttnn.transpose(ttnn.typecast(value, ttnn.float32), 1, 2)
-    gate_shape = [value.shape[0], 1, value.shape[1]]
-    g = ttnn.reshape(ttnn.typecast(log_decay, ttnn.float32), gate_shape)
-    b = ttnn.reshape(ttnn.typecast(beta, ttnn.float32), gate_shape)
+def recurrent_step(query, key, value, log_decay, beta, state, *, norm_weight=None):
+    """Advance token-major [batch, step, heads, dim] inputs and return new FP32 state."""
     output, next_state = ttnn.transformer.fused_recurrent_gated_delta_rule(
-        q,
-        k,
-        v,
-        g,
-        b,
-        scale=key_dim**-0.5,
+        _normalized_heads(query, norm_weight),
+        _normalized_heads(key, norm_weight),
+        ttnn.typecast(value, ttnn.float32),
+        ttnn.typecast(log_decay, ttnn.float32),
+        ttnn.typecast(beta, ttnn.float32),
+        scale=key.shape[-1] ** -0.5,
         initial_state=state,
         output_final_state=True,
     )
-    return ttnn.typecast(ttnn.transpose(output, 1, 2), value.dtype), next_state
+    return ttnn.typecast(output, value.dtype), next_state
+
+
+def gdn_step(query, key, value, log_decay, beta, state):
+    """Advance head-major [batch, heads, 1, dim] inputs and retain the state for rollback."""
+    q, k, v = (ttnn.transpose(tensor, 1, 2) for tensor in (query, key, value))
+    gate_shape = [value.shape[0], 1, value.shape[1]]
+    output, next_state = recurrent_step(
+        q,
+        k,
+        v,
+        ttnn.reshape(log_decay, gate_shape),
+        ttnn.reshape(beta, gate_shape),
+        state,
+    )
+    return ttnn.transpose(output, 1, 2), next_state
