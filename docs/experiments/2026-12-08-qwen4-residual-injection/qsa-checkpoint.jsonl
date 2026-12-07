@@ -1,0 +1,4 @@
+{"dtype":"DataType.BFLOAT16","relative_l2":0.022429056465625763,"trace_us":402.0310007035732,"min_us":384.3590020551346,"context":128}
+{"dtype":"DataType.BFLOAT8_B","relative_l2":0.026489397510886192,"trace_us":382.1284990408458,"min_us":380.1749990088865,"context":128}
+{"context": 2048, "dtype": "DataType.BFLOAT16", "relative_l2": 0.017934180796146393, "trace_us": 449.28149873157963, "min_us": 446.5289966901764}
+{"context": 2048, "dtype": "DataType.BFLOAT8_B", "relative_l2": 0.021833078935742378, "trace_us": 443.49950076139066, "min_us": 440.7209999044426}

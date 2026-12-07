@@ -18,6 +18,8 @@ Across 40 teacher-forced positions from three short English, Python and Japanese
 
 An isolated [TT-Metal paged decode](https://github.com/tenstorrent/tt-metal/tree/main/ttnn/cpp/ttnn/operations/transformer/sdpa_decode) experiment used the QSA shard geometry of eight query heads and one KV head, each 256 wide, and verified two causal positions at once. With 2,048 positions already cached, BF16 and BFP8 KV replay took 213 and 115 µs respectively. Relative L2 from the FP32 reference was 0.0104 and 0.0131. The timings cover attention only for the dense causal case. They exclude projections, cache writes and sparse selection above 2,051 tokens.
 
+A standalone checkpoint test of QSA layer 3 included packed BFP8 input and output projections, Q/K normalization, 64-dimensional partial RoPE, both paged cache updates, two-token attention, the sigmoid output gate and chip reduction. The initial cache was populated from BF16 prefix activations. At 128 positions, BF16 and BFP8 KV took 402 and 382 µs in trace replay, with relative L2 deviations of 0.0224 and 0.0265. At 2,048 positions, they took 449 and 443 µs, with deviations of 0.0179 and 0.0218. The shorter attention replay from BFP8 accounts for only part of the complete attention path. These runs exercised the dense causal case in isolation.
+
 The TT-Metal recurrence ring matched the functional outputs and both recurrent states bit-for-bit when continuing after either token. It replayed in 387 µs median and 295 µs minimum, compared with 350 and 337 µs for functional recurrence followed by two state slices. Keep the functional cache. The observed minimum alone does not establish a gain.
 
 [Raw measurements](2026-12-08-qwen4-residual-injection/).
