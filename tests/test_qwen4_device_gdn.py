@@ -1,6 +1,7 @@
 """Compare a checkpoint GDN layer, including sequence state and rollback."""
 
 import json
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -86,6 +87,16 @@ def test_checkpoint_gdn_steps(tmp_path):
         batch = torch.cat((tokens[1], tokens[0]), dim=0)
         actual, (accepted, complete) = device.verify(upload(batch[None, None]), state)
         check(ttnn.slice(actual, [0, 0, 0, 0], [1, 1, 1, config.hidden_size]), expected)
+
+        accepted_pair = deepcopy(cache)
+        expected_second = reference(tokens[0][None], cache=accepted_pair)
+        check(
+            ttnn.slice(actual, [0, 0, 1, 0], [1, 1, 2, config.hidden_size]),
+            expected_second,
+        )
+        expected_next = reference(tokens[2][None], cache=accepted_pair)
+        next_with_pair, _ = device(upload(tokens[2][None, None]), complete)
+        check(next_with_pair, expected_next)
 
         resident = DeviceGDNCache()
         resident.device_state, resident.accepted_state = complete, accepted

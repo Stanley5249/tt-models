@@ -19,7 +19,9 @@ def _normalized_heads(x: ttnn.Tensor, norm_weight) -> ttnn.Tensor:
     return x * ttnn.rsqrt(norm_squared + 1e-6)
 
 
-def recurrent_step(query, key, value, log_decay, beta, state, *, norm_weight=None):
+def recurrent_step(
+    query, key, value, log_decay, beta, state, *, norm_weight=None, per_token=False
+):
     """Advance token-major [batch, step, heads, dim] inputs and return new FP32 state."""
     output, next_state = ttnn.transformer.fused_recurrent_gated_delta_rule(
         _normalized_heads(query, norm_weight),
@@ -30,6 +32,7 @@ def recurrent_step(query, key, value, log_decay, beta, state, *, norm_weight=Non
         scale=key.shape[-1] ** -0.5,
         initial_state=state,
         output_final_state=True,
+        output_per_token_state=per_token,
     )
     return ttnn.typecast(output, value.dtype), next_state
 

@@ -8,6 +8,7 @@ import ttnn
 from tt_models.models.gemma4.common import HIFI2, HIFI3, WeightLoader, all_reduce
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.gdn import recurrent_step
+from tt_models.models.qwen4.tile_columns import convolve
 
 
 @dataclass(frozen=True)
@@ -193,8 +194,10 @@ class DeviceGDN:
         if tuple(hidden.shape)[:3] != (1, 1, 1):
             raise ValueError("DeviceGDN accepts one token for one sequence")
         projected = ttnn.matmul(hidden, self.input, compute_kernel_config=HIFI2)
-        local, next_state = self._step(projected, state)
-        return self._output(local), next_state
+        current = self._columns(projected, 0, self.qkv_width)
+        conv = convolve(current, state.history, self.conv)
+        local, recurrent = self._step(projected, conv, state.recurrent)
+        return self._output(local), GDNState((*state.history[1:], current), recurrent)
 
     def verify(self, hidden, state: GDNState):
         """Verify two tokens together and return the state after each token."""
@@ -203,37 +206,45 @@ class DeviceGDN:
                 "DeviceGDN verification requires two tokens for one sequence"
             )
         projection = ttnn.matmul(hidden, self.input, compute_kernel_config=HIFI2)
-        width = projection.shape[-1]
-        first = ttnn.slice(projection, [0, 0, 0, 0], [1, 1, 1, width])
-        second = ttnn.slice(projection, [0, 0, 1, 0], [1, 1, 2, width])
-        local_first, accepted = self._step(first, state)
-        local_second, complete = self._step(second, accepted)
-        return self._output(ttnn.concat((local_first, local_second), dim=2)), (
-            accepted,
-            complete,
+        qkv = self._columns(projection, 0, self.qkv_width)
+        first, second = (
+            ttnn.slice(qkv, [0, 0, i, 0], [1, 1, i + 1, self.qkv_width])
+            for i in range(2)
+        )
+        history = (*state.history, first, second)
+        conv = convolve(qkv, state.history, self.conv)
+        local, states = self._step(projection, conv, state.recurrent)
+        shape = [self.value_heads, self.k_dim, self.v_dim]
+        recurrent = [
+            ttnn.reshape(
+                ttnn.slice(states, [0, i, 0, 0, 0], [1, i + 1, *shape]),
+                (1, *shape),
+            )
+            for i in range(2)
+        ]
+        return self._output(local), (
+            GDNState(history[1:-1], recurrent[0]),
+            GDNState(history[2:], recurrent[1]),
         )
 
     def _output(self, local):
         partial = ttnn.matmul(local, self.out, compute_kernel_config=HIFI2)
         return all_reduce(self.place, partial)
 
-    def _step(self, projection, state: GDNState):
-        def columns(x, first, count):
-            return ttnn.slice(x, [0, 0, 0, first], [1, 1, 1, first + count])
+    @staticmethod
+    def _columns(x, first, count):
+        return ttnn.slice(x, [0, 0, 0, first], [1, 1, x.shape[2], first + count])
 
-        current = columns(projection, 0, self.qkv_width)
-        window = (*state.history, current)
-        conv = window[0] * self.conv[0]
-        for sample, tap in zip(window[1:], self.conv[1:], strict=True):
-            conv = ttnn.addcmul(conv, sample, tap)
-        conv = ttnn.silu(conv)
+    def _step(self, projection, conv, state):
+        rows = projection.shape[2]
+        columns = self._columns
         q_width, k_width, v_width = self.widths
         q = columns(conv, 0, q_width)
         k = columns(conv, q_width, k_width)
         v = columns(conv, q_width + k_width, v_width)
 
         def heads(x, count, dim):
-            return ttnn.reshape(x, (1, 1, count, dim))
+            return ttnn.reshape(x, (1, rows, count, dim))
 
         gate_start = self.qkv_width + self.z_width
         a = (
@@ -246,17 +257,18 @@ class DeviceGDN:
             columns(projection, gate_start + self.gate_width, self.value_heads)
         )
         g = ttnn.reshape(
-            ttnn.neg(self.decay * ttnn.softplus(a)), (1, 1, self.value_heads)
+            ttnn.neg(self.decay * ttnn.softplus(a)), (1, rows, self.value_heads)
         )
-        beta = ttnn.reshape(beta, (1, 1, self.value_heads))
+        beta = ttnn.reshape(beta, (1, rows, self.value_heads))
         core, recurrent = recurrent_step(
             heads(q, self.k_heads // 2, self.k_dim),
             heads(k, self.k_heads // 2, self.k_dim),
             heads(v, self.value_heads, self.v_dim),
             g,
             beta,
-            state.recurrent,
+            state,
             norm_weight=self.qk_norm,
+            per_token=rows == 2,
         )
         z = heads(
             columns(projection, self.qkv_width, self.z_width),
@@ -269,5 +281,5 @@ class DeviceGDN:
             core.dtype,
         )
         gated = normalized * self.norm * self.output_gate(z)
-        flat = ttnn.reshape(gated, (1, 1, 1, self.value_heads * self.v_dim))
-        return flat, GDNState(window[1:], recurrent)
+        flat = ttnn.reshape(gated, (1, 1, rows, self.value_heads * self.v_dim))
+        return flat, recurrent

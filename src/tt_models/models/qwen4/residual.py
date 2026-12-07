@@ -4,6 +4,7 @@ import torch
 import ttnn
 
 from tt_models.models.gemma4.common import HIFI3
+from tt_models.models.qwen4.tile_columns import stream_mix
 
 
 class GatedResidual:
@@ -62,9 +63,7 @@ class GatedResidual:
         )
         low = ttnn.silu(low)
         gates = ttnn.sigmoid(ttnn.matmul(low, self.up, compute_kernel_config=HIFI3))
-        mixed = ttnn.reshape(combined * gates, (1, rows, self.count, self.hidden))
-        mixed = ttnn.sum(mixed, dim=2, keepdim=True)
-        mixed = ttnn.reshape(mixed, (1, 1, rows, self.hidden)) * (1 / self.count)
+        mixed = stream_mix(combined, gates, self.count)
         if not self.has_injection:
             return mixed, None
         weights = ttnn.slice(
