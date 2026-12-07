@@ -82,7 +82,7 @@ def _jobs_program(op, x, routes, first, gate_up, down, staging, top_k):
         op.i_t,
         op.experts,
         DOWN_COLS,
-        op.stride,
+        op.down_stride,
         op.place.banks,
         TILE_BYTES[op.dtype],
         tokens,
@@ -118,7 +118,8 @@ def _jobs_program(op, x, routes, first, gate_up, down, staging, top_k):
             compute_config(op.fidelity, fp32=True, full_sync=True),
             common,
             None,
-            [("MM_FIDELITY", f"MathFidelity::{op.fidelity.name}")],
+            [("MM_FIDELITY", f"MathFidelity::{op.fidelity.name}")]
+            + ([("USE_SILU", "1")] if op.silu else []),
         ),
     ]
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)

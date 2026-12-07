@@ -1,0 +1,58 @@
+[
+  {
+    "chunk": 64,
+    "rep": 0,
+    "elapsed_s": 7.977069532000314,
+    "rows": 512,
+    "first_token": 369
+  },
+  {
+    "chunk": 64,
+    "rep": 1,
+    "elapsed_s": 8.305570575999809,
+    "rows": 512,
+    "first_token": 369
+  },
+  {
+    "chunk": 128,
+    "rep": 0,
+    "elapsed_s": 8.264398696999706,
+    "rows": 512,
+    "first_token": 369
+  },
+  {
+    "chunk": 128,
+    "rep": 1,
+    "elapsed_s": 6.43182035099926,
+    "rows": 512,
+    "first_token": 369
+  },
+  {
+    "chunk": 256,
+    "rep": 0,
+    "elapsed_s": 7.678178317999482,
+    "rows": 512,
+    "first_token": 369
+  },
+  {
+    "chunk": 256,
+    "rep": 1,
+    "elapsed_s": 6.5042680829992605,
+    "rows": 512,
+    "first_token": 369
+  },
+  {
+    "chunk": 32,
+    "rep": 0,
+    "elapsed_s": 9.793171801000426,
+    "rows": 512,
+    "first_token": 369
+  },
+  {
+    "chunk": 32,
+    "rep": 1,
+    "elapsed_s": 9.126797660999728,
+    "rows": 512,
+    "first_token": 369
+  }
+]

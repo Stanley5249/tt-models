@@ -1,6 +1,8 @@
 # tt-models
 
-TTNN model implementations served through vLLM on Tenstorrent hardware. The one model today is Gemma 4 26B-A4B (Google's original BF16 checkpoint, packed to BFP4 and BFP8 on load) on a Wormhole N300, tensor-parallel over its two chips, with custom generic-op kernels where ttnn ops leave DRAM bandwidth unused.
+TTNN model implementations served through vLLM on Tenstorrent hardware. Gemma 4 support covers 26B-A4B (Google's original BF16 checkpoint, packed to BFP4 and BFP8 on load) on a Wormhole N300, tensor-parallel over its two chips, with custom generic-op kernels where ttnn ops leave DRAM bandwidth unused.
+
+[Serve Qwen4-35B-A3B on the N300d](docs/qwen4.md).
 
 ## Setup
 

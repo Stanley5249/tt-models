@@ -1,0 +1,35 @@
+{
+  "elapsed_s": 180.93086343700088,
+  "prompt_tokens_sent": 8192,
+  "result": {
+    "id": "cmpl-8a2c76a5",
+    "object": "text_completion",
+    "created": 1796663560,
+    "model": "qwen4",
+    "choices": [
+      {
+        "index": 0,
+        "text": " sunset\nThe secret code word at the",
+        "logprobs": null,
+        "finish_reason": "length",
+        "stop_reason": null,
+        "prompt_logprobs": null,
+        "token_ids": null,
+        "prompt_token_ids": null,
+        "routed_experts": null,
+        "weight_versions": null
+      }
+    ],
+    "service_tier": null,
+    "usage": {
+      "prompt_tokens": 8192,
+      "total_tokens": 8200,
+      "completion_tokens": 8,
+      "completion_tokens_details": null
+    },
+    "metrics": null,
+    "system_fingerprint": "vllm-0.35.0rc1.dev271+gd865a269a-7e6d384c",
+    "kv_transfer_params": null,
+    "ec_transfer_params": null
+  }
+}

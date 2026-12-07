@@ -63,10 +63,17 @@ void kernel_main() {
                     copy_tile(CB_RW, r, 2 * ROWS + r);
                 }
             }
+#ifdef USE_SILU
+            silu_tile_init();
+            for (uint32_t r = 0; r < ROWS; ++r) {
+                silu_tile(2 * r);
+            }
+#else
             gelu_tanh_tile_init<false>();
             for (uint32_t r = 0; r < ROWS; ++r) {
                 gelu_tanh_tile<false>(2 * r);
             }
+#endif
             mul_binary_tile_init();
             for (uint32_t r = 0; r < ROWS; ++r) {
                 mul_binary_tile(2 * r, 2 * r + 1, 2 * r);

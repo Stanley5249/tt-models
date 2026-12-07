@@ -103,6 +103,8 @@ class FeedForwardOp:
         fidelity,
         batch: int = 8,
         routed: bool = True,
+        silu: bool = False,
+        compact_down: bool = False,
     ):
         self.place = place
         self.h_t = hidden // TILE
@@ -110,10 +112,12 @@ class FeedForwardOp:
         self.experts = experts
         self.batch = batch
         self.routed = routed
+        self.silu = silu
         self.fidelity = fidelity
         self.dtype = weight_dtype
         self.stride = place.stride
         self.down_workers = self.h_t // DOWN_COLS
+        self.down_stride = self.down_workers if compact_down else self.stride
         assert self.h_t % DOWN_COLS == 0
         assert self.down_workers <= self.stride
         self.gu_tiles = 2 * self.h_t
@@ -141,6 +145,8 @@ class FeedForwardOp:
         next to the program, on idle cores. fetch: (prefetcher, item of gate_up, item of down).
         claim: the `Prefetcher` that must not read while the workers do.
         """
+        if fetch and self.down_stride != self.stride:
+            raise ValueError("compact down blocks do not support prefetch")
         if tail is not None:
             outs = tail.allocate(self.place, self.h_t, tile_rows(x))
         else:
@@ -148,7 +154,7 @@ class FeedForwardOp:
                 ttnn.allocate_tensor_on_device(
                     x.shape,
                     ttnn.bfloat16,
-                    ttnn.TILE_LAYOUT,
+                    x.layout,
                     self.place.mesh,
                     memory_config,
                 )
@@ -198,7 +204,7 @@ class FeedForwardOp:
         out, exchange = outs[0], tail is not None
         # `rows` tile rows of `height` tokens
         height = tile_rows(x)
-        tokens = height if exchange else x.shape[2]
+        tokens = x.shape[2] if not exchange and x.layout == ttnn.TILE_LAYOUT else height
         rows = -(-tokens // height)
         place = self.place
         # Every buffer exists on every core at the same address, so multicasts may cover the grid.
@@ -247,6 +253,14 @@ class FeedForwardOp:
             ]
             + on_hub(x)
         )
+        defines += [
+            (name, "1")
+            for enabled, name in (
+                (self.silu, "USE_SILU"),
+                (self.down_stride != self.stride, "COMPACT_DOWN"),
+            )
+            if enabled
+        ]
         if fetch:
             defines.append(("PREFETCHED", "1"))
         if claim:

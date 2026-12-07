@@ -1,8 +1,10 @@
 """Serving points built like tt-inference-server's release client.
 
     pixi run python scripts/serve/bench_tis.py <label> [point ...]
+    pixi run python scripts/serve/bench_tis.py qwen4 c1-128-128-n8 \
+        --model qwen4 --tokenizer Qwen/Qwen4-35B-A3B --trust-remote-code
 
-Runs against a running `just serve-gemma4`, so the results can sit next to the
+Runs against a local server (by default `just serve-gemma4`), so results can sit next to the
 official gates. A point is c<concurrency>-<isl>-<osl>-n<prompts>[-sampled]; the
 default is the official c1 gates that fit a 32K server, plus our c4 point.
 
@@ -54,15 +56,25 @@ def parse_point(name: str) -> Point:
     )
 
 
-def bench_args(point: Point, seed: int, out: Path, filename: str) -> list[str]:
+def bench_args(
+    point: Point,
+    seed: int,
+    out: Path,
+    filename: str,
+    model: str,
+    tokenizer: str,
+    *,
+    base_url: str = "http://127.0.0.1:8000",
+    trust_remote_code: bool,
+) -> list[str]:
     """Build the `vllm bench serve` command for one pass."""
     args = [
         "vllm", "bench", "serve",
         "--backend", "openai-chat",
-        "--base-url", "http://127.0.0.1:8000",
+        "--base-url", base_url,
         "--endpoint", "/v1/chat/completions",
-        "--model", "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized",
-        "--served-model-name", "gemma4",
+        "--model", tokenizer,
+        "--served-model-name", model,
         "--dataset-name", "random",
         "--random-input-len", str(point.isl),
         "--random-output-len", str(point.osl),
@@ -77,6 +89,8 @@ def bench_args(point: Point, seed: int, out: Path, filename: str) -> list[str]:
         "--result-dir", str(out),
         "--result-filename", filename,
     ]  # fmt: skip
+    if trust_remote_code:
+        args += ["--trust-remote-code"]
     if not point.sampled:
         args += ["--temperature", "0"]
     return args
@@ -98,7 +112,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("label")
     parser.add_argument("points", nargs="*", default=DEFAULT_POINTS)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--model", default="gemma4", help="model name served by the API"
+    )
+    parser.add_argument(
+        "--tokenizer", default="google/gemma-4-26B-A4B-it-qat-q4_0-unquantized"
+    )
+    parser.add_argument("--trust-remote-code", action="store_true")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8000")
+    args = parser.parse_intermixed_args()
     out = Path("artifacts/serve") / args.label
     out.mkdir(parents=True, exist_ok=True)
     for point in map(parse_point, args.points):
@@ -106,7 +128,16 @@ def main() -> None:
             stem = f"{point.name}.{rep}"
             with (out / f"{stem}.log").open("w") as log:
                 subprocess.run(  # noqa: S603 - fixed program, arguments built here
-                    bench_args(point, seed, out, f"{stem}.json"),
+                    bench_args(
+                        point,
+                        seed,
+                        out,
+                        f"{stem}.json",
+                        args.model,
+                        args.tokenizer,
+                        trust_remote_code=args.trust_remote_code,
+                        base_url=args.base_url,
+                    ),
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     check=True,

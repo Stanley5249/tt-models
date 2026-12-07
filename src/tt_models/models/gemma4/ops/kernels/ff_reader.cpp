@@ -91,10 +91,16 @@ void kernel_main() {
             cb_reserve_back(CB_D, nb * D_T);
             uint32_t p = get_write_ptr(CB_D);
             for (uint32_t i = b; i < b + nb; ++i, p += d_bytes) {
+#ifdef COMPACT_DOWN
+                const uint32_t shard = list[i] * DOWN_WORKERS + q;
+                const uint32_t down_bank = shard % BANKS;
+#else
                 const uint32_t shard = list[i] * STRIDE + q;
+                const uint32_t down_bank = bank;
+#endif
                 noc_async_read_set_trid(1 + i - b);
                 noc_async_read(
-                    get_noc_addr_from_bank_id<true>(bank, d_addr + (shard / BANKS) * d_bytes), p, d_bytes);
+                    get_noc_addr_from_bank_id<true>(down_bank, d_addr + (shard / BANKS) * d_bytes), p, d_bytes);
             }
             // the blocks are used one by one, as they arrive
             for (uint32_t i = 0; i < nb; ++i) {
