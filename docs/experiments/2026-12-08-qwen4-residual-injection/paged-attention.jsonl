@@ -1,0 +1,6 @@
+{"length": 128, "dtype": "DataType.BFLOAT16", "median_us": 57.618500250100624, "relative_l2": 0.009557448327541351}
+{"length": 128, "dtype": "DataType.BFLOAT8_B", "median_us": 55.27500070456881, "relative_l2": 0.013401089236140251}
+{"length": 512, "dtype": "DataType.BFLOAT16", "median_us": 93.4905001486186, "relative_l2": 0.009509438648819923}
+{"length": 512, "dtype": "DataType.BFLOAT8_B", "median_us": 81.81250086636283, "relative_l2": 0.01185446698218584}
+{"length": 2048, "dtype": "DataType.BFLOAT16", "median_us": 213.0960001522908, "relative_l2": 0.010422742925584316}
+{"length": 2048, "dtype": "DataType.BFLOAT8_B", "median_us": 114.74099937913707, "relative_l2": 0.013079571537673473}

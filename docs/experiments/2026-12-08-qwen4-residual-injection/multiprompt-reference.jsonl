@@ -1,0 +1,6 @@
+{"path": "ttnn_composition", "prompt": 0, "positions": 12, "top1": 11, "kld": 0.04043086618185043}
+{"path": "ttnn_composition", "prompt": 1, "positions": 14, "top1": 13, "kld": 0.0207519568502903}
+{"path": "ttnn_composition", "prompt": 2, "positions": 14, "top1": 11, "kld": 0.19314588606357574}
+{"path": "fused", "prompt": 0, "positions": 12, "top1": 10, "kld": 0.045922890305519104}
+{"path": "fused", "prompt": 1, "positions": 14, "top1": 13, "kld": 0.01876971311867237}
+{"path": "fused", "prompt": 2, "positions": 14, "top1": 9, "kld": 0.19103357195854187}
