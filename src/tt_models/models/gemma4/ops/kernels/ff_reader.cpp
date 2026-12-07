@@ -28,8 +28,8 @@ void kernel_main() {
         noc_async_read_barrier();
     }
     cb_reserve_back(CB_LIST, 1);
-    volatile tt_l1_ptr uint8_t* page = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(get_write_ptr(CB_LIST));
-    uint8_t list[E];
+    volatile tt_l1_ptr ExpertId* page = reinterpret_cast<volatile tt_l1_ptr ExpertId*>(get_write_ptr(CB_LIST));
+    ExpertId list[E];
     const uint32_t n = selected_experts(route, list);
     page[0] = n;
     for (uint32_t i = 0; i < n; ++i) {

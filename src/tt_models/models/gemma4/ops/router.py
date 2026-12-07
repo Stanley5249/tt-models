@@ -99,11 +99,24 @@ class DecodeRouter:
 
     x: the router input as `row_tiles`, weight: `router_shards`, cur_pos: int32 [T]
     positions; rows with a negative one route nowhere. `out` is the dense routing of `route`.
+    ranked: only the first `ranked` experts compete; with `gate`, column `ranked` of the routing is
+    the sigmoid of its logit, the weight of an always-selected shared expert.
     """
 
-    def __init__(self, x, weight, scale, cur_pos, top_k: int):
+    def __init__(
+        self,
+        x,
+        weight,
+        scale,
+        cur_pos,
+        top_k: int,
+        ranked: int | None = None,
+        gate: bool = False,
+    ):
         self.x, self.weight, self.scale, self.cur_pos = x, weight, scale, cur_pos
         self.top_k = top_k
+        self.ranked = ranked
+        self.gate = gate
         self.tokens = tile_rows(x)
         self.experts = scale.shape[3]
         self.cols = self.experts // TILE
@@ -148,6 +161,18 @@ class DecodeRouter:
                 SEM_LOGITS, ttnn.CoreType.WORKER, place.everywhere, 0
             )
         ]
+
+    def _topk_defines(self) -> list:
+        out = [] if self.ranked is None else [("RANKED", str(self.ranked))]
+        return out + ([("GATE", "1")] if self.gate else [])
+
+    def program(self, place, chip: int):
+        """The router as a program of its own."""
+        return ttnn.ProgramDescriptor(
+            kernels=self.kernels(place, chip),
+            semaphores=self.semaphores(place),
+            cbs=self.buffers(place, chip),
+        )
 
     def kernels(self, place, chip: int) -> list:
         mm, topk = self.cores(place, chip)
@@ -207,6 +232,6 @@ class DecodeRouter:
                 ]
                 + accessor_args(self.x, self.scale, self.out, self.cur_pos),
                 topk_rt,
-                tile_h + [("IN_PROGRAM", str(SEM_LOGITS))],
+                tile_h + [("IN_PROGRAM", str(SEM_LOGITS))] + self._topk_defines(),
             ),
         ]

@@ -43,12 +43,23 @@ constexpr uint32_t GU_T = 2 * H_T;
 constexpr uint32_t D_T = I_T * DC;
 constexpr uint32_t TB = BF16_TILE;
 
+// Expert ids in the list of selected experts: a byte while they fit.
+template <bool WIDE>
+struct ExpertIdOf {
+    using type = uint8_t;
+};
+template <>
+struct ExpertIdOf<true> {
+    using type = uint16_t;
+};
+using ExpertId = typename ExpertIdOf<(E > 256)>::type;
+
 #if !defined(UCK_CHLKC_UNPACK) && !defined(UCK_CHLKC_MATH) && !defined(UCK_CHLKC_PACK)
 // bf16 bits of the routing weight of token t for expert e
 FORCE_INLINE uint16_t route_weight(volatile tt_l1_ptr uint16_t* r, uint32_t t, uint32_t e) { return r[t * E + e]; }
 
 // Lists the experts that any token selected, in ascending order.
-FORCE_INLINE uint32_t selected_experts(volatile tt_l1_ptr uint16_t* route, uint8_t* list) {
+FORCE_INLINE uint32_t selected_experts(volatile tt_l1_ptr uint16_t* route, ExpertId* list) {
     if constexpr (!ROUTED) {
         for (uint32_t e = 0; e < E; ++e) {
             list[e] = e;

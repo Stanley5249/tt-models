@@ -32,7 +32,7 @@ void kernel_main() {
     cb_push_back(CB_X, ROWS * H_T);
 
     cb_wait_front(CB_LIST, 1);
-    volatile tt_l1_ptr uint8_t* list = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(get_read_ptr(CB_LIST));
+    volatile tt_l1_ptr ExpertId* list = reinterpret_cast<volatile tt_l1_ptr ExpertId*>(get_read_ptr(CB_LIST));
     const uint32_t n = list[0];
     list += 1;
     uint32_t seen = 0, batches = 0;

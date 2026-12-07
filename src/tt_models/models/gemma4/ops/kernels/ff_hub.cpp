@@ -29,7 +29,7 @@ void kernel_main() {
     signal_grid(SEM_X, 1);
 
     volatile tt_l1_ptr uint16_t* route = read_routing(s_r, get_arg_val<uint32_t>(2));
-    uint8_t list[E];
+    ExpertId list[E];
     const uint32_t n = selected_experts(route, list);
     volatile tt_l1_ptr uint32_t* cnt =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_CNT));

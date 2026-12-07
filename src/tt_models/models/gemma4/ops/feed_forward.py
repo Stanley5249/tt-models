@@ -123,6 +123,11 @@ class FeedForwardOp:
         self.gu_tiles = 2 * self.h_t
         self.d_tiles = self.i_t * DOWN_COLS
 
+    def _list_bytes(self) -> int:
+        """The page of the selected experts: their number, then their ids (two bytes above 256)."""
+        size = 2 if self.experts > 256 else 1
+        return max(256, -(-(self.experts + 1) * size // 32) * 32)
+
     def __call__(
         self,
         x,
@@ -135,6 +140,7 @@ class FeedForwardOp:
         fetch=None,
         claim=None,
         memory_config=ttnn.L1_MEMORY_CONFIG,
+        exchange=False,
     ):
         """x [1, 1, T, H] bf16 TILE (T <= 64), or with a tail a `row_tiles` tensor. routing [1, 1,
         >= T, E] bf16 ROW_MAJOR (zeros where not selected) or None; `first` is the routing row
@@ -143,7 +149,8 @@ class FeedForwardOp:
         Returns this chip's partial output [1, 1, T, H] bf16 TILE. With a tail, the partials of
         both chips are added and the list of the tail's outputs is returned. A `DecodeRouter` runs
         next to the program, on idle cores. fetch: (prefetcher, item of gate_up, item of down).
-        claim: the `Prefetcher` that must not read while the workers do.
+        claim: the `Prefetcher` that must not read while the workers do. exchange: without a tail,
+        add both chips' partials into the output, a `row_tiles` tensor like x.
         """
         if fetch and self.down_stride != self.stride:
             raise ValueError("compact down blocks do not support prefetch")
@@ -181,6 +188,7 @@ class FeedForwardOp:
                 workers,
                 hub,
                 first,
+                exchange or tail is not None,
             ),
         )
         return outs if tail else outs[0]
@@ -200,8 +208,9 @@ class FeedForwardOp:
         workers,
         hub_core,
         first,
+        exchange,
     ):
-        out, exchange = outs[0], tail is not None
+        out = outs[0]
         # `rows` tile rows of `height` tokens
         height = tile_rows(x)
         tokens = x.shape[2] if not exchange and x.layout == ttnn.TILE_LAYOUT else height
@@ -231,7 +240,7 @@ class FeedForwardOp:
             else cb(self.CB_D, batch * self.d_tiles, self.dtype, everywhere),
             cb(self.CB_ACC, rows * DOWN_COLS, ttnn.float32, everywhere, rows=height),
             cb(self.CB_ROUTE, tokens, bf16, everywhere, 2 * max(16, self.experts)),
-            cb(self.CB_LIST, 1, ttnn.uint32, everywhere, 256),
+            cb(self.CB_LIST, 1, ttnn.uint32, everywhere, self._list_bytes()),
             cb(self.CB_OUT, max(4, rows) * DOWN_COLS, bf16, everywhere, rows=height),
         ]
         sems = [

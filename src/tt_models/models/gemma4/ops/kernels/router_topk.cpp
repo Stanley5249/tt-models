@@ -2,7 +2,9 @@
 // renormalized to sum 1 (the normalizer of the full softmax cancels), scales them by the
 // per-expert scale, and writes a dense bf16 row with zeros for the other experts, or with COMPACT the
 // k expert ids in ascending order (uint16) followed by their bf16 weights. With IN_PROGRAM the logits
-// of the single tile row come from the router matmul cores of the same program.
+// of the single tile row come from the router matmul cores of the same program. With RANKED only the
+// first RANKED logits compete, and with GATE (dense output only) column RANKED of the output is the
+// sigmoid of its logit: the weight of an always-selected shared expert.
 #include "api/dataflow/dataflow_api.h"
 #include "exp_neg.hpp"
 #include "rows.hpp"
@@ -19,6 +21,9 @@ constexpr auto s_args = TensorAccessorArgs<l_args.next_compile_time_args_offset(
 constexpr auto o_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
 constexpr auto p_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
 constexpr uint32_t TB = F32_TILE;
+#ifndef RANKED
+#define RANKED E
+#endif
 
 FORCE_INLINE float bf16_to_f32(uint16_t b) {
     FU32 v;
@@ -91,7 +96,7 @@ void kernel_main() {
         int32_t key[K];
         uint32_t id[K], bits[K];
         uint32_t n = 0;
-        for (uint32_t j = 0; j < E; ++j) {
+        for (uint32_t j = 0; j < RANKED; ++j) {
             const uint32_t c = j & 31;
             const uint32_t b = lg[((j >> 5) * TB + face_row(row, c >> 4, 4)) / 4 + (c & 15)];
             const int32_t k = fkey(b);
@@ -144,6 +149,15 @@ void kernel_main() {
         for (uint32_t s = 0; s < K; ++s) {
             out[id[s]] = f32_to_bf16(p[s] * norm * bf16_to_f32(scale[id[s]]));
         }
+#ifdef GATE
+        {
+            constexpr uint32_t c = RANKED & 31;
+            FU32 l;
+            l.u = lg[((RANKED >> 5) * TB + face_row(row, c >> 4, 4)) / 4 + (c & 15)];
+            const float e = exp_neg(l.f < 0.0f ? -l.f : l.f);  // exp(-|l|)
+            out[RANKED] = f32_to_bf16(l.f < 0.0f ? e / (1.0f + e) : 1.0f / (1.0f + e));
+        }
+#endif
         noc_async_write(out_addr, s_o.get_noc_addr(t), 2 * E);
 #endif
         noc_async_write_barrier();

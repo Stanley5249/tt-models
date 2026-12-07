@@ -91,11 +91,12 @@ class DramLinear:
     ):
         """x: `row_tiles` tensor of K / 32 columns -> `row_tiles` tensor of N / 32 columns.
 
-        With a tail (needs `exchange`), the list of its outputs. With an `item` the weights come from
+        With a tail (needs `exchange`), the list of its outputs; without one, an `exchange` output is
+        the sum of both chips' partials. With an `item` the weights come from
         the prefetcher.
         """
         mesh, rows = self.place.mesh, tile_rows(x)
-        assert (tail is not None) == self.exchange
+        assert tail is None or self.exchange
         if tail is not None:
             outs = tail.allocate(self.place, self.n_t, rows)
         else:
