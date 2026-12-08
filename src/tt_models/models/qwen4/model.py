@@ -29,10 +29,14 @@ from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
 from tt_models.models.gemma4.ops.dram_linear import linear_blocks
 from tt_models.models.gemma4.ops.lm_head import LmHead
 from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.gemma4.ops.prefetch import Prefetcher
+from tt_models.models.gemma4.ops.prefetch import Item, Prefetcher
 from tt_models.models.qwen4.attention import Attention, AttentionOps, rope_tables
 from tt_models.models.qwen4.checkpoint import Weights
-from tt_models.models.qwen4.linear_attention import LinearAttention, LinearAttentionOps
+from tt_models.models.qwen4.linear_attention import (
+    LinearAttention,
+    LinearAttentionOps,
+    fetched,
+)
 from tt_models.models.qwen4.moe import Moe, MoeOps
 from tt_models.models.qwen4.ops.gdn import GdnCache
 from tt_models.models.qwen4.ops.hyper import HyperMix, HyperWeights, to_row_tiles
@@ -99,12 +103,18 @@ class DecoderLayer:
             self.self_attn = Attention(loader, weights, cfg, layer, key, ops.attention)
         self.moe = Moe(loader, weights, cfg, layer, key, ops.moe)
         self.ple = PleBlock(loader, weights, cfg, layer, key) if ple else None
+        self.prefetcher: Prefetcher | None = None
+        self.attn_item: Item | None = None
+        self.mlp_item: Item | None = None
 
     def plan(self, prefetcher: Prefetcher):
         """Add the layer's prefetched weights to the plan, in the order of their use."""
+        self.prefetcher = prefetcher
         block = self.linear_attn or self.self_attn
         assert block is not None
+        self.attn_item = self.ops.hyper.prefetch(self.attn_hyper, prefetcher)
         block.plan(prefetcher)
+        self.mlp_item = self.ops.hyper.prefetch(self.mlp_hyper, prefetcher)
         self.moe.plan(prefetcher)
 
     def new_state(self, mesh, blocks: int, block_size: int) -> list:
@@ -143,7 +153,8 @@ class DecoderLayer:
             x2 = self.ple(x, step.ple, state[-1], step.ple_keep)
             x.deallocate(True)
             x = x2
-        mixed, x2, w1 = hyper(x, self.attn_hyper, y, w)
+        fetch = fetched(self.prefetcher, self.attn_item)
+        mixed, x2, w1 = hyper(x, self.attn_hyper, y, w, **fetch)
         if x2 is not x:
             _free(x, y, w)
         if self.linear_attn is not None:
@@ -161,7 +172,8 @@ class DecoderLayer:
                 step.update_pos,
             )
         mixed.deallocate(True)
-        mixed, x3, w2 = hyper(x2, self.mlp_hyper, out, w1)
+        fetch = fetched(self.prefetcher, self.mlp_item)
+        mixed, x3, w2 = hyper(x2, self.mlp_hyper, out, w1, **fetch)
         _free(x2, out, w1)
         y = self.moe.decode(mixed, step.cur_pos)
         mixed.deallocate(True)

@@ -1,6 +1,9 @@
 // Worker: reads its residual columns and gamma tiles, then streams its weight block in the order of use.
 #include "api/dataflow/dataflow_api.h"
 #include "hyper.hpp"
+#ifdef PREFETCHED
+#include "../../../gemma4/ops/kernels/ring.hpp"
+#endif
 
 constexpr auto x_args = TensorAccessorArgs<NEXT_CT>();
 constexpr auto y_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -51,17 +54,8 @@ void kernel_main() {
             noc_async_read(wi.get_noc_addr(s), p, BF16_TILE);
         }
     }
-    // The weights stream behind the inputs; compute takes them in three parts. Issuing a large read
+    // The weights stream behind the inputs, and compute takes them by slots. Issuing a large read
     // blocks while the bank is busy, so the inputs go to compute before any of it is issued.
-    const uint64_t w_src = get_noc_addr_from_bank_id<true>(bank, w_addr + w_offset);
-    cb_reserve_back(CB_W, WD_T + WU_T);
-    const uint32_t w_dst = get_write_ptr(CB_W);
-    constexpr uint32_t part[3] = {0, K_T * PASS0, WD_T};
-    constexpr uint32_t end[3] = {K_T * PASS0, WD_T, WD_T + WU_T};
-    const auto issue = [&](uint32_t i) {
-        noc_async_read_set_trid(i + 1);
-        noc_async_read(w_src + part[i] * W_TILE, w_dst + part[i] * W_TILE, (end[i] - part[i]) * W_TILE);
-    };
     noc_async_read_barrier();
     cb_push_back(CB_G, K_T);
     cb_push_back(CB_X, K_T);
@@ -70,12 +64,22 @@ void kernel_main() {
         cb_push_back(CB_WI, S);
     }
     cb_push_back(CB_SEL, S);
-    issue(0);
-    issue(1);
-    issue(2);
-    noc_async_read_set_trid(0);
-    for (uint32_t i = 0; i < 3; ++i) {
-        noc_async_read_barrier_with_trid(i + 1);
-        cb_push_back(CB_W, end[i] - part[i]);
+#ifdef PREFETCHED
+    Ring ring = make_ring(9);
+    ring.feed(W_CB, W_SLOTS);
+    noc_async_atomic_barrier();
+#else
+    const uint64_t w_src = get_noc_addr_from_bank_id<true>(bank, w_addr + w_offset);
+    cb_reserve_back(W_CB, W_SLOTS * SLOT);
+    const uint32_t w_dst = get_write_ptr(W_CB);
+    for (uint32_t i = 0; i < W_SLOTS; ++i) {
+        noc_async_read_set_trid(i + 1);
+        noc_async_read(w_src + i * SLOT * W_TILE, w_dst + i * SLOT * W_TILE, SLOT * W_TILE);
     }
+    noc_async_read_set_trid(0);
+    for (uint32_t i = 0; i < W_SLOTS; ++i) {
+        noc_async_read_barrier_with_trid(i + 1);
+        cb_push_back(W_CB, SLOT);
+    }
+#endif
 }

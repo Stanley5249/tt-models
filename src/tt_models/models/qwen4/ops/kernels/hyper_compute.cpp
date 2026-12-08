@@ -16,6 +16,10 @@
 constexpr MathFidelity FID = MathFidelity::HiFi2;
 
 void kernel_main() {
+#ifdef PREFETCHED  // this call's slots start at this tile of the ring
+    UNPACK((get_local_cb_interface(W_CB).fifo_rd_ptr +=
+            get_arg_val<uint32_t>(0) * get_local_cb_interface(W_CB).fifo_page_size));
+#endif
     constexpr uint32_t XCB = INJECT ? CB_XN : CB_X;
     compute_kernel_hw_startup(CB_X, CB_X, CB_SQ);
     cb_wait_front(CB_X, K_T);
@@ -118,38 +122,56 @@ void kernel_main() {
         cb_pop_front(CB_X, K_T);
     }
 
-    //    u[c] = xs @ Wd[:, c], in two dest passes
+    //    u[c] = xs @ Wd[:, c]: the LOW_T columns in one dest pass, then the injection column
     cb_wait_front(CB_XS, K_T);
     pack_reconfig_data_format(CB_U);
     cb_reserve_back(CB_U, WD_COLS);
-    for (uint32_t pass = 0; pass < 2; ++pass) {
-        const uint32_t width = pass == 0 ? PASS0 : PASS1;
-        const uint32_t base = pass == 0 ? 0 : K_T * PASS0;
-        cb_wait_front(CB_W, base + K_T * width);
-        reconfig_full_operand(CB_W, CB_XS);  // matmul: srcA = in1, srcB = in0
-        matmul_block_init_fid<FID>(CB_XS, CB_W, 0, width, 1, K_T);
+    reconfig_full_operand(W_CB, CB_XS);  // matmul: srcA = in1, srcB = in0
+    matmul_block_init_fid<FID>(CB_XS, W_CB, 0, LOW_T, 1, K_T);
+    tile_regs_acquire();
+    for (uint32_t k = 0; k < K_T; ++k) {
+        if (k % ROWS == 0) {
+            cb_wait_front(W_CB, SLOT);
+        }
+        matmul_block_fid<FID>(CB_XS, W_CB, k, k % ROWS * LOW_T, 0, LOW_T, 1, K_T);
+        if (k % ROWS == ROWS - 1 && k + 1 < K_T) {
+            cb_pop_front(W_CB, SLOT);
+        }
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t c = 0; c < LOW_T; ++c) {
+        pack_tile(c, CB_U);
+    }
+    tile_regs_release();
+    if constexpr (COMBINE) {
+        matmul_block_init_fid<FID>(CB_XS, W_CB, 0, 1, 1, K_T);
         tile_regs_acquire();
         for (uint32_t k = 0; k < K_T; ++k) {
-            matmul_block_fid<FID>(CB_XS, CB_W, k, base + k * width, 0, width, 1, K_T);
+            matmul_block_fid<FID>(CB_XS, W_CB, k, INJECT_AT + k, 0, 1, 1, K_T);
         }
         tile_regs_commit();
         tile_regs_wait();
-        for (uint32_t c = 0; c < width; ++c) {
-            pack_tile(c, CB_U);
-        }
+        pack_tile(0, CB_U);
         tile_regs_release();
     }
+    cb_pop_front(W_CB, SLOT);
     cb_push_back(CB_U, WD_COLS);
 
     // 3. mixed_j = sum_s sigmoid(low @ Wu[:, (s, j)]) * xs_s,j
     cb_wait_front(CB_LOW, LOW_T);
-    cb_wait_front(CB_W, WD_T + WU_T);
-    reconfig_full_operand(CB_W, CB_LOW);
+    reconfig_full_operand(W_CB, CB_LOW);
     pack_reconfig_data_format(CB_MIX);
-    matmul_block_init_fid<FID>(CB_LOW, CB_W, 0, K_T, 1, LOW_T);
+    matmul_block_init_fid<FID>(CB_LOW, W_CB, 0, K_T, 1, LOW_T);
     tile_regs_acquire();
-    for (uint32_t k = 0; k < LOW_T; ++k) {
-        matmul_block_fid<FID>(CB_LOW, CB_W, k, WD_T + k * K_T, 0, K_T, 1, LOW_T);
+    for (uint32_t l = 0; l < LOW_T; ++l) {
+        if (l % ROWS == 0) {
+            cb_wait_front(W_CB, SLOT);
+        }
+        matmul_block_fid<FID>(CB_LOW, W_CB, l, l % ROWS * K_T, 0, K_T, 1, LOW_T);
+        if (l % ROWS == ROWS - 1 || l + 1 == LOW_T) {
+            cb_pop_front(W_CB, SLOT);
+        }
     }
     sigmoid_tile_init();
     for (uint32_t i = 0; i < K_T; ++i) {
@@ -175,6 +197,5 @@ void kernel_main() {
     tile_regs_release();
     cb_push_back(CB_MIX, NCOL);
     cb_pop_front(CB_LOW, LOW_T);
-    cb_pop_front(CB_W, WD_T + WU_T);
     cb_pop_front(CB_XS, K_T);
 }

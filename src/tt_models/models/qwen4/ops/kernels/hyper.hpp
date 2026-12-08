@@ -29,18 +29,31 @@ constexpr uint32_t NEXT_CT = 7;
 
 constexpr uint32_t K_T = S * NCOL;                 // x tiles per worker
 constexpr uint32_t WD_COLS = LOW_T + (COMBINE ? 1 : 0);
-constexpr uint32_t PASS0 = (WD_COLS + 1) / 2;      // Wd columns of the first dest pass
-constexpr uint32_t PASS1 = WD_COLS - PASS0;
-constexpr uint32_t WD_T = K_T * WD_COLS;           // Wd tiles per worker: pass 0 (k, c), then pass 1
-constexpr uint32_t WU_T = LOW_T * K_T;             // Wu tiles per worker, (low tile, k) order
 constexpr uint32_t STACK_T = TILE_H;               // full tiles of stacked rows: W * T / 32
 static_assert(W == 32, "the stacked rows of 32 workers fill whole tiles");
-static_assert(PASS0 <= 8 && K_T <= 8, "a dest pass holds at most 8 tiles");
+static_assert(LOW_T <= 8 && K_T <= 8, "a dest pass holds at most 8 tiles");
+
+// A worker's weight block lies in slots of SLOT tiles, the slots of the prefetcher's ring, which
+// compute takes one at a time. Slots of Wd: row k (LOW_T tiles) at slot k / ROWS, tile k % ROWS * LOW_T;
+// with COMBINE the injection column (K_T tiles, k order) at tile INJECT_AT of the last of them. Then
+// the slots of Wu: row l of the low tiles (K_T tiles) at slot WD_SLOTS + l / ROWS, tile l % ROWS * K_T.
+constexpr uint32_t SLOT = 24;
+constexpr uint32_t ROWS = SLOT / 8;  // weight rows per slot
+static_assert(LOW_T == 8 && K_T == 8, "rows of 8 tiles fill the slots");
+constexpr uint32_t WD_SLOTS = (K_T + ROWS - 1) / ROWS;
+constexpr uint32_t WU_SLOTS = (LOW_T + ROWS - 1) / ROWS;
+constexpr uint32_t W_SLOTS = WD_SLOTS + WU_SLOTS;
+constexpr uint32_t INJECT_AT = (K_T - (WD_SLOTS - 1) * ROWS) * LOW_T;
+static_assert(!COMBINE || INJECT_AT + K_T <= SLOT, "the injection column fits the last Wd slot");
+#ifndef W_CB
+#define W_CB CB_W
+#endif
 
 constexpr uint32_t CB_X = 0;     // worker: x tiles, bf16
 constexpr uint32_t CB_Y = 1;     // worker: block output tiles of its columns, bf16
 constexpr uint32_t CB_WI = 2;    // worker: injection weights, S tiles with w_s in column 0
-constexpr uint32_t CB_W = 3;     // worker: Wd then Wu block
+constexpr uint32_t CB_W = 3;     // worker: Wd then Wu block, from the DRAM
+constexpr uint32_t CB_RING = 24;  // worker: the same from the prefetcher's ring
 constexpr uint32_t CB_G = 4;     // worker: gamma / S tiles
 constexpr uint32_t CB_XN = 5;    // worker: x after injection
 constexpr uint32_t CB_SQ = 6;    // worker: S fp32 elementwise sum-of-squares tiles
