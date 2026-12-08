@@ -46,7 +46,7 @@ HIFI4 = ttnn.WormholeComputeKernelConfig(
 K_CHUNK = 64  # keys per SDPA chunk
 BLOCK = 64  # positions per paged cache block
 PREFILL_SPARSE_ROWS = 32  # the rows of a `select` program
-CHUNK_BYTES = 96 << 20  # the scores and mask of a sparse prefill chunk
+CHUNK_BYTES = 32 << 20  # the scores and mask of a sparse prefill chunk
 GRID = 64  # prefill chunks start on this grid of positions: chunked SDPA's key chunk
 
 
@@ -644,8 +644,13 @@ class Attention:
             )
             plain.append(t)
         last.deallocate(True)
-        # rows per chunk: its scores (fp32, every head) and mask stay under CHUNK_BYTES
-        per = ops.idx_heads * blocks * TILE * 4 + width * 2
+        # rows per chunk: its scores (fp32, every head), their sum and its mask stay under
+        # CHUNK_BYTES; for long passes even at 32 rows, the scores of one head at a time
+        heads = ops.idx_heads
+        one_head = (
+            heads + 1
+        ) * TILE * blocks * TILE * 4 + TILE * width * 2 > CHUNK_BYTES
+        per = (2 if one_head else heads + 1) * blocks * TILE * 4 + width * 2
         assert T % TILE == 0
         assert n <= T
         R = max(TILE, min(T, CHUNK_BYTES // per // TILE * TILE))
@@ -661,19 +666,33 @@ class Attention:
         for c in range(0, T, R):
             r = min(R, T - c)
             pos = ints([first + c + i if c + i < n else -1 for i in range(r)])
-            iq_c = ttnn.slice(iq, [0, 0, c, 0], [1, ops.idx_heads, c + r, ops.idx_dim])
-            scores = ttnn.matmul(
-                iq_c,
-                keys,
-                transpose_b=True,
-                dtype=ttnn.float32,
-                activation="relu",
-                compute_kernel_config=HIFI4,
-                memory_config=dram,
-            )
-            iq_c.deallocate(True)
-            sums = ttnn.sum(scores, dim=1, keepdim=True, memory_config=dram)
-            scores.deallocate(True)
+            sums = None
+            for h0, h1 in (
+                [(h, h + 1) for h in range(heads)] if one_head else [(0, heads)]
+            ):
+                iq_c = ttnn.slice(iq, [0, h0, c, 0], [1, h1, c + r, ops.idx_dim])
+                scores = ttnn.matmul(
+                    iq_c,
+                    keys,
+                    transpose_b=True,
+                    dtype=ttnn.float32,
+                    activation="relu",
+                    compute_kernel_config=HIFI4,
+                    memory_config=dram,
+                )
+                iq_c.deallocate(True)
+                if h1 - h0 > 1:
+                    part = ttnn.sum(scores, dim=1, keepdim=True, memory_config=dram)
+                    scores.deallocate(True)
+                    scores = part
+                if sums is None:
+                    sums = scores
+                else:
+                    total = ttnn.add(sums, scores, memory_config=dram)
+                    for t in (sums, scores):
+                        t.deallocate(True)
+                    sums = total
+            assert sums is not None
             sel = alloc([r, per_row * seg], ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
             for t in range(0, r, TILE):
                 qsa.select(

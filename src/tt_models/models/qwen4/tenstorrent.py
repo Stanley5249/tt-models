@@ -54,6 +54,8 @@ from tt_models.models.qwen4.model import (
 from tt_models.models.qwen4.sampling import Sampling
 
 TRACE_REGION_BYTES = 160_000_000
+# one lane captures 4 of the 6 target configs of four lanes; the rest goes to a 128K KV cache
+ONE_LANE_TRACE_BYTES = 80_000_000
 FIRST_SNAPSHOT = 1024  # then every power of two
 PROMPT_ENDS = 2  # prompt-end snapshots kept
 BLOCK_SIZE = 64
@@ -155,7 +157,7 @@ class Qwen4:
         return MeshSpec(
             shape=(1, 2),
             fabric="FABRIC_1D",
-            trace_region_size=TRACE_REGION_BYTES,
+            trace_region_size=TRACE_REGION_BYTES if seqs > 1 else ONE_LANE_TRACE_BYTES,
             worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size()
             - KERNEL_CONFIG,
         )
@@ -214,8 +216,9 @@ class Qwen4:
         """Allocate the snapshot buffers that leave a minimal KV cache, then offer the rest."""
         m = self.model
         lanes = len(m.lanes)
-        tokens = max(self.max_model_len, lanes * KV_TOKENS_PER_LANE)
-        kv_min = -(-tokens // BLOCK_SIZE) * m.kv_bytes_per_block()
+        # a lane's page table spans `table_width` blocks, which the caches must hold
+        blocks = max(m.table_width, -(-lanes * KV_TOKENS_PER_LANE // BLOCK_SIZE))
+        kv_min = blocks * m.kv_bytes_per_block()
         m.allocate_snapshots(lanes + self.settings.snapshots, SPARE_DRAM + kv_min)
         self.mark_slots = min(lanes, len(m.saved))
         free = m._dram_free() - SPARE_DRAM  # noqa: SLF001 - one free-memory probe
@@ -262,7 +265,7 @@ class Qwen4:
 
     def _save(self, lane: int, end: bool) -> None:
         m = self.model
-        if not m.saved:
+        if len(m.saved) <= self.mark_slots:  # every slot holds a lane's mark
             return
         length = m.lanes[lane].position
         tokens = m.lanes[lane].tokens

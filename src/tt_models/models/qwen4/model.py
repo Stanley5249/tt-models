@@ -83,8 +83,9 @@ def step_rows(tokens: int) -> int:
 
 
 # DRAM per chip that snapshot buffers and the KV cache leave for the step inputs, the graphs'
-# intermediates and a prefill pass (up to 121 MiB at 1024 rows), with room for fragmentation
-SPARE_DRAM = 350 * 2**20
+# intermediates and a prefill pass: 200-230 MiB with a 1024-row pass at 128K, measured with the
+# warm-up kept tensors
+SPARE_DRAM = 290 * 2**20
 # the rows of a prefill pass, padded to the next of these
 PREFILL_ROWS = (128, 256, 512, 1024)
 PREFILL_MIN = 56  # rows below which decode steps of 8 rows beat a prefill pass
@@ -627,9 +628,14 @@ class Qwen4TT:
         self.lanes[lane].table = list(table)
 
     def allocate_snapshots(self, count: int, spare: int = SPARE_DRAM):
-        """Allocate up to `count` snapshot buffers while more than `spare` bytes stay free."""
-        while len(self.saved) < count and self._dram_free() > spare:
-            self.saved.append([ttnn.clone(t) for t in self._recurrent(0)])
+        """Allocate up to `count` snapshot buffers that leave more than `spare` bytes free."""
+        while len(self.saved) < count:
+            buffers = [ttnn.clone(t) for t in self._recurrent(0)]
+            if self._dram_free() <= spare:
+                for t in buffers:
+                    t.deallocate(True)
+                return
+            self.saved.append(buffers)
 
     def snapshot(self, slot: int, lane: int = 0) -> Snapshot:
         """Copy the sequence state of a lane into the buffers of `slot`."""
