@@ -126,6 +126,8 @@ class LinearAttention:
         proj = ops.in_proj(x, self.in_proj, **fetched(self.prefetcher, self.in_item))
         heads = ops.gdn(proj, self.core, cache, meta)
         proj.deallocate(True)  # pyrefly: ignore [missing-attribute] - one tensor without a tail
-        out = ops.out_proj(heads, self.out_proj, **fetched(self.prefetcher, self.out_item))
+        out = ops.out_proj(
+            heads, self.out_proj, **fetched(self.prefetcher, self.out_item)
+        )
         heads.deallocate(True)
         return out

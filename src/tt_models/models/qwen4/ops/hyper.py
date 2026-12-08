@@ -82,7 +82,8 @@ def pack_hyper(
     blocks, gammas = [], []
     g_t = (gamma / streams).reshape(-1, TILE)  # [S*H_T, 32]
     k_t = streams * ncol
-    assert low_t == ROW and k_t == ROW
+    assert low_t == ROW
+    assert k_t == ROW
     wd_slots, wu_slots = -(-k_t // SLOT_ROWS), -(-low_t // SLOT_ROWS)
     inject_at = (k_t - (wd_slots - 1) * SLOT_ROWS) * low_t
     for q in range(workers):
@@ -249,7 +250,8 @@ class HyperMix:
         )
         outs = [t for t in (x_out, w_out) if t is not None] + [mixed]
         if item is not None:
-            assert prefetcher is not None and prefetcher.ring is not None
+            assert prefetcher is not None
+            assert prefetcher.ring is not None
             ins.append(prefetcher.ring)
         fetch = (item, prefetcher) if item is not None else None
         self.place.run(

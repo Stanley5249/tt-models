@@ -2,10 +2,29 @@
 
 import json
 import struct
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
 import torch
+from huggingface_hub import snapshot_download
+
+
+def snapshot_path(cfg) -> Path:
+    path = Path(cfg.model)
+    if path.is_dir():
+        return path.resolve()
+    return Path(
+        snapshot_download(cfg.model, revision=cfg.revision, local_files_only=True)
+    )
+
+
+def cache_revision(snapshot: Path) -> str:
+    path = snapshot.resolve()
+    name = path.name
+    if len(name) == 40 and all(c in "0123456789abcdef" for c in name):
+        return name
+    return sha256(str(path).encode()).hexdigest()
 
 
 class Weights:

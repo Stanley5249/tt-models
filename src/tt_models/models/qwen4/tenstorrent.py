@@ -3,12 +3,10 @@
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass
-from hashlib import sha256
 from pathlib import Path
 from typing import ClassVar
 
 import torch
-from huggingface_hub import snapshot_download
 from pydantic import BaseModel, ConfigDict, Field
 from transformers.cache_utils import DynamicCache
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -16,6 +14,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_tenstorrent.model import MeshSpec, StepOutput, model_settings
 
 from tt_models.models.gemma4.common import WeightLoader
+from tt_models.models.qwen4.checkpoint import cache_revision, snapshot_path
 from tt_models.models.qwen4.dense import configure_dense
 from tt_models.models.qwen4.device_block import DeviceBlock
 from tt_models.models.qwen4.device_qsa import DeviceQSA, QSAStep, ResidentQSABlock
@@ -59,15 +58,8 @@ class Qwen4:
     @classmethod
     def load(cls, vllm_config, mesh):
         cfg = vllm_config.model_config
-        path = Path(cfg.model)
-        if not path.is_dir():
-            path = Path(
-                snapshot_download(
-                    cfg.model, revision=cfg.revision, local_files_only=True
-                )
-            )
         model = cls(
-            path,
+            snapshot_path(cfg),
             mesh,
             speculative=vllm_config.speculative_config is not None,
             settings=model_settings(vllm_config, Qwen4Config),
@@ -108,10 +100,7 @@ class Qwen4:
         self.prefix_caching = False
         self.prefixes: deque[_Sequence] = deque(maxlen=2)
 
-        revision = snapshot.resolve().name
-        if not (len(revision) == 40 and all(c in "0123456789abcdef" for c in revision)):
-            revision = sha256(str(snapshot.resolve()).encode()).hexdigest()
-        path = cache / revision / "expert-silu-bfp4-v1"
+        path = cache / cache_revision(snapshot) / "expert-silu-bfp4-v1"
         path.mkdir(parents=True, exist_ok=True)
         loader = WeightLoader(mesh, path)
         program = DeviceExperts.program(mesh, self.target.config)

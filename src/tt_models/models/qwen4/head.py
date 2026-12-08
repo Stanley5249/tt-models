@@ -8,16 +8,19 @@ from tt_models.models.gemma4.ops.lm_head import LmHead
 
 
 class Head:
-    def __init__(self, place, loader, weight: torch.Tensor):
+    def __init__(
+        self, place, loader, weight: torch.Tensor, dtype=ttnn.bfloat8_b, name="lm_head"
+    ):
         vocab, hidden = weight.shape
+        assert vocab % (loader.tp * 32) == 0
         self.mesh = loader.mesh
-        self.program = LmHead(place, hidden, vocab // loader.tp, ttnn.bfloat8_b)
+        self.program = LmHead(place, hidden, vocab // loader.tp, dtype)
         self.weight = loader.put(
-            "lm_head",
+            name,
             lambda: linear_blocks(
                 list(weight.T.chunk(loader.tp, dim=-1)), self.program.cols
             ),
-            ttnn.bfloat8_b,
+            dtype,
             shard_dim=0,
             memory_config=self.program.memory_config(),
         )
@@ -42,10 +45,13 @@ class Head:
     def greedy(self, hidden: torch.Tensor):
         x = self._upload(hidden)
         best = self.program(x, self.weight)
+        return self.winners(best, x.shape[2])
+
+    def winners(self, best, rows):
+        """Merge each chip's local argmax, breaking ties by vocabulary order."""
         pairs = ttnn.to_torch(
             best, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)
         )
-        cells = pairs.reshape(2, -1, 2)[:, : x.shape[2]]
-        winners = cells[..., 1].long()
+        cells = pairs.reshape(self.mesh.get_num_devices(), -1, 2)[:, :rows]
         scores = cells[..., 0].contiguous().view(torch.float32)
-        return torch.where(scores[0] >= scores[1], winners[0], winners[1])
+        return cells[..., 1].long().gather(0, scores.argmax(0, keepdim=True))[0]

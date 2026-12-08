@@ -37,11 +37,11 @@ TAPS = 4
 S_T = D_T * D_T
 MAX_ROWS = 8
 
-CB = dict(
-    XEXT=0, XS=1, CW=2, QKV=3, Z=4, AB=5, C=6, ONES=7, SQ=8, INV=9, QKVN=10, EGB=11, META=12,
-    SX=13, S=14, PREV=15, KTP=16, SIG=17, GB=18, GW=19, K=20, TOKF=21, GAMS=22, QKB=23, R=24,
-    LA=25, KTC=26, D=27, O=28, OUT=29, KT=30,
-)  # fmt: skip
+CB = {
+    "XEXT": 0, "XS": 1, "CW": 2, "QKV": 3, "Z": 4, "AB": 5, "C": 6, "ONES": 7, "SQ": 8, "INV": 9, "QKVN": 10, "EGB": 11, "META": 12,
+    "SX": 13, "S": 14, "PREV": 15, "KTP": 16, "SIG": 17, "GB": 18, "GW": 19, "K": 20, "TOKF": 21, "GAMS": 22, "QKB": 23, "R": 24,
+    "LA": 25, "KTC": 26, "D": 27, "O": 28, "OUT": 29, "KT": 30,
+}  # fmt: skip
 K_TILES = 4
 
 
@@ -76,7 +76,9 @@ def state_from_tiles(t: torch.Tensor) -> torch.Tensor:
 class GdnWeights:
     """Device weights of one layer's core, different on every chip."""
 
-    conv: dict[int, ttnn.Tensor]  # per step rows T, one page per head: CH * TAPS short tiles of
+    conv: dict[
+        int, ttnn.Tensor
+    ]  # per step rows T, one page per head: CH * TAPS short tiles of
     # T rows, the tap's weights on every row
     consts: ttnn.Tensor  # fp32 tiles: dt_bias, -exp(A_log) in head columns, norm weight
 
@@ -150,8 +152,12 @@ class GatedDeltaNet:
             heads = []
             for channels in self.chip_channels(chip):
                 w = conv[channels, 0, :].float()  # [384, 4]
-                w = w.reshape(CH, 2, 16, TAPS).permute(0, 3, 1, 2)  # [c, tau, face, col]
-                heads.append(w[:, :, :, None, :].expand(-1, -1, -1, rows, -1).reshape(-1))
+                w = w.reshape(CH, 2, 16, TAPS).permute(
+                    0, 3, 1, 2
+                )  # [c, tau, face, col]
+                heads.append(
+                    w[:, :, :, None, :].expand(-1, -1, -1, rows, -1).reshape(-1)
+                )
             chips.append(torch.stack(heads)[None])
         return torch.cat(chips)[:, None]
 
@@ -183,7 +189,9 @@ class GatedDeltaNet:
             )
 
         bf16, f32 = ttnn.bfloat16, ttnn.float32
-        cw = {r: put(self.conv_rows(conv, r), bf16, ttnn.ROW_MAJOR_LAYOUT) for r in rows}
+        cw = {
+            r: put(self.conv_rows(conv, r), bf16, ttnn.ROW_MAJOR_LAYOUT) for r in rows
+        }
         consts = put(self.pack_weights(a_log, dt_bias, norm), f32, ttnn.TILE_LAYOUT)
         return GdnWeights(cw, consts)
 
@@ -259,7 +267,18 @@ class GatedDeltaNet:
         assert rows <= MAX_ROWS
         out = self.place.row_tiles(self.out_tiles, rows)
         c = cache
-        io = [proj, weights.conv[rows], weights.consts, c.hist, c.state, c.kt, c.d, c.g, meta, out]
+        io = [
+            proj,
+            weights.conv[rows],
+            weights.consts,
+            c.hist,
+            c.state,
+            c.kt,
+            c.d,
+            c.g,
+            meta,
+            out,
+        ]
         self.place.run(
             io,
             lambda chip, _w, _h: self._program(
