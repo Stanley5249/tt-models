@@ -77,8 +77,9 @@ tt-models = { path = ".", editable = true }
 tt-scope = { git = "https://github.com/Stanley5249/tt-scope.git", tag = "v0.6.0", extras = [
   "stable",
 ] }
-# The sibling backend checkout supplies the Qwen4 speculative runner contract.
-vllm-tenstorrent = { path = "../vllm-tenstorrent", editable = true }
+# The vLLM platform: Model Runner V2 on Tenstorrent devices. GitHub access to
+# the private repository is required to install this dependency.
+vllm-tenstorrent = { git = "https://github.com/Stanley5249/vllm-tenstorrent.git", rev = "8872984fb6c19fd6fe5480a252ec3376770b8576" }
 # Upstream main with Model Runner V2 and the Rust frontend, the revision
 # vllm-tenstorrent is tested with; built from source, which needs cargo.
 vllm = { git = "https://github.com/vllm-project/vllm.git", rev = "d865a269aa219b5cdebd9a6388711e90cc603e07" }
@@ -108,7 +109,7 @@ project-includes = ["src", "scripts", "tests"]
 # attributes; treat it as untyped rather than report every op.
 replace-imports-with-any = ["ttnn", "ttnn.*"]
 # Resolve local helpers the same way scripts and pytest do.
-search-path = ["src", "../vllm-tenstorrent/src", "scripts/accuracy", "scripts/serve", "tests"]
+search-path = ["src", "scripts/accuracy", "scripts/serve", "tests"]
 
 [tool.pytest.ini_options]
 addopts = "-m 'not device'"

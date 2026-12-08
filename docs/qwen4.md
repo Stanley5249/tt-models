@@ -1,6 +1,6 @@
 # Serving Qwen4-35B-A3B on an N300d
 
-Check out vllm-tenstorrent's `feat/qwen4` branch beside tt-models and run `pixi install --locked`. Download the original BF16 checkpoint, then start the server, which listens on 127.0.0.1:8000:
+Run `pixi install --locked`. Download the original BF16 checkpoint, then start the server, which listens on 127.0.0.1:8000:
 
     pixi run hf download Qwen/Qwen4-35B-A3B --revision e45bb9529f2e6c3f4c2c91984926a3e1619f296d
     just serve-qwen4      # greedy MTP with 3 drafts, 4 requests at once, model "qwen4"
@@ -9,12 +9,13 @@ Check out vllm-tenstorrent's `feat/qwen4` branch beside tt-models and run `pixi 
 
 The recipe serves up to `seqs` requests at once (4 by default) with a 16K context. A step holds at most 16 rows, so `seqs` times drafts plus one must not exceed 16. Pass `--max-model-len` to change it. With MTP, the server accepts only greedy requests without logprobs or structured output. With 0 drafts, the backend samples every token from the model's logits, so sampling, logprobs and structured output work. The first start packs the weights into `cache/qwen4/`, which takes a few minutes. Later starts load the cache in about 15 s.
 
+    # from a vllm-tenstorrent checkout beside tt-models
     pixi run python ../vllm-tenstorrent/scripts/bench_agentic.py --label qwen4 \
         --model qwen4 --tokenizer Qwen/Qwen4-35B-A3B --trust-remote-code
 
 ## Architecture
 
-`src/tt_models/models/qwen4/tenstorrent.py` implements vllm-tenstorrent's model interface for `Qwen4MoeForConditionalGeneration`. It drives the device decoder in `model.py`. Speculative decoding needs vllm-tenstorrent's `feat/qwen4` branch.
+`src/tt_models/models/qwen4/tenstorrent.py` implements vllm-tenstorrent's model interface for `Qwen4MoeForConditionalGeneration`. It drives the device decoder in `model.py`.
 
 ### Decoder
 
