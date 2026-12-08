@@ -41,7 +41,7 @@ Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weig
 ## Limits
 
 - One request at a time: concurrent requests wait in vLLM's queue.
-- Prompts prefill through decode steps of up to 8 tokens, about 3.2 ms per token, so an 8K-token cold prompt takes about 25 s.
+- Prompts prefill in passes of up to 1024 rows at about 1,650 tok/s, so a cold 9K-token prompt takes about 3.8 s ([record](experiments/2026-12-08-qwen4-prefill-passes.md)).
 - Contexts past 2K tokens use dense attention, not QSA.
 - DRAM limits the context to about 16K tokens with snapshots, or 32K without.
 - MTP verification is greedy only.
