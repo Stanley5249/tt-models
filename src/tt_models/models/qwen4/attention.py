@@ -377,40 +377,20 @@ class Attention:
                 ttnn.Shape(shape), dtype, layout, mesh, dram
             )
 
-        keys = alloc([1, 1, lanes * blocks * TILE, ops.idx_dim], ttnn.bfloat16)
-        qsa.gather_pages(
+        # the head-summed scores of the visible blocks of every lane, from the paged indexer cache
+        sums = alloc([1, 1, TILE, lanes * blocks * TILE], ttnn.float32)
+        qsa.score(
             cores,
+            iq,
             idx_cache,
+            ops.head_sums(rows),
             step.page_table,
             step.cur_pos,
-            keys,
-            ops.idx_dim // TILE,
+            sums,
             lanes,
             per_lane,
             blocks,
         )
-        # the decode cores only: the grid may be split with the prefetcher
-        grid = ttnn.CoreGrid(y=place.grid.y, x=place.grid.x)
-        scores = ttnn.matmul(
-            iq,
-            keys,
-            transpose_b=True,
-            dtype=ttnn.float32,
-            activation="relu",
-            compute_kernel_config=HIFI4,
-            memory_config=dram,
-            core_grid=grid,
-        )
-        keys.deallocate(True)
-        sums = ttnn.matmul(
-            ops.head_sums(rows),
-            scores,
-            dtype=ttnn.float32,
-            compute_kernel_config=HIFI4,
-            memory_config=dram,
-            core_grid=grid,
-        )
-        scores.deallocate(True)
         per_row = len(cores) // rows
         sel = alloc(
             [rows, per_row * qsa.seg_ints(ops.topk)], ttnn.int32, ttnn.ROW_MAJOR_LAYOUT

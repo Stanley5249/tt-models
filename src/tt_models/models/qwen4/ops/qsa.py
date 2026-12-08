@@ -248,6 +248,77 @@ def gather_kv(
     return ttnn.generic_op(io, program)
 
 
+def score(
+    cores,
+    q: ttnn.Tensor,
+    cache: ttnn.Tensor,
+    hsum: ttnn.Tensor,
+    table: ttnn.Tensor,
+    pos: ttnn.Tensor,
+    sums: ttnn.Tensor,
+    lanes: int,
+    rows_per_lane: int,
+    blocks: int,
+):
+    """The decode scores of the indexer: for every row r and lane b's cache block i, row r's
+    head-summed relu(q . key) of the block's keys into tile column b * blocks + i of
+    sums [32, lanes * blocks * 32] fp32 (see qsa_select.cpp). Only blocks with groups visible to
+    the lane's rows are scored and written, from `pos` at run time. q: the queries
+    [4 rows to a tile, 128] (rows 4 r + h); hsum: the head sums [32, q rows] (`head_sums`)."""
+    from tt_models.models.gemma4.ops.program import compute_config
+
+    qt = q.shape[-2] // TILE
+    assert hsum.shape[-1] == q.shape[-2]
+    assert q.shape[-1] == KEY_DIM
+    where = core_set(cores)
+    table_bytes, pos_bytes = table.shape[-1] * 4, pos.shape[-1] * 4
+    up = lambda b: -(-b // 32) * 32  # noqa: E731
+    bf16, f32 = ttnn.bfloat16, ttnn.float32
+    kt = KEY_DIM // TILE
+    cbs = [
+        cb(0, qt * kt, bf16, where),
+        cb(1, 2 * kt, bf16, where),
+        cb(2, qt, bf16, where),
+        cb(3, 2, ttnn.uint32, where, 32),
+        cb(4, 2 * qt, f32, where),
+        cb(5, 2, f32, where),
+        cb(6, 1, ttnn.uint32, where, page_size=up(pos_bytes) + up(table_bytes)),
+        cb(7, 1, ttnn.uint32, where, page_size=up(pos_bytes)),
+    ]
+    n = len(cores)
+    io_r = [q, cache, table, pos, hsum]
+    reader_ct = [qt, lanes, rows_per_lane, table_bytes, pos_bytes, n]
+    reader_ct += accessor_args(*io_r)
+    writer_ct = [lanes, rows_per_lane, pos_bytes, n, blocks] + accessor_args(pos, sums)
+    raddr = [t.buffer_address() for t in io_r]
+    waddr = [t.buffer_address() for t in (pos, sums)]
+    kernels = [
+        _kernel(
+            "qsa_score_reader.cpp",
+            where,
+            ttnn.ReaderConfigDescriptor(),
+            reader_ct,
+            {c: raddr + [j] for j, c in enumerate(cores)},
+        ),
+        _kernel(
+            "qsa_score_writer.cpp",
+            where,
+            ttnn.WriterConfigDescriptor(),
+            writer_ct,
+            {c: waddr + [j] for j, c in enumerate(cores)},
+        ),
+        _kernel(
+            "qsa_score_compute.cpp",
+            where,
+            compute_config(ttnn.MathFidelity.HiFi3, fp32=True),
+            [qt, lanes],
+            {c: [] for c in cores},
+        ),
+    ]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    return ttnn.generic_op([*io_r, sums], program)
+
+
 GEMMA_KERNELS = KERNELS.parents[2] / "gemma4" / "ops" / "kernels"
 
 
