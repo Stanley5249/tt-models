@@ -137,7 +137,7 @@ def _sum_program(staging, out, layers):
     per = [steps // n + (1 if i < steps % n else 0) for i in range(n)]
     first = [step * sum(per[:i]) for i in range(n)]
     cbs = [
-        cb(0, layers * tiles, ttnn.bfloat16, where),
+        cb(0, (layers + 1) // 2 * 2 * tiles, ttnn.bfloat16, where),
         cb(16, 2 * tiles, ttnn.bfloat16, where),
     ]
     kernels = [
