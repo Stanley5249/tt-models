@@ -524,7 +524,9 @@ class Qwen4TT:
         if mtp:
             vocab = draft_vocab or self.vocab
             name = "lm_head_bfp4" + ("" if vocab == self.vocab else f"_{vocab}")
-            self.draft_head = Head(place, loader, table[:vocab], ttnn.bfloat4_b, name)
+            self.draft_head = Head(
+                place, loader, table[:vocab], ttnn.bfloat4_b, name, lists=True
+            )
         # host RAM: a mapped table would fault on the first use of a token
         self.embeddings = weights.tensor(PREFIX + "embed_tokens.weight").clone()
         _lock(self.embeddings)
@@ -558,6 +560,8 @@ class Qwen4TT:
         self.write_logits = False
         self.sparse = False  # the graphs of the last `run`, see `variants`
         self.pending = None  # the logits buffer of the last step and its lanes' rows
+        # each lane's last drafts with their proposals (`sampling.draw`), for the next verification
+        self.proposals: dict[int, list[tuple[int, sampling.Proposal | None]]] = {}
         self.saved: list[
             list[ttnn.Tensor]
         ] = []  # snapshot buffers, see `allocate_snapshots`
@@ -612,6 +616,7 @@ class Qwen4TT:
         for t in self._recurrent(lane):
             ttnn.multiply(t, 0.0, output_tensor=t)
         self.lanes[lane] = Lane(table=self.lanes[lane].table)
+        self.proposals.pop(lane, None)
 
     def set_table(self, lane: int, table: list[int]):
         """The cache blocks of a lane's positions, block_size positions per block."""
@@ -636,6 +641,7 @@ class Qwen4TT:
         s = self.lanes[lane]
         s.tokens = list(snap.tokens)
         s.keep, s.last_rows, s.ple_where = snap.keep, snap.last_rows, snap.ple_where
+        self.proposals.pop(lane, None)
 
     def move(self, src: int, dst: int):
         """Continue the sequence of lane `src` in lane `dst`; `src` keeps a copy."""
@@ -643,6 +649,7 @@ class Qwen4TT:
             ttnn.copy(a, b)
         s = self.lanes[src]
         self.lanes[dst] = replace(s, table=list(s.table), tokens=list(s.tokens))
+        self.proposals[dst] = list(self.proposals.get(src, []))
 
     @property
     def tokens(self) -> list[int]:
@@ -971,9 +978,10 @@ class Qwen4TT:
         assert self.drafter is not None
         assert self.draft_head is not None
         mixed = self.drafter.forward(streams, step, self.draft_kv, streams is not None)
-        best = self.draft_head.program(mixed, self.draft_head.weight)
+        assert self.draft_head.top is not None
+        lists = self.draft_head.top(mixed, self.draft_head.weight)
         mixed.deallocate(True)
-        return best
+        return lists
 
     # -- traces --------------------------------------------------------------
 
@@ -1229,15 +1237,40 @@ class Qwen4TT:
             return {}
         result, after = self._pick(entries, out, firsts, config)
         if depth:
-            best = self.greedy(self._draft(config, firsts, after), L * T)
-            drafting = {
-                b: [best[b * T + len(after[b]) - 1]]
+            lists = self._draft(config, firsts, after)
+            samplings = {
+                b: e.sampling or GREEDY
                 for b, e in entries.items()
                 if e.next_token is None
             }
-            for b, drafts in self.chain(drafting, depth, L).items():
+            picks = {b: b * T + len(after[b]) - 1 for b in samplings}
+            for b in samplings:
+                self.proposals[b] = []
+            first = self._propose(lists, L * T, picks, samplings)
+            drafting = {b: [t] for b, t in first.items()}
+            for b, drafts in self.chain(drafting, depth, L, samplings).items():
                 result[b] = (result[b][0], drafts)
         return result
+
+    def _propose(
+        self, lists, rows: int, picks: dict[int, int], samplings: dict[int, Sampling]
+    ) -> dict[int, int]:
+        """The next draft of each lane from row `picks[b]` of the draft head's lists of `rows`
+        rows: the argmax, or drawn from the drafter's distribution, whose proposal joins the
+        lane's `proposals`."""
+        values, tokens = self.draft_head.candidates(lists, rows)  # pyrefly: ignore
+        out = {}
+        for b, row in picks.items():
+            s = samplings[b]
+            have = self.proposals.setdefault(b, [])
+            if s.greedy:
+                token, q = int(tokens[row, 0]), None
+            else:
+                position = self.lanes[b].position + 1 + len(have)
+                token, q = sampling.draw(values[row], tokens[row], s, position)
+            have.append((token, q))
+            out[b] = token
+        return out
 
     def _pick(self, entries: dict[int, Entry], out, firsts: dict[int, int], config):
         """Pick each lane's tokens from the candidates of a target step of `config` and commit
@@ -1250,12 +1283,19 @@ class Qwen4TT:
             n = len(e.tokens)
             # a verifying lane checks every row; otherwise only the last row picks a token
             first = b * rows + (0 if e.verify else n - 1)
+            drafts = e.tokens[1:] if e.verify else []
+            made = self.proposals.pop(b, [])
+            proposals = [
+                made[i][1] if i < len(made) and made[i][0] == d else None
+                for i, d in enumerate(drafts)
+            ]
             picked = sampling.verify(
                 values[first : b * rows + n],
                 tokens[first : b * rows + n],
-                e.tokens[1:] if e.verify else [],
+                drafts,
                 e.sampling or GREEDY,
                 firsts[b] + first - b * rows + 1,
+                proposals,
             )
             keep = len(picked) if e.verify else n
             self.accept(b, e.tokens, keep, rows)
@@ -1280,10 +1320,15 @@ class Qwen4TT:
         return self.launch(("draft", *config, self.sparse))
 
     def chain(
-        self, drafts: dict[int, list[int]], depth: int, lanes: int
+        self,
+        drafts: dict[int, list[int]],
+        depth: int,
+        lanes: int,
+        samplings: dict[int, Sampling] | None = None,
     ) -> dict[int, list[int]]:
         """Extend each lane's drafts of the token at its position by drafts from the last one, up to
-        `depth` or the end of the lane's room."""
+        `depth` or the end of the lane's room, picked as `_propose` does."""
+        samplings = samplings or dict.fromkeys(drafts, GREEDY)
         step = self.draft_steps.get((lanes,))
         goal = {
             b: min(depth, self.max_seq_len - self.lanes[b].position) for b in drafts
@@ -1297,8 +1342,8 @@ class Qwen4TT:
             self.load_positions(step, spans)
             tokens = [drafts[b][-1] if b in spans else 0 for b in range(lanes)]
             self.load_tokens(step, tokens, target=False)
-            best = self.launch(("draft", lanes, self.sparse))
-            got = self.greedy(best, lanes)
+            lists = self.launch(("draft", lanes, self.sparse))
+            got = self._propose(lists, lanes, {b: b for b in live}, samplings)
             for b in live:
                 drafts[b].append(got[b])
 

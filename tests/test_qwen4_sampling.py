@@ -3,7 +3,7 @@
 import torch
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
-from tt_models.models.qwen4.sampling import Sampling, probabilities, verify
+from tt_models.models.qwen4.sampling import Sampling, draw, probabilities, verify
 
 
 def _candidates(logits: torch.Tensor, k: int = 64):
@@ -60,3 +60,24 @@ def test_draws_depend_on_the_seed_and_position_only():
     b = [verify(values, tokens, [], s, pos)[0] for pos in range(20)]
     assert a == b
     assert len(set(a)) > 1
+
+
+def test_sampled_drafts_keep_the_target_distribution():
+    # the drafter's q differs from p and has tokens p lacks; the first token must follow p
+    torch.manual_seed(3)
+    target = torch.randn(300)
+    drafter = target + torch.randn(300)
+    values, tokens = _candidates(target[None])
+    q_values, q_tokens = _candidates(drafter[None])
+    p = probabilities(values[0], Sampling(1.0, 10, 1.0, 0))
+    counts = torch.zeros(64)
+    accepted = 0
+    n = 4000
+    for seed in range(n):
+        s = Sampling(1.0, 10, 1.0, seed)
+        x, q = draw(q_values[0], q_tokens[0], s, 11)
+        token = verify(values, tokens, [x], s, 11, [q])[0]
+        accepted += token == x
+        counts[(tokens[0] == token).nonzero()[0, 0]] += 1
+    assert (counts.double() / n - p).abs().max() < 0.03
+    assert accepted > 0

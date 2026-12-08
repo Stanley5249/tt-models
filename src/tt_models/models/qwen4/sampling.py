@@ -1,11 +1,13 @@
 """Sampled verification of MTP drafts from the target's largest logits.
 
-The target head returns each row's MAX_TOP_K largest logits (`Head.candidates`). A request with
-top-k up to that many samples from them exactly: temperature, then top-k, then top-p over the
-top-k distribution, as vLLM's `apply_top_k_top_p_pytorch` does. The MTP drafts are the drafter's
-argmax, a deterministic proposal, so a draft d is accepted with probability p(d), and a rejection
-draws from p without d. The tokens are then distributed as sampling from the target alone
-(Leviathan et al. 2023 with a one-hot proposal).
+The target and draft heads return each row's MAX_TOP_K largest logits (`Head.candidates`). A
+request with top-k up to that many samples from them exactly: temperature, then top-k, then top-p
+over the top-k distribution, as vLLM's `apply_top_k_top_p_pytorch` does. A sampled request draws
+each draft x from the drafter's distribution q, the target accepts it with probability
+min(1, p(x) / q(x)), and a rejection draws from the residual max(0, p - q), normalized. The tokens
+are then distributed as sampling from the target alone (Leviathan et al. 2023). A draft without
+its q, such as a greedy request's argmax, is a one-hot proposal: accepted with probability p(x),
+and a rejection draws from p without x.
 
 The random numbers come from the request's seed and the sampled token's position, like the
 backend's host sampler, so a preempted request draws the same tokens again.
@@ -18,6 +20,7 @@ import numpy as np
 import torch
 
 EPS = 1e-5
+DRAFT_SALT = 0x5EED_D4AF  # separates the drafter's draws from the target's
 
 
 @dataclass(frozen=True)
@@ -58,17 +61,68 @@ def probabilities(logits: torch.Tensor, s: Sampling) -> torch.Tensor:
     return torch.cat([probs, probs.new_zeros(len(logits) - k)])
 
 
+Proposal = tuple[
+    torch.Tensor, torch.Tensor
+]  # a draft's q: candidate tokens and probabilities
+
+
+def _race(probs: torch.Tensor, g: torch.Generator) -> int:
+    """An index drawn from unnormalized probabilities: argmax(p / e) with e ~ Exp(1)."""
+    e = torch.empty_like(probs).exponential_(generator=g)
+    return int((probs / e).argmax())
+
+
+def draw(
+    logits: torch.Tensor, tokens: torch.Tensor, s: Sampling, position: int
+) -> tuple[int, Proposal]:
+    """A draft drawn from the drafter's candidates (largest first) for the token at `position`:
+    the token and its proposal q over the candidates."""
+    q = probabilities(logits, s)
+    token = int(tokens[_race(q, generator(s.seed ^ DRAFT_SALT, position))])
+    return token, (tokens, q)
+
+
+def _check(
+    p: torch.Tensor, tokens: torch.Tensor, x: int, q: Proposal | None, u: float
+) -> torch.Tensor | None:
+    """None if the target accepts draft x, else the distribution to draw from, over `tokens`."""
+    hit = (tokens == x).nonzero()
+    j = int(hit[0, 0]) if len(hit) else -1
+    px = float(p[j]) if j >= 0 else 0.0
+    if q is None:
+        if u < px:
+            return None
+        rest = p.clone()
+        if j >= 0:
+            rest[j] = 0
+        return rest
+    q_tokens, q_probs = q
+    found = (q_tokens == x).nonzero()
+    qx = float(q_probs[found[0, 0]]) if len(found) else 0.0
+    if u * qx < px:
+        return None
+    # the residual max(0, p - q) on the target's candidates; q's other tokens have p = 0
+    q_of = torch.zeros_like(p)
+    match = tokens[:, None] == q_tokens[None, :]
+    rows, cols = match.nonzero(as_tuple=True)
+    q_of[rows] = q_probs[cols].to(q_of.dtype)
+    rest = (p - q_of).clamp(min=0)
+    return rest if float(rest.sum()) > 0 else p
+
+
 def verify(
     logits: torch.Tensor,
     tokens: torch.Tensor,
     drafts: list[int],
     s: Sampling,
     first: int,
+    proposals: list[Proposal | None] | None = None,
 ) -> list[int]:
     """The accepted drafts and one sampled token.
 
     logits, tokens: float32 [n, K] and int64 [n, K], the candidates of n rows, largest first;
-    row i predicts the token at position `first` + i, and `drafts[i]` is the draft there.
+    row i predicts the token at position `first` + i, and `drafts[i]` is the draft there, drawn
+    from `proposals[i]` (see `draw`) or, if that is None, a one-hot proposal.
     """
     out: list[int] = []
     for i in range(len(logits)):
@@ -76,21 +130,16 @@ def verify(
         if s.greedy:
             token = int(tokens[i, 0])
         else:
-            probs = probabilities(logits[i], s)
+            p = probabilities(logits[i], s)
             g = generator(s.seed, first + i)
             u = float(torch.rand(1, generator=g, dtype=torch.float64))
-            j = -1
-            if proposed is not None:
-                hit = (tokens[i] == proposed).nonzero()
-                j = int(hit[0, 0]) if len(hit) else -1
-            if proposed is not None and j >= 0 and u < float(probs[j]):
+            q = proposals[i] if proposals and i < len(proposals) else None
+            rest = p if proposed is None else _check(p, tokens[i], proposed, q, u)
+            if rest is None:
+                assert proposed is not None
                 token = proposed
             else:
-                if j >= 0:
-                    probs[j] = 0
-                # an exponential race: argmax(p / q) with q ~ Exp(1) draws from p
-                q = torch.empty_like(probs).exponential_(generator=g)
-                token = int(tokens[i, int((probs / q).argmax())])
+                token = int(tokens[i, _race(rest, g)])
         out.append(token)
         if token != proposed:
             break
