@@ -1,406 +1,259 @@
-"""Hybrid Qwen4 text model with resident Wormhole experts and host recurrent state."""
+"""Qwen4-35B-A3B on an N300d as a vllm-tenstorrent model.
 
-from collections import deque
-from copy import deepcopy
+The device decoder (`Qwen4TT`) holds one sequence: its attention caches, GDN and PLE states live on
+the device, so vLLM serves one request at a time (`--max-num-seqs 1`). The model owns its KV pages;
+the spec it declares only reserves one sequence of `max_model_len` tokens in vLLM's accounting.
+
+A request continues the device's sequence when its tokens start with the committed ones, as the
+next turn of a conversation does. Otherwise the model restores the longest snapshot whose tokens
+start the request, or starts over. It saves snapshots before the last token of the last two prompts,
+for a repeated prompt or a next turn that rewrites the last answer, and at positions 1024, 2048, 4096, ... of a prompt, so
+conversations that share a system prompt reuse most of it. A snapshot lives while the attention
+caches hold its tokens, so all of them lie on the device's sequence.
+
+With `--speculative-config '{"method":"mtp","num_speculative_tokens":N}'` (N = 1, 3 or 7) a step
+verifies the last token and N drafts of the MTP layer, greedily. Without it the model returns the
+logits of each sampled row to the backend's sampler, so every sampling option works.
+"""
+
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar, Self
 
 import torch
+from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
-from transformers.cache_utils import DynamicCache
+from vllm.config import VllmConfig
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec
-from vllm_tenstorrent.model import MeshSpec, StepOutput, model_settings
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheLayerConfig
+from vllm_tenstorrent.model import (
+    Batch,
+    MeshSpec,
+    SpecStepOutput,
+    StepOutput,
+    model_settings,
+)
 
-from tt_models.models.gemma4.common import WeightLoader
+from tt_models.common.mesh import KERNEL_CONFIG
 from tt_models.models.qwen4.checkpoint import cache_revision, snapshot_path
-from tt_models.models.qwen4.dense import configure_dense
-from tt_models.models.qwen4.device_block import DeviceBlock
-from tt_models.models.qwen4.device_qsa import DeviceQSA, QSAStep, ResidentQSABlock
-from tt_models.models.qwen4.experts import DeviceExperts
-from tt_models.models.qwen4.gdn_cache import DeviceGDNCache, ResidentGDNBlock
-from tt_models.models.qwen4.head import Head
-from tt_models.models.qwen4.mtp import Predictor
-from tt_models.models.qwen4.qsa import ATTENTION, install_qsa_fast_path, new_cache
-from tt_models.models.qwen4.reference import Reference
+from tt_models.models.qwen4.model import STEP_ROWS, Qwen4TT, Snapshot
+
+TRACE_REGION_BYTES = 400_000_000
+FIRST_SNAPSHOT = 1024  # then every power of two
+PROMPT_ENDS = 2  # prompt-end snapshots kept
 
 
 @dataclass
-class _Sequence:
-    tokens: torch.Tensor
-    cache: DynamicCache
-    draft_cache: DynamicCache | None
-    pending_hidden: torch.Tensor | None = None
+class _Saved:
+    snap: Snapshot
+    end: bool  # the end of a prompt, or a power of two
+
+    @property
+    def length(self) -> int:
+        return len(self.snap.tokens)
 
 
 class Qwen4Config(BaseModel):
-    """Qwen4 keys under additional_config.tenstorrent."""
+    """Qwen4's keys of vLLM's `additional_config["tenstorrent"]`."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    int4_ple: bool = True
-    resident_gdn_blocks: bool = False
-    resident_qsa_blocks: bool = False
-    bfp8_qsa_cache: bool = True
-    dense_int8_mib: int = Field(default=512, ge=0)
-    prefill_chunk: int = Field(default=64, ge=32, le=256, multiple_of=32)
+
+    # Most sequence states kept on the device for prefix reuse, 84 MB per chip each. The model
+    # keeps fewer if the DRAM left after the weights and caches does not hold them.
+    snapshots: int = Field(default=8, ge=0)
+    # Log every step's tokens and time.
+    timing: bool = False
 
 
 class Qwen4:
-    max_device_top_k = 1
+    max_device_top_k = 0
+    max_drafts = max(STEP_ROWS) - 1
     config_type: ClassVar[type[BaseModel]] = Qwen4Config
 
-    @classmethod
-    def mesh_spec(cls, vllm_config):
-        del vllm_config
-        return MeshSpec(shape=(1, 2), fabric="FABRIC_1D")
-
-    @classmethod
-    def load(cls, vllm_config, mesh):
-        cfg = vllm_config.model_config
-        model = cls(
-            snapshot_path(cfg),
-            mesh,
-            speculative=vllm_config.speculative_config is not None,
-            settings=model_settings(vllm_config, Qwen4Config),
-        )
-        model.prefix_caching = vllm_config.cache_config.enable_prefix_caching
-        model.block_size = vllm_config.cache_config.block_size
-        model.pool_bytes = (
-            vllm_config.cache_config.kv_cache_memory_bytes or model.pool_bytes
-        )
-        return model
-
     def __init__(
-        self,
-        snapshot: Path,
-        mesh,
-        *,
-        speculative: bool,
-        settings: Qwen4Config | None = None,
-    ):
-        self.settings = settings if settings is not None else Qwen4Config()
-        self.block_size = 16
-        self.pool_bytes = 2 * 2**30
-        cache = Path("cache/qwen4")
-        self.target = Reference(
-            snapshot,
-            ple_cache_dir=cache if self.settings.int4_ple else None,
-            attn_implementation=ATTENTION,
+        self, model: Qwen4TT, settings: Qwen4Config, depth: int, block_size: int
+    ) -> None:
+        self.model = model
+        self.settings = settings
+        self.depth = depth  # drafts per step, 0 without MTP
+        self.block_size = block_size
+        self.saved: list[_Saved] = []
+
+    # -- setup ---------------------------------------------------------------
+
+    @classmethod
+    def mesh_spec(cls, vllm_config: VllmConfig) -> MeshSpec:
+        import ttnn
+
+        spec = vllm_config.speculative_config
+        if spec is not None and spec.num_speculative_tokens + 1 not in STEP_ROWS:
+            raise ValueError("Qwen4 MTP verifies 1, 3 or 7 drafts")
+        if vllm_config.scheduler_config.max_num_seqs != 1:
+            raise ValueError("Qwen4 runs with --max-num-seqs 1")
+        return MeshSpec(
+            shape=(1, 2),
+            fabric="FABRIC_1D",
+            trace_region_size=TRACE_REGION_BYTES,
+            worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size()
+            - KERNEL_CONFIG,
         )
-        self.mixer = self.target.model.hyper_connection_mixer
-        self.target.model.set_submodule("hyper_connection_mixer", torch.nn.Identity())
-        self.predictor = (
-            Predictor(self.target.config, self.target.weights) if speculative else None
+
+    @classmethod
+    def load(cls, vllm_config: VllmConfig, mesh: Any) -> Self:
+        cfg = vllm_config.model_config
+        snapshot = snapshot_path(cfg)
+        cache = Path("cache/qwen4") / cache_revision(snapshot)
+        cache.mkdir(parents=True, exist_ok=True)
+        spec = vllm_config.speculative_config
+        depth = spec.num_speculative_tokens if spec is not None else 0
+        logger.info(
+            f"Qwen4 N300: loading {snapshot} for max_seq_len={cfg.max_model_len}, "
+            f"{depth} drafts"
         )
-        install_qsa_fast_path(self.target.model)
-        if self.predictor is not None:
-            install_qsa_fast_path(self.predictor)
-        self.slots: dict[int, _Sequence] = {}
-        self.prefix_caching = False
-        self.prefixes: deque[_Sequence] = deque(maxlen=2)
-
-        path = cache / cache_revision(snapshot) / "expert-silu-bfp4-v1"
-        path.mkdir(parents=True, exist_ok=True)
-        loader = WeightLoader(mesh, path)
-        program = DeviceExperts.program(mesh, self.target.config)
-        self.head = Head(program.place, loader, self.target.head)
-        if self.predictor is not None:
-            self.predictor.set_submodule(
-                "layers.0.mlp.experts",
-                DeviceExperts(
-                    program, loader, self.target.weights, "mtp.layers.0.mlp.experts"
-                ),
-            )
-        for i, layer in enumerate(self.target.model.layers):
-            layer.set_submodule(
-                "mlp.experts",
-                DeviceExperts(
-                    program,
-                    loader,
-                    self.target.weights,
-                    f"model.language_model.layers.{i}.mlp.experts",
-                ),
-            )
-
-        kinds = self.target.config.layer_types
-        assert kinds is not None
-        self.device_gdn_layers = [
-            i
-            for i, kind in enumerate(kinds)
-            if self.settings.resident_gdn_blocks
-            and kind == "linear_attention"
-            and i + 1 not in (self.target.config.ple_layer_ids or [])
-        ]
-        self.device_qsa_layers = [
-            i
-            for i, kind in enumerate(kinds)
-            if self.settings.resident_qsa_blocks and kind == "indexed_attention"
-        ]
-        ratio = self.target.config.indexer_compress_ratio
-        budget = self.target.config.indexer_budget
-        self.dense_qsa_limit = (
-            ((budget // ratio + 1) * ratio - 1) if budget and ratio else 0
+        model = Qwen4TT(
+            mesh, snapshot, cache, max_seq_len=cfg.max_model_len, mtp=depth > 0
         )
-        resident = set(self.device_gdn_layers) | set(self.device_qsa_layers)
-        for i in self.device_gdn_layers:
-            layer = self.target.model.layers[i]
-            block = DeviceBlock(
-                loader, self.target.weights, i, self.target.config, layer
-            )
-            self.target.model.layers[i] = ResidentGDNBlock(
-                layer,
-                block,
-                i,
-                run_end=i + 1 not in resident,
-                next_qsa=i + 1 in self.device_qsa_layers,
-            )
-        for i in self.device_qsa_layers:
-            layer = self.target.model.layers[i]
-            block = DeviceQSA(
-                loader,
-                self.target.weights,
-                i,
-                self.target.config,
-                layer,
-                limit=self.dense_qsa_limit,
-                bfp8=self.settings.bfp8_qsa_cache,
-            )
-            self.target.model.layers[i] = ResidentQSABlock(
-                layer, block, i, run_end=i + 1 not in resident
-            )
+        settings = model_settings(vllm_config, Qwen4Config)
+        return cls(model, settings, depth, vllm_config.cache_config.block_size)
 
-        if self.settings.dense_int8_mib:
-            configure_dense(
-                self.target.model, cache_bytes=self.settings.dense_int8_mib * 2**20
-            )
-
-    def kv_cache_layer_configs(self):
-        # Each indexed layer stores BF16 K/V and one raw indexer key per token.
-        cfg = self.target.config
-        assert cfg.indexer_head_dim is not None
-        assert cfg.layer_types is not None
-        width = cfg.num_key_value_heads * cfg.head_dim + cfg.indexer_head_dim * 5 // 8
-        spec = AttentionSpec(
+    def _spec(self) -> AttentionSpec:
+        return AttentionSpec(
             block_size=self.block_size,
             num_kv_heads=1,
-            head_size=width,
+            head_size=self.model.cfg.head_dim,
             dtype=torch.bfloat16,
         )
-        names = [
-            f"model.layers.{i}.self_attn"
-            for i, kind in enumerate(cfg.layer_types)
-            if kind == "indexed_attention"
-        ]
-        if self.predictor is not None:
-            names.append("mtp.layers.0.self_attn")
-        return {name: FullAttentionManager.layer_config(spec) for name in names}
 
-    def kv_cache_memory(self):
-        return self.pool_bytes
+    def kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        # The model holds its own caches; this reserves one sequence in vLLM's accounting.
+        return {"decoder": FullAttentionManager.layer_config(self._spec())}
 
-    def init_kv_cache(self, config):
+    def kv_cache_memory(self) -> int:
+        blocks = -(-self.model.max_seq_len // self.block_size)
+        return (blocks + 1) * self._spec().page_size_bytes
+
+    def init_kv_cache(self, config: KVCacheConfig) -> None:
         del config
-        self.slots.clear()
 
-    def _new_cache(self):
-        cache = new_cache(self.target.config, self.device_qsa_layers)
-        for idx in self.device_gdn_layers:
-            cache.layers[idx] = DeviceGDNCache()
-        return cache
-
-    @torch.inference_mode()
-    def warmup(self):
-        cache = self._new_cache()
-        draft_cache = self.predictor.new_cache() if self.predictor is not None else None
-        for length in (self.settings.prefill_chunk, 1, 2):
-            ids = torch.zeros(1, length, dtype=torch.long)
-            qsa_step = (
-                QSAStep(cache.get_seq_length(), length)
-                if self.device_qsa_layers and length <= 2
-                else None
-            )
-            streams = self.target.model(
-                input_ids=ids,
-                cache=cache,
-                use_cache=True,
-                device_decode=bool(self.device_gdn_layers and length <= 2),
-                qsa_step=qsa_step,
-            ).last_hidden_state
-            hidden = self.mixer(streams[:, -min(length, 2) :])
-            if self.predictor is None:
-                self.head.logits(hidden)
-            else:
-                self.head.greedy(hidden)
-                assert draft_cache is not None
-                draft = self.predictor(
-                    self.target.model.embed_tokens(ids), streams, draft_cache
-                )
-                self.head.greedy(draft[:, -1])
-
-    def release_slot(self, slot: int):
-        self.slots.pop(slot, None)
-
-    def close(self):
-        self.slots.clear()
-        self.prefixes.clear()
-
-    def _reuse_prefix(self, seq, tokens):
-        if self.prefix_caching:
-            for snapshot in sorted(
-                self.prefixes, key=lambda s: s.tokens.numel(), reverse=True
-            ):
-                length = snapshot.tokens.numel()
-                if seq.tokens.numel() < length < len(tokens) and torch.equal(
-                    tokens[:length], snapshot.tokens
-                ):
-                    return deepcopy(snapshot)
-        return seq
-
-    def _save_prefix(self, seq):
-        length = seq.tokens.numel()
-        if (
-            self.prefix_caching
-            and length in (1024, 2048, 4096, 8192)
-            and not any(
-                torch.equal(snapshot.tokens, seq.tokens) for snapshot in self.prefixes
-            )
-        ):
-            self.prefixes.append(deepcopy(seq))
-
-    def _sequence(self, tokens, slot, start):
-        seq = self.slots.get(slot)
-        if seq is None or start == 0 or not torch.equal(seq.tokens, tokens[:start]):
-            seq = _Sequence(
-                tokens[:0],
-                self._new_cache(),
-                self.predictor.new_cache() if self.predictor else None,
-            )
-            self.slots[slot] = seq
-        return seq
-
-    def _row(self, batch, row, drafts, *, greedy, speculative):
-        tokens = batch.tokens[row][: int(batch.ends[row])].long()
-        start = int(batch.starts[row])
-        if batch.pending[row] is not None:
-            tokens[start] = batch.pending[row]()
-        slot = int(batch.slots[row])
-        seq = self._sequence(tokens, slot, start)
-        seq = self.slots[slot] = self._reuse_prefix(
-            seq, tokens[: len(tokens) - len(drafts)]
+    def warmup(self) -> None:
+        t0 = time.perf_counter()
+        self.model.prepare(
+            depth=self.depth,
+            write_logits=not self.depth,
+            snapshots=self.settings.snapshots,
         )
-        offset = len(seq.tokens)
-        accepted = []
-        # Preserve both per-token recurrent states when the target verifies a draft
-        # in one pass. The convolution, PLE, indexer, KV and GDN caches crop together.
-        end = len(tokens) - len(drafts)
-        first = max(offset, end - 1) if drafts else len(tokens)
-        groups = (
-            list(tokens[offset:first].split(self.settings.prefill_chunk))
-            if first > offset
-            else []
+        logger.info(
+            f"Qwen4 N300: traces in {time.perf_counter() - t0:.0f} s, "
+            f"{len(self.model.saved)} snapshot buffers"
         )
+
+    def close(self) -> None:
+        self.model.release_traces()
+
+    # -- sequence state ------------------------------------------------------
+
+    def _resume(self, tokens: list[int]) -> None:
+        """Continue a committed prefix of `tokens`: the device's sequence, a snapshot, or none."""
+        m = self.model
+        n = len(m.tokens)
+        if n <= len(tokens) and tokens[:n] == m.tokens:
+            return
+        for saved in sorted(self.saved, key=lambda s: s.length, reverse=True):
+            n = saved.length
+            if n <= len(tokens) and tokens[:n] == saved.snap.tokens:
+                if m.restore(saved.snap):
+                    return
+                self.saved.remove(saved)
+        m.reset()
+
+    def _save(self, end: bool) -> None:
+        m = self.model
+        live = [s for s in self.saved if m.written[: s.length] == s.snap.tokens]
+        self.saved = live
+        if any(s.length == len(m.tokens) for s in live):
+            return
+        ends = [s for s in live if s.end]
+        if end and len(ends) >= PROMPT_ENDS:
+            live.remove(ends[0])
+        elif len(live) == len(
+            m.saved
+        ):  # full: drop the oldest prompt end or the deepest
+            if not ends and not end:
+                return
+            live.remove(ends[0] if ends else max(live, key=lambda s: s.length))
+        if len(live) == len(m.saved):
+            return
+        slot = min(set(range(len(m.saved))) - {s.snap.slot for s in live})
+        live.append(_Saved(m.snapshot(slot), end))
+
+    def _prefill(self, tokens: list[int], stop: int, depth: int):
+        """`Qwen4TT.prefill` with a snapshot at every power of two from `FIRST_SNAPSHOT`."""
+        m = self.model
+        out = None
+        while m.position < stop:
+            mark = max(FIRST_SNAPSHOT, 1 << m.position.bit_length())
+            out = m.prefill(tokens, min(stop, mark), depth)
+            if m.position == mark:
+                self._save(end=False)
+        return out
+
+    def _commit(self, tokens: list[int], stop: int, depth: int, sample: bool):
+        """`_prefill`; a sampled prompt saves a snapshot before its last token, which a repeated
+        prompt or a next turn continues from."""
+        if sample and stop - self.model.position > 1:
+            self._prefill(tokens, stop - 1, depth)
+            self._save(end=True)
+        return self._prefill(tokens, stop, depth)
+
+    def _log(self, start: int, end: int, t0: float) -> None:
+        if self.settings.timing:
+            logger.info(
+                f"Qwen4 step: positions {start}..{end}, device at {self.model.position}, "
+                f"{(time.perf_counter() - t0) * 1e3:.1f} ms"
+            )
+
+    # -- execution -----------------------------------------------------------
+
+    def execute(self, batch: Batch) -> StepOutput:
+        """Commit the row's tokens; return the last one's logits if the row samples."""
+        t0 = time.perf_counter()
+        start, end = int(batch.starts[0]), int(batch.ends[0])
+        tokens = batch.tokens[0][:end].tolist()
+        sample = bool(batch.sample[0])
+        # A sampled row needs the logits of its last token, so the device must run it.
+        self._resume(tokens[: end - 1] if sample else tokens)
+        self._commit(tokens, end, 0, sample)
+        self._log(start, end, t0)
+        if not sample:
+            return StepOutput([], None)
+        return StepOutput([0], self.model.logits()[-1:])
+
+    def execute_speculative(
+        self, batch: Batch, draft_tokens: list[list[int]]
+    ) -> SpecStepOutput:
+        """Verify the drafts of a decode row, or commit a prompt chunk; draft the next tokens."""
+        t0 = time.perf_counter()
+        start, end = int(batch.starts[0]), int(batch.ends[0])
+        tokens = batch.tokens[0][:end].tolist()
+        drafts = draft_tokens[0]
+        m = self.model
         if drafts:
-            groups.append(tokens[first:])
-        logits = None
-        proposal = []
-        for idx, group in enumerate(groups):
-            verify = bool(drafts) and idx == len(groups) - 1
-            if verify:
-                seq.cache.activate_past_recording(recurrent_states_to_keep=2)
-            sample = bool(batch.sample[row]) and idx == len(groups) - 1
-            decode = bool(sample and offset and len(group) <= 2)
-            qsa_step = (
-                QSAStep(offset, len(group))
-                if self.device_qsa_layers
-                and decode
-                and offset + len(group) <= self.dense_qsa_limit
-                else None
-            )
-            streams = self.target.model(
-                input_ids=group[None],
-                cache=seq.cache,
-                use_cache=True,
-                device_decode=bool(self.device_gdn_layers and decode),
-                qsa_step=qsa_step,
-            ).last_hidden_state
-            logits = None
-            if sample:
-                n = 2 if verify else 1
-                hidden = self.mixer(streams[:, -n:])
-                scores = (
-                    self.head.greedy(hidden) if greedy else self.head.logits(hidden)
-                )
-                logits = scores[-1]
-                if verify:
-                    if int(scores[0]) == drafts[0]:
-                        accepted.append(drafts[0])
-                    else:
-                        group = group[:-1]
-                        streams = streams[:, :-1]
-                        logits = scores[0]
-            if verify or seq.cache.is_recording_past(0):
-                seq.cache.crop(-int(verify and not accepted))
-            if speculative:
-                proposal = self._draft(seq, group, streams, logits)
-            offset += len(group)
-            seq.tokens = tokens[:offset].clone()
-            if not sample:
-                self._save_prefix(seq)
-        return logits, accepted, proposal
-
-    def _draft(self, seq, group, streams, logits):
-        proposal = []
-        assert self.predictor is not None
-        # Finish an unsampled chunk's final pair when its next token arrives.
-        hidden = streams
-        shifted = group[1:]
-        if seq.pending_hidden is not None:
-            hidden = torch.cat([seq.pending_hidden, streams], dim=1)
-            shifted = group
-        if logits is not None:
-            shifted = torch.cat([shifted, logits.reshape(1)])
-            seq.pending_hidden = None
-        else:
-            seq.pending_hidden = streams[:, -1:].clone()
-            hidden = hidden[:, :-1]
-        if shifted.numel():
-            draft_hidden = self.predictor(
-                self.target.model.embed_tokens(shifted[None]),
-                hidden,
-                seq.draft_cache,
-            )
-            if logits is not None:
-                proposal = [int(self.head.greedy(draft_hidden[:, -1])[0])]
-        return proposal
-
-    @torch.inference_mode()
-    def execute(self, batch):
-        rows, logits = [], []
-        tokens = torch.full((batch.num_rows,), -1, dtype=torch.int32)
-        for row in range(batch.num_rows):
-            greedy = batch.device_sampling is not None and not batch.host_logits[row]
-            result, _, _ = self._row(batch, row, [], greedy=greedy, speculative=False)
-            if result is not None and greedy:
-                tokens[row] = result
-            elif result is not None:
-                rows.append(row)
-                logits.append(result)
-        return StepOutput(
-            rows,
-            torch.stack(logits) if logits else None,
-            (lambda: tokens) if len(rows) < int(batch.sample.sum()) else None,
-        )
-
-    @torch.inference_mode()
-    def execute_speculative(self, batch, draft_tokens):
-        from vllm_tenstorrent.model import SpecStepOutput
-
-        sampled, proposals = [], []
-        for row, drafts in enumerate(draft_tokens):
-            logits, accepted, proposal = self._row(
-                batch, row, drafts, greedy=True, speculative=True
-            )
-            sampled.append([] if logits is None else [*accepted, int(logits)])
-            proposals.append(proposal)
-        return SpecStepOutput(sampled, proposals)
+            last = end - len(drafts) - 1  # the position of the token the drafts follow
+            self._resume(tokens[:last])
+            self._prefill(tokens[: last + 1], last, 1)
+            got, nxt = m.advance(tokens[last:end], verify=True, depth=self.depth)
+            self._log(start, end, t0)
+            return SpecStepOutput([got], [nxt])
+        sample = bool(batch.sample[0])
+        # The drafter reads each token with the next one, so an unsampled chunk leaves its last
+        # token for the next chunk.
+        stop = end if sample else end - 1
+        self._resume(tokens[: end - 1])
+        out = self._commit(tokens, stop, self.depth if sample else 1, sample)
+        self._log(start, end, t0)
+        if not sample:
+            return SpecStepOutput([[]], [[]])
+        assert out is not None
+        got, nxt = out
+        return SpecStepOutput([got[-1:]], [nxt])

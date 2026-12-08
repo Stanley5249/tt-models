@@ -55,6 +55,8 @@ def step_rows(tokens: int) -> int:
     return next(r for r in STEP_ROWS if r >= tokens)
 
 
+# DRAM per chip that snapshot buffers leave for the step inputs and the graphs' intermediates
+SPARE_DRAM = 200 * 2**20
 DRAFT_VOCAB = 65536  # drafts from more ids are not accepted more often
 
 
@@ -73,6 +75,16 @@ class Step:
     ple_keep: ttnn.Tensor  # PLE: the rows of the last step that continue (`keep_host`)
     rows: int
     loaded: bool = False  # whether the page table holds the sequence's pages
+
+
+@dataclass
+class Snapshot:
+    """A sequence state saved on the device: see `Qwen4TT.snapshot`."""
+
+    slot: int
+    tokens: list[int]
+    keep: int
+    last_rows: int
 
 
 def _lock(t: torch.Tensor):
@@ -383,7 +395,7 @@ class Qwen4TT:
             for t in rope_tables(cfg, max_seq_len)
         ]
         self.ple_table = HostPLE(snapshot)
-        self.logits = {}  # buffers by rows
+        self.logit_buffers = {}  # by rows
         self.traces = {}  # by graph: (trace id, outputs)
         self.keep_hosts = {}  # host values of `Step.ple_keep`
         self.buffers = {}  # see `_buffer`
@@ -397,6 +409,14 @@ class Qwen4TT:
         self.draft_state = []
         if self.drafter is not None:
             self.draft_state = self.drafter.layer.new_state(mesh, blocks, block_size)
+        self.written: list[
+            int
+        ] = []  # the token at each position of the attention caches
+        self.write_logits = False
+        self.pending = (
+            None  # the logits buffer of the last step and its rows, see `logits`
+        )
+        self.saved: list[list[ttnn.Tensor]] = []  # snapshot buffers, see `prepare`
         self.reset()
 
     # -- state ---------------------------------------------------------------
@@ -413,22 +433,43 @@ class Qwen4TT:
             memory_config=memory or ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def reset(self):
-        """Start a new sequence: zero the recurrent states in place, so that the traces keep their
-        addresses. The attention caches need no zeros: steps read only the positions before them."""
-        zero = []
+    def _recurrent(self) -> list[ttnn.Tensor]:
+        """The state tensors besides the attention caches: GDN and PLE histories."""
+        out = []
         for state in self.states:
             for t in state:
                 if isinstance(t, GdnCache):
-                    zero += vars(t).values()
+                    out += vars(t).values()
                 elif not isinstance(t, tuple):
-                    zero.append(t)
-        for t in zero:
+                    out.append(t)
+        return out
+
+    def reset(self):
+        """Start a new sequence: zero the recurrent states in place, so that the traces keep their
+        addresses. The attention caches need no zeros: steps read only the positions before them."""
+        for t in self._recurrent():
             ttnn.multiply(t, 0.0, output_tensor=t)
+        self.tokens: list[int] = []  # the committed tokens
         self.position = 0
         self.last_rows = 0
         self.keep = 0
-        self.ngram = None
+
+    def snapshot(self, slot: int) -> Snapshot:
+        """Copy the sequence state into the buffers of `slot`."""
+        for src, dst in zip(self._recurrent(), self.saved[slot], strict=True):
+            ttnn.copy(src, dst)
+        return Snapshot(slot, list(self.tokens), self.keep, self.last_rows)
+
+    def restore(self, snap: Snapshot) -> bool:
+        """Continue the sequence of `snap`; False if the attention caches lost its tokens."""
+        if self.written[: len(snap.tokens)] != snap.tokens:
+            return False
+        for src, dst in zip(self.saved[snap.slot], self._recurrent(), strict=True):
+            ttnn.copy(src, dst)
+        self.tokens = list(snap.tokens)
+        self.position = len(self.tokens)
+        self.keep, self.last_rows = snap.keep, snap.last_rows
+        return True
 
     # -- steps ---------------------------------------------------------------
 
@@ -470,11 +511,10 @@ class Qwen4TT:
 
     def ple_rows(self, tokens: list[int], before: tuple[int, ...] = ()) -> torch.Tensor:
         """The n-gram rows [R, E] of `tokens`, which follow the accepted tokens and `before`."""
-        history = [] if self.ngram is None else self.ngram[0].tolist()
-        if self.ngram is None:
-            history = [self.cfg.eos_token_id] * 2
-        history = torch.tensor((history + list(before))[-2:])[None]
-        return self.ple_table.lookup(torch.tensor(tokens)[None], history)[0]
+        history = ([self.cfg.eos_token_id] * 2 + self.tokens[-2:] + list(before))[-2:]
+        return self.ple_table.lookup(
+            torch.tensor(tokens)[None], torch.tensor([history])
+        )[0]
 
     def _buffer(self, name: str, shape: tuple[int, ...]) -> torch.Tensor:
         """A reused BF16 host buffer: fresh allocations of this size cost page faults."""
@@ -587,9 +627,9 @@ class Qwen4TT:
         """The best pairs, or with `logits` the logits buffer."""
         buffer = None
         if logits:
-            if rows not in self.logits:
-                self.logits[rows] = self.head.program.allocate_logits(rows)
-            buffer = self.logits[rows]
+            if rows not in self.logit_buffers:
+                self.logit_buffers[rows] = self.head.program.allocate_logits(rows)
+            buffer = self.logit_buffers[rows]
         best = self.head.program(mixed, self.head.weight, buffer)
         mixed.deallocate(True)
         if buffer is None:
@@ -609,10 +649,7 @@ class Qwen4TT:
 
     def accept(self, tokens: list[int], keep: int):
         """Account for a target step of `tokens` of which the first `keep` continue the sequence."""
-        history = ([] if self.ngram is None else self.ngram[0].tolist()) + tokens[:keep]
-        if self.ngram is None:
-            history = [self.cfg.eos_token_id] * 2 + history
-        self.ngram = torch.tensor(history[-2:])[None]
+        self.tokens += tokens[:keep]
         self.position += keep
         self.last_rows = len(tokens)
         self.keep = keep
@@ -633,27 +670,38 @@ class Qwen4TT:
     def prepare(
         self,
         target=STEP_ROWS,
-        drafts=((1, 1), (2, 1), (2, 2), (4, 1), (4, 2), (4, 3), (4, 4), (8, 8)),
-        chain: bool = True,
+        depth: int = 0,
         write_logits: bool = False,
+        snapshots: int = 0,
     ):
-        """Allocate the step inputs, compile the graphs and capture them as traces: `target` row
-        counts, (target rows, kept rows) pairs of drafts, and with `chain` the draft from the last
-        draft. Allocations after a capture could take the addresses of the traces' intermediates,
-        so every persistent tensor comes first."""
+        """Allocate the step inputs and up to `snapshots` snapshot buffers, compile the graphs and capture
+        them as traces: the target steps of `target` rows, writing the best pairs or with
+        `write_logits` the logits, and with `depth` drafts the drafter's graphs for `advance`. Allocations after a
+        capture could take the addresses of the traces' intermediates, so every persistent tensor
+        comes first."""
         mesh = self.mesh
-        if self.drafter is None:
-            drafts, chain = (), False
+        self.write_logits = write_logits
+        drafts = set()
+        if depth:
+            assert self.drafter is not None
+            assert depth + 1 in target, depth
+            drafts = {(r, r) for r in target} | {
+                (depth + 1, k) for k in range(1, depth + 2)
+            }
+        chain = depth > 1
         self.steps = {r: self.new_step(r) for r in target}
         self.draft_steps = {k: self.new_step(step_rows(k[1])) for k in drafts}
         if chain:
             self.draft_steps[("chain",)] = self.new_step(1)
+        self.saved = []
+        while len(self.saved) < snapshots and self._dram_free() > SPARE_DRAM:
+            self.saved.append([ttnn.clone(t) for t in self._recurrent()])
         for step in self.steps.values():  # valid inputs to compile with
             self.load_step(step, [0] * step.rows, 0)
         for step in self.draft_steps.values():
             self.load_step(step, [0] * step.rows, 0, target=False)
         for r in set(target) | {step_rows(k[1]) for k in drafts}:
-            self.logits.setdefault(r, self.head.program.allocate_logits(r))
+            self.logit_buffers.setdefault(r, self.head.program.allocate_logits(r))
             for layer in self.layers:
                 if layer.ple is not None:
                     layer.ple._taps(r)  # noqa: SLF001 - its constant inputs
@@ -687,7 +735,7 @@ class Qwen4TT:
             )
             place.split_grid(False)
             streams[r] = tail[0]
-        for r, k in drafts:
+        for r, k in sorted(drafts):
             run = partial(self.draft_graph, streams[r], self.draft_steps[r, k], k - 1)
             first = run()  # compiles the programs
             first.deallocate(True)
@@ -698,6 +746,15 @@ class Qwen4TT:
             first.deallocate(True)
             capture(("chain",), run)
         self.reset()
+
+    def _dram_free(self) -> int:
+        view = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+        return view.largest_contiguous_bytes_free_per_bank * view.num_banks
+
+    def release_traces(self):
+        for trace, _ in self.traces.values():
+            ttnn.release_trace(self.mesh, trace)
+        self.traces.clear()
 
     def launch(self, key):
         """Start the trace of a graph of `prepare`: returns its output."""
@@ -719,6 +776,12 @@ class Qwen4TT:
 
     # -- generation ----------------------------------------------------------
 
+    def logits(self) -> torch.Tensor:
+        """The logits of the rows of the last `advance`, with `write_logits`."""
+        assert self.pending is not None
+        buffer, rows = self.pending
+        return self.host_logits(buffer, step_rows(rows))[:rows]
+
     def step_logits(self, tokens: list[int]) -> torch.Tensor:
         """Teacher-forced, eager: run the next `tokens` of the sequence; returns their logits."""
         step = self.new_step(len(tokens))
@@ -739,88 +802,91 @@ class Qwen4TT:
             drafts.append(self.greedy(best, 1)[0])
         return drafts
 
-    def prefill_chunk(self, tokens):
-        """Commit one chunk of the known prefix and return its target head."""
+    def advance(
+        self,
+        rows: list[int],
+        *,
+        verify: bool = False,
+        next_token: int | None = None,
+        depth: int = 0,
+    ):
+        """Run a target step on `rows`, the tokens from `position` on, and commit them up to the
+        first wrong draft when the rows after the first are drafts (`verify`).
+
+        Returns (the target's next token after each kept row, or with `write_logits` nothing: see
+        `logits`; the drafts of the tokens after the kept rows). With `depth`, the drafter reads the kept rows
+        and the token after each: the next row, then `next_token` (a known prompt token) or the
+        target's own token. It chains drafts up to `depth`."""
+        active = len(rows)
+        size = step_rows(active)
+        rows = rows + rows[-1:] * (size - active)  # inactive rows
         first = self.position
-        size = max(r for r in self.steps if first + r <= len(tokens))
-        chunk = tokens[first : first + size]
-        if isinstance(chunk, torch.Tensor):
-            chunk = chunk.tolist()
-        self.load_step(self.steps[size], chunk, first)
-        _, best = self.launch_target(size)
-        self.accept(chunk, size)
-        return chunk, best
-
-    def generate(self, prompt: list[int], count: int, mtp: bool = True, depth: int = 1):
-        """Greedy decode of `count` tokens after `prompt` on the traces of `prepare`, with `depth`
-        drafts per step: the drafter's first, then chained ones.
-
-        Returns (tokens, target steps of the decode, decode seconds)."""
-        self.reset()
-        mtp = mtp and self.drafter is not None
-        depth = depth if mtp else 0
-        assert depth + 1 in STEP_ROWS, depth
-        drafts = []
-        token = -1
-        while self.position < len(prompt):
-            chunk, best = self.prefill_chunk(prompt)
-            size = len(chunk)
-            token = self.greedy(best, size)[-1]
-            if mtp:
-                last = prompt[self.position] if self.position < len(prompt) else token
-                self.load_step(
-                    self.draft_steps[size, size],
-                    chunk[1:] + [last],
-                    self.position - size,
-                    False,
-                )
-                draft = self.launch(("draft", size, size))
-                drafts = [self.greedy(draft, size)[-1]]
-        out = [token]
-        steps = 0
-        rows = [token] + self.chain(drafts, depth)
-        step = self.steps[len(rows)]
-        self.load_positions(step, self.position)
+        step = self.steps[size]
+        self.load_positions(step, first, active)
         self.load_state(step)
-        head = None
-        t0 = time.perf_counter()
-        # The host writes every input that does not wait for a token while the graph before runs.
-        while len(out) < count:
+        self.load_tokens(step, rows, ple=False)
+
+        def ple():  # while the layers before the PLE layer run
+            self.load_ple(step, self.ple_rows(rows))
+
+        _, out = self.launch_target(size, ple)
+        self.written[first : first + active] = rows[:active]
+        if self.write_logits:
+            self.accept(rows, active)
+            self.pending = (out, active)
+            return [], []
+        got = self.greedy(out, size)
+        keep = active
+        if verify:
+            keep = next((i for i in range(1, active) if got[i - 1] != rows[i]), active)
+        self.accept(rows, keep)
+        drafts = []
+        if depth:
+            key = (size, keep)
+            draft = self.draft_steps[key]
+            last = got[keep - 1] if next_token is None else next_token
+            tokens = rows[1:keep] + [last] * (draft.rows - keep + 1)
+            self.load_positions(draft, first, keep)
+            self.load_tokens(draft, tokens, target=False)
+            best = self.launch(("draft", *key))
+            room = self.max_seq_len - self.position
+            drafts = self.chain([self.greedy(best, keep)[-1]], min(depth, room))
+        return got[:keep], drafts
+
+    def prefill(self, tokens: list[int], stop: int, depth: int = 0):
+        """Commit the known `tokens` from `position` to `stop` in the largest steps. With `depth`,
+        the drafter reads them too, and drafts `depth` tokens after `stop` if it is the end of
+        `tokens`. Returns the last `advance` result."""
+        assert stop <= len(tokens)
+        out = None
+        while self.position < stop:
             first = self.position
-            self.load_tokens(step, rows, ple=False)
+            end = first + max(r for r in self.steps if first + r <= stop)
+            known = end < len(tokens)
+            out = self.advance(
+                tokens[first:end],
+                next_token=tokens[end] if known else None,
+                depth=min(depth, 1) if known else depth,
+            )
+        return out
 
-            def ple(step=step, rows=rows, head=head):
-                if head is None:
-                    self.load_ple(step, self.ple_rows(rows))
-                else:  # the drafts' rows, while the first layers run
-                    tail = self.ple_rows(rows[1:], tuple(rows[:1]))
-                    self.load_ple(step, torch.cat([head, tail]))
-
-            _, best = self.launch_target(len(rows), ple)
+    def generate(
+        self, prompt: list[int], count: int, depth: int = 0, fresh: bool = True
+    ):
+        """Greedy decode of `count` tokens after `prompt` with `depth` drafts per step, on the
+        traces of `prepare`; without `fresh`, from the committed tokens, which start `prompt`.
+        Returns (tokens, target steps of the decode, decode seconds)."""
+        if fresh:
+            self.reset()
+        assert prompt[: self.position] == self.tokens
+        result = self.prefill(prompt, len(prompt), depth)
+        assert result is not None
+        got, drafts = result
+        out = [got[-1]]
+        steps = 0
+        t0 = time.perf_counter()
+        while len(out) < count:
+            got, drafts = self.advance([out[-1], *drafts], verify=True, depth=depth)
+            out += got
             steps += 1
-            if mtp:
-                for k in range(1, len(rows) + 1):
-                    self.load_positions(self.draft_steps[len(rows), k], first, k)
-            got = self.greedy(best, len(rows))
-            keep = 1  # the rows up to the first wrong draft
-            while keep < len(rows) and got[keep - 1] == rows[keep]:
-                keep += 1
-            self.accept(rows, keep)
-            out += got[:keep]  # got[r] checks the draft of row r + 1
-            token = out[-1]
-            head = None
-            if mtp:
-                key = (len(rows), keep)
-                draft_step = self.draft_steps[key]
-                tokens = rows[1:keep] + [token]
-                tokens += [token] * (draft_step.rows - keep)  # inactive rows
-                self.load_tokens(draft_step, tokens, target=False)
-                best = self.launch(("draft", *key))
-            step = self.steps[depth + 1]
-            self.load_positions(step, self.position)
-            self.load_state(step)
-            rows = [token]
-            if mtp:
-                head = self.ple_rows([token])  # while the drafter runs
-                rows += self.chain([self.greedy(best, keep)[-1]], depth)
         return out[:count], steps, time.perf_counter() - t0

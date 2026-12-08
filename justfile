@@ -23,6 +23,22 @@ serve-gemma4 checkpoint="google/gemma-4-26B-A4B-it" *args:
         --shutdown-timeout 60 \
         {{ args }}
 
+# Serve Qwen4-35B-A3B as model "qwen4", greedy with MTP drafts (0 for target-only); extra vllm serve flags pass through.
+serve-qwen4 drafts="3" checkpoint="Qwen/Qwen4-35B-A3B" *args:
+    OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 VLLM_USE_RUST_FRONTEND=1 pixi run vllm serve "{{ checkpoint }}" \
+        --host "{{ host }}" \
+        --port "{{ port }}" \
+        --served-model-name qwen4 \
+        --language-model-only \
+        --trust-remote-code \
+        --max-num-seqs 1 \
+        --max-model-len 16384 \
+        --max-num-batched-tokens 256 \
+        --no-async-scheduling \
+        --shutdown-timeout 60 \
+        {{ if drafts == "0" { "" } else { "--speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":" + drafts + "}'" } }} \
+        {{ args }}
+
 # Format every source file.
 [parallel]
 fmt: _oxfmt (_ruff "format") _just-fmt
