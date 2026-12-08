@@ -1,9 +1,11 @@
 """Qwen4-35B-A3B on an N300d as a vllm-tenstorrent model.
 
-Every request runs in the lane of its vLLM slot (`--max-num-seqs` lanes): its GDN and PLE states
-live in the lane, and its attention caches in vLLM's KV blocks, whose page tables the batch
-carries. A step runs the decode rows of every lane at once (`Qwen4TT.run`); prompt chunks first
-run prefill passes in their lane, one lane after the other, and their last tokens join the step.
+Every request runs in a lane (`--max-num-seqs` lanes): its GDN and PLE states live in the lane,
+and its attention caches in vLLM's KV blocks, whose page tables the batch carries. A step runs the
+decode rows of every lane at once (`Qwen4TT.run`); prompt chunks first run prefill passes in their
+lane, one lane after the other, and their last tokens join the step. A step costs as much as its
+highest lane, so the n running requests keep lanes 0 .. n - 1: when one ends below others, the
+highest moves down.
 
 vLLM's prefix cache hands a request the blocks of a cached prefix of its tokens, but the GDN and
 PLE states of that prefix are not in blocks. The model keeps snapshots of lane states at block
@@ -47,7 +49,7 @@ from tt_models.models.qwen4.model import (
     Snapshot,
 )
 
-TRACE_REGION_BYTES = 400_000_000
+TRACE_REGION_BYTES = 160_000_000
 FIRST_SNAPSHOT = 1024  # then every power of two
 PROMPT_ENDS = 2  # prompt-end snapshots kept
 BLOCK_SIZE = 64
@@ -101,6 +103,7 @@ class Qwen4:
         self.depth = depth  # drafts per step, 0 without MTP
         self.max_model_len = max_model_len
         self.saved: list[_Saved] = []
+        self.lane_of: dict[int, int] = {}  # vLLM slot -> lane
 
     # -- setup ---------------------------------------------------------------
 
@@ -256,6 +259,21 @@ class Qwen4:
                 self._save(lane, end=False)
         return out
 
+    def _assign(self, slots: list[int]) -> dict[int, int]:
+        """Give the batch's n slots lanes 0 .. n - 1: a slot keeps its lane below n, a higher lane
+        moves to a free one, and a new slot takes a free one."""
+        n = len(set(slots))
+        lane_of = {s: b for s, b in self.lane_of.items() if s in slots}
+        free = sorted(set(range(n)) - set(lane_of.values()))
+        for s, b in sorted(lane_of.items(), key=lambda x: -x[1]):
+            if b >= n:
+                lane_of[s] = free.pop(0)
+                self.model.move(b, lane_of[s])
+        for s in sorted(set(slots) - lane_of.keys()):
+            lane_of[s] = free.pop(0)
+        self.lane_of = lane_of
+        return lane_of
+
     def _log(self, batch: Batch, t0: float) -> None:
         if self.settings.timing:
             rows = ", ".join(
@@ -272,12 +290,13 @@ class Qwen4:
         """Bring every row's lane to the start of the row's last tokens, and return the entries
         of the first step and the rest of each prompt row: {lane: (row, tokens, stop, sample)}."""
         m = self.model
-        width = max(m.widths(max(int(b) for b in batch.slots)))
+        lane_of = self._assign([int(b) for b in batch.slots])
+        width = max(m.widths(max(lane_of.values())))
         entries: dict[int, Entry] = {}
         prompts = {}
         bs = BLOCK_SIZE
         for i in range(batch.num_rows):
-            lane = int(batch.slots[i])
+            lane = lane_of[int(batch.slots[i])]
             start, end = int(batch.starts[i]), int(batch.ends[i])
             tokens = batch.tokens[i][:end].tolist()
             table = batch.page_tables[0, i]
@@ -375,7 +394,7 @@ class Qwen4:
         if batch.host_logits.any():
             raise RuntimeError("Qwen4 MTP verifies greedy rows only")
         entries, prompts = self._rows(batch, draft_tokens)
-        rows = {int(b): i for i, b in enumerate(batch.slots)}
+        rows = {self.lane_of[int(b)]: i for i, b in enumerate(batch.slots)}
         sampled = {lane for lane, p in prompts.items() if p[3]} | set(entries)
         results = self._steps(entries, prompts, self.depth)
         got: list[list[int]] = [[] for _ in range(batch.num_rows)]

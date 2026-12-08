@@ -27,7 +27,7 @@ import json
 import os
 import time
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 
@@ -619,6 +619,13 @@ class Qwen4TT:
         s = self.lanes[lane]
         s.tokens = list(snap.tokens)
         s.keep, s.last_rows, s.ple_where = snap.keep, snap.last_rows, snap.ple_where
+
+    def move(self, src: int, dst: int):
+        """Continue the sequence of lane `src` in lane `dst`; `src` keeps a copy."""
+        for a, b in zip(self._recurrent(src), self._recurrent(dst), strict=True):
+            ttnn.copy(a, b)
+        s = self.lanes[src]
+        self.lanes[dst] = replace(s, table=list(s.table), tokens=list(s.tokens))
 
     @property
     def tokens(self) -> list[int]:
