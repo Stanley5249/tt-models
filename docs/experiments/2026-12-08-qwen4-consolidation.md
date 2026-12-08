@@ -8,10 +8,10 @@
 
 The hybrid host model, the eager decoder path and their tests and kernels were removed (831ba2d, 2615903). The standalone `generate` loop and vLLM now share `Qwen4TT.advance`. Net lines added since 58e4c4 in `src/`, `scripts/` and `pyproject.toml`, plus the backend change:
 
-| Revision | tt-models | vllm-tenstorrent | Total |
-| --- | --: | --: | --: |
-| a11baaf, before | 7,237 | 155 | 7,392 |
-| 2615903 | 4,868 | 155 | 5,023 |
+| Revision        | tt-models | vllm-tenstorrent | Total |
+| --------------- | --------: | ---------------: | ----: |
+| a11baaf, before |     7,237 |              155 | 7,392 |
+| 2615903         |     4,868 |              155 | 5,023 |
 
 That is 32% smaller. The KL script added in 24a81a3 adds about 190 lines on top.
 
@@ -20,11 +20,11 @@ That is 32% smaller. The KL script added in 24a81a3 adds about 190 lines on top.
 `scripts/accuracy/qwen4_kl.py` compares teacher-forced device logits with FP32-compute logits of the BF16 checkpoint, in FP64 over the full vocabulary. Short texts are four texts of 337 positions in total. The long text is 6,144 tokens of repository files, compared at positions 5632-6143 against a BF16-compute reference with QSA.
 
 | Step width | Short KL | Short top-1 | Long KL | Long top-1 |
-| --: | --: | --: | --: | --: |
-| 1 | 0.0696 | 90.5% | 0.0377 | 93.7% |
-| 2 | 0.0676 | 89.6% | | |
-| 4 | 0.0676 | 89.9% | | |
-| 8 | 0.0675 | 90.5% | 0.0392 | 93.9% |
+| ---------: | -------: | ----------: | ------: | ---------: |
+|          1 |   0.0696 |       90.5% |  0.0377 |      93.7% |
+|          2 |   0.0676 |       89.6% |         |            |
+|          4 |   0.0676 |       89.9% |         |            |
+|          8 |   0.0675 |       90.5% |  0.0392 |      93.9% |
 
 Width does not change accuracy, so verification at any depth is as accurate as single-token decode. On the same long text, the BF16 reference with dense attention differs from QSA by 0.0122 nats mean KL (max 0.376, top-1 97.3%), well below the quantization error. The device's dense attention is therefore acceptable past 2,051 tokens.
 
@@ -36,11 +36,11 @@ Standalone decode on the code prompt with three drafts: 150.6 tok/s at 3.43 toke
 
 Agentic benchmark, `scripts/bench_agentic.py` of vllm-tenstorrent with its defaults: one client, four conversations of eight turns, a 4,096-token system prompt, user messages of 128-1,024 tokens, 128 output tokens, about 8,083 prompt tokens per request on average.
 
-| Drafts | Mean TTFT | Later-turn TTFT | Mean TPOT | ITL p99 | Wall |
-| --: | --: | --: | --: | --: | --: |
-| 3 | 3.24 s | 2.59 s | 10.17 ms | 29.0 ms | 145.4 s |
-| 1 | 3.12 s | 2.46 s | 10.9 ms | 21.8 ms | 144.7 s |
-| 0 | 2.91 s | 2.27 s | 15.6 ms | 30.7 ms | 156.9 s |
+| Drafts | Mean TTFT | Later-turn TTFT | Mean TPOT | ITL p99 |    Wall |
+| -----: | --------: | --------------: | --------: | ------: | ------: |
+|      3 |    3.24 s |          2.59 s |  10.17 ms | 29.0 ms | 145.4 s |
+|      1 |    3.12 s |          2.46 s |   10.9 ms | 21.8 ms | 144.7 s |
+|      0 |    2.91 s |          2.27 s |   15.6 ms | 30.7 ms | 156.9 s |
 
 The hybrid model served about 7 tok/s on short prompts. The first turn of the first conversation prefills 5.8K tokens in 19-20 s; later conversations restore the 4,096-token snapshot. Prefill runs through 8-row decode steps and dominates the wall time. Skipping readbacks of known prompt chunks (f4969d8) cut it from 3.44 to 3.19 ms per token with three drafts. Drafts slow prefill a little because the MTP layer also runs on prompt chunks.
 

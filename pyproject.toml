@@ -20,6 +20,11 @@ dependencies = [
   "xgrammar>=0.2.9,<0.3",
 ]
 
+# vllm-tenstorrent runs the model registered for the checkpoint's architecture.
+[project.entry-points."vllm_tenstorrent.models"]
+Gemma4ForConditionalGeneration = "tt_models.models.gemma4.tenstorrent:Gemma4"
+Qwen4MoeForConditionalGeneration = "tt_models.models.qwen4.tenstorrent:Qwen4"
+
 # pixi turns each group into a feature of the same name. The scripts' own
 # imports, httpx and pandas, are here too.
 [dependency-groups]
@@ -31,11 +36,6 @@ dev = [
   "ruff>=0.17.6,<0.18",
   "safetensors>=0.8,<1",
 ]
-
-# vllm-tenstorrent runs the model registered for the checkpoint's architecture.
-[project.entry-points."vllm_tenstorrent.models"]
-Gemma4ForConditionalGeneration = "tt_models.models.gemma4.tenstorrent:Gemma4"
-Qwen4MoeForConditionalGeneration = "tt_models.models.qwen4.tenstorrent:Qwen4"
 
 [build-system]
 requires = ["uv_build>=0.9.0,<0.10"]
