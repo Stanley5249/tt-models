@@ -40,12 +40,16 @@ from tt_models.models.gemma4.ops.placement import Placement
 from tt_models.models.gemma4.ops.prefetch import RING_SLOTS, Item, Prefetcher
 from tt_models.models.qwen4 import sampling
 from tt_models.models.qwen4.attention import (
+    BLOCK as KEY_BLOCK,
+)
+from tt_models.models.qwen4.attention import (
     DENSE_TOKENS,
     GRID,
     PREFILL_SPARSE_ROWS,
     Attention,
     AttentionOps,
     PrefillRows,
+    key_blocks,
     rope_rows,
 )
 from tt_models.models.qwen4.checkpoint import Weights
@@ -857,40 +861,7 @@ class Qwen4TT:
         e[0, 0, :n] = self.ple_rows(rows, lane=lane)
         mask = torch.zeros(1, 1, T, 1)
         mask[0, 0, :n] = 1.0
-        lead = first % GRID
-        block = (first - lead) // self.block_size
-        dim = self.cfg.head_dim
-        cos, sin = (
-            put(t.reshape(1, 1, T, dim))
-            for t in rope_rows(self.cfg, torch.arange(first, first + T), dim)
-        )
-        table = self._table(lane)
-        fill = table[block:]
-        fill += [TRASH] * (-len(fill) % 8)
-
-        def ints(values):
-            return put(
-                torch.tensor([values], dtype=torch.int32),
-                ttnn.int32,
-                ttnn.ROW_MAJOR_LAYOUT,
-            )
-
-        attention = PrefillRows(
-            first=first,
-            lead=lead,
-            cos=cos,
-            sin=sin,
-            page_table=ints(table),
-            fill_table=ints(fill),
-            start=put(
-                torch.tensor([first - lead], dtype=torch.int32),
-                ttnn.int32,
-                ttnn.ROW_MAJOR_LAYOUT,
-            ),
-            block=table[block],
-            count=n,
-            blocks=table,
-        )
+        attention = self._prefill_rows(lane, first, n, T)
         tail = torch.zeros(1, 1, TILE, T)
         for i in range(3):
             tail[0, 0, i, n - 3 + i] = 1.0
@@ -911,6 +882,46 @@ class Qwen4TT:
             _free(streams, embed)
         _free(x, y, w)
         s.tokens += rows
+
+    def _prefill_rows(self, lane: int, first: int, n: int, size: int) -> PrefillRows:
+        """The attention inputs of a pass of n rows from `first` in `size` rows."""
+
+        def put(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
+            return self._replicated(t, layout, dtype)
+
+        def ints(values):
+            return put(
+                torch.tensor([values], dtype=torch.int32),
+                ttnn.int32,
+                ttnn.ROW_MAJOR_LAYOUT,
+            )
+
+        lead = first % GRID
+        block = (first - lead) // self.block_size
+        dim = self.cfg.head_dim
+        cos, sin = (
+            put(t.reshape(1, 1, size, dim))
+            for t in rope_rows(self.cfg, torch.arange(first, first + size), dim)
+        )
+        table = self._table(lane)
+        fill = table[block:]
+        fill += [TRASH] * (-len(fill) % 8)
+        return PrefillRows(
+            first=first,
+            lead=lead,
+            cos=cos,
+            sin=sin,
+            page_table=ints(table),
+            fill_table=ints(fill),
+            start=put(
+                torch.tensor([first - lead], dtype=torch.int32),
+                ttnn.int32,
+                ttnn.ROW_MAJOR_LAYOUT,
+            ),
+            block=table[block],
+            count=n,
+            blocks=table,
+        )
 
     def _layers(self, first: int, end: int, step: Step, x, y=None, w=None):
         lanes = self.states[: step.lanes]
@@ -1092,7 +1103,43 @@ class Qwen4TT:
                 self.lanes[0].tokens = [0] * lead
                 self.prefill_pass([0] * rows, [0] * rows if self.drafter else None)
         self.reset(0)
+        if len(self.variants()) > 1:
+            self._compile_sparse_prefill()
         ttnn.synchronize_device(self.mesh)
+
+    def _compile_sparse_prefill(self):
+        """Run one attention layer's sparse prefill at every pass size and key width: the other
+        layers share its programs. It writes junk K and V to lane 0's blocks, which a reset drops."""
+        i, attention = next(
+            (i, layer.self_attn)
+            for i, layer in enumerate(self.layers)
+            if layer.self_attn is not None
+        )
+        limit = self.max_seq_len + MARGIN - GRID
+        widths = sorted(
+            {
+                key_blocks(b)
+                for b in range(
+                    -(-(DENSE_TOKENS + 1) // KEY_BLOCK), -(-limit // KEY_BLOCK) + 1
+                )
+            }
+        )
+        for rows in PREFILL_ROWS:
+            x = self._replicated(
+                torch.zeros(1, 1, rows, self.hidden), ttnn.TILE_LAYOUT, ttnn.bfloat16
+            )
+            for j, blocks in enumerate(widths):
+                # a pass that starts mid group every other width: the indexer fill's two shapes
+                end = min(blocks * KEY_BLOCK, limit) - j % 2
+                first = end - rows
+                if first < 0 or key_blocks(-(-end // KEY_BLOCK)) != blocks:
+                    continue
+                out = attention.prefill(
+                    x, self.kv[i], self._prefill_rows(0, first, rows, rows)
+                )
+                out.deallocate(True)
+            x.deallocate(True)
+        self.reset(0)
 
     def _draft_steps(self, configs, depth: int) -> dict:
         """The drafter's steps: one per target step, and with chains one row per lane."""

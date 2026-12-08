@@ -520,7 +520,8 @@ class Attention:
 
         if stop > start:
             n = stop - start
-            padded = -(-n // TILE) * TILE
+            # the most groups a pass of T rows completes, so that the shapes depend on T only
+            padded = -(-(T // group + 1) // TILE) * TILE
             before = first - group * start  # raw keys of the first group in the ring
             pool = torch.zeros(1, 1, padded, TILE * bool(before) + T)
             for i in range(n):
@@ -667,7 +668,7 @@ class Attention:
         per = ops.idx_heads * blocks * TILE * 4 + width * 2
         assert T % TILE == 0
         assert n <= T
-        R = max(TILE, min(-(-n // TILE) * TILE, CHUNK_BYTES // per // TILE * TILE))
+        R = max(TILE, min(T, CHUNK_BYTES // per // TILE * TILE))
         config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=place.grid,
             q_chunk_size=next(c for c in (128, 64, 32) if R % c == 0),
@@ -676,8 +677,9 @@ class Attention:
         )
         seg = qsa.seg_ints(ops.topk)
         parts = []
-        for c in range(0, n, R):
-            r = min(R, -(-(n - c) // TILE) * TILE)
+        # chunks of all T rows, padding included: the shapes depend on T and the width only
+        for c in range(0, T, R):
+            r = min(R, T - c)
             pos = ints([first + c + i if c + i < n else -1 for i in range(r)])
             iq_c = ttnn.slice(iq, [0, 0, c, 0], [1, ops.idx_heads, c + r, ops.idx_dim])
             scores = ttnn.matmul(
@@ -729,22 +731,12 @@ class Attention:
             attn.deallocate(True)
         for t in (keys, *plain):
             t.deallocate(True)
-        done = sum(t.shape[2] for t in parts)
-        if done < T:
-            parts.append(
-                ttnn.zeros(
-                    [1, 1, T - done, n_q * dim],
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=mesh,
-                    memory_config=dram,
-                )
-            )
-        out = ttnn.concat(parts, dim=2) if len(parts) > 1 else parts[0]
-        if len(parts) > 1:
-            for t in parts:
-                t.deallocate(True)
-        return ttnn.slice(out, [0, 0, 0, 0], [1, 1, T, n_q * dim]) if done > T else out
+        if len(parts) == 1:
+            return parts[0]
+        out = ttnn.concat(parts, dim=2)
+        for t in parts:
+            t.deallocate(True)
+        return out
 
     def fill(self, x, kv, rows: PrefillRows):
         """Only write the K and V of the rows of x [1, 1, T, H] to the caches."""

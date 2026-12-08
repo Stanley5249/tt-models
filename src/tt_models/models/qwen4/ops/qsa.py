@@ -161,13 +161,16 @@ def mask(cores, sel: ttnn.Tensor, pos: ttnn.Tensor, out: ttnn.Tensor):
     used = cores[: min(len(cores), len(items))]
     ints = sel.shape[-1]
     pos_bytes = pos.shape[-1] * 4
-    ct = [ints // seg_ints(), seg_ints()] + accessor_args(sel, pos, out)
+    # a cached program keeps its runtime arg count, so the count is a compile arg (unread)
+    most = -(-len(items) // len(used))
+    ct = [ints // seg_ints(), seg_ints()] + accessor_args(sel, pos, out) + [most]
     addr = [t.buffer_address() for t in (sel, pos, out)]
     rt = {}
     for i, c in enumerate(used):
         mine = items[i :: len(used)]
+        args = [v for item in mine for v in item]
         rt[c] = (
-            addr + [width, pos_bytes, len(mine)] + [v for item in mine for v in item]
+            addr + [width, pos_bytes, len(mine)] + args + [0] * (3 * most - len(args))
         )
     up = lambda b: -(-b // 32) * 32  # noqa: E731
     stage = up(pos_bytes) + TILE * up(ints * 4) + split * 2048
