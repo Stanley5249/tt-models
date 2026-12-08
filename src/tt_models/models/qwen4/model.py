@@ -38,6 +38,7 @@ from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextCo
 from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
 from tt_models.models.gemma4.ops.placement import Placement
 from tt_models.models.gemma4.ops.prefetch import RING_SLOTS, Item, Prefetcher
+from tt_models.models.qwen4 import sampling
 from tt_models.models.qwen4.attention import (
     DENSE_TOKENS,
     GRID,
@@ -60,6 +61,9 @@ from tt_models.models.qwen4.ops.hyper import HyperMix, HyperWeights, to_row_tile
 from tt_models.models.qwen4.ops.qsa import GROUP, KEY_DIM
 from tt_models.models.qwen4.ple import HostPLE
 from tt_models.models.qwen4.ple_block import PARKED, PleBlock, from_streams, to_streams
+from tt_models.models.qwen4.sampling import Sampling
+
+GREEDY = Sampling(0.0, 0, 1.0, 0)
 
 PREFIX = "model.language_model."
 STEP_ROWS = (1, 2, 4, 8)  # tokens per lane of a step: tile heights
@@ -121,6 +125,9 @@ class Entry:
     tokens: list[int]
     verify: bool = False  # the rows after the first are drafts to check
     next_token: int | None = None  # the known token after the rows, if any
+    sampling: Sampling | None = (
+        None  # how to pick the tokens after the rows; None is greedy
+    )
 
 
 @dataclass
@@ -511,7 +518,8 @@ class Qwen4TT:
         self.drafter = Drafter(loader, weights, cfg, ops) if mtp else None
 
         table = weights.tensor("lm_head.weight")
-        self.head = Head(place, loader, table)
+        # the target head keeps each row's largest logits, for sampled verification
+        self.head = Head(place, loader, table, lists=True)
         self.draft_head = None
         if mtp:
             vocab = draft_vocab or self.vocab
@@ -925,21 +933,23 @@ class Qwen4TT:
         return streams, self._head(mixed, step.lanes * step.rows, logits)
 
     def _head(self, mixed, rows: int, logits: bool) -> ttnn.Tensor:
-        """The best pairs, or with `logits` the logits buffer."""
-        buffer = None
-        if logits:
-            if rows not in self.logit_buffers:
-                self.logit_buffers[rows] = self.head.program.allocate_logits(rows)
-            buffer = self.logit_buffers[rows]
+        """The lists of every row's largest logits (`Head.candidates`), or with `logits` the
+        logits buffer."""
+        if not logits:
+            assert self.head.top is not None
+            lists = self.head.top(mixed, self.head.weight)
+            mixed.deallocate(True)
+            return lists
+        if rows not in self.logit_buffers:
+            self.logit_buffers[rows] = self.head.program.allocate_logits(rows)
+        buffer = self.logit_buffers[rows]
         best = self.head.program(mixed, self.head.weight, buffer)
         mixed.deallocate(True)
-        if buffer is None:
-            return best
         best.deallocate(True)
         return buffer
 
     def greedy(self, best, rows: int) -> list[int]:
-        """The most likely token of every row from the best pairs of both chips."""
+        """The most likely token of every row from the draft head's best pairs of both chips."""
         return self.head.winners(best, rows).tolist()
 
     def host_logits(self, buffer, rows: int) -> torch.Tensor:
@@ -1217,19 +1227,7 @@ class Qwen4TT:
                 }
                 self._draft(config, firsts, after)
             return {}
-        got = self.greedy(out, L * T)
-        result, after = {}, {}
-        for b, e in entries.items():
-            g = got[b * T : b * T + len(e.tokens)]
-            keep = len(e.tokens)
-            if e.verify:
-                keep = next(
-                    (i for i in range(1, keep) if g[i - 1] != e.tokens[i]), keep
-                )
-            self.accept(b, e.tokens, keep, T)
-            nxt = e.next_token if e.next_token is not None else g[keep - 1]
-            after[b] = e.tokens[1:keep] + [nxt]
-            result[b] = (g[:keep], [])
+        result, after = self._pick(entries, out, firsts, config)
         if depth:
             best = self.greedy(self._draft(config, firsts, after), L * T)
             drafting = {
@@ -1240,6 +1238,31 @@ class Qwen4TT:
             for b, drafts in self.chain(drafting, depth, L).items():
                 result[b] = (result[b][0], drafts)
         return result
+
+    def _pick(self, entries: dict[int, Entry], out, firsts: dict[int, int], config):
+        """Pick each lane's tokens from the candidates of a target step of `config` and commit
+        its kept rows. Returns per lane (the picked tokens, no drafts) and the token
+        after each kept row, which the drafter reads."""
+        lanes, rows = config
+        values, tokens = self.head.candidates(out, lanes * rows)
+        result, after = {}, {}
+        for b, e in entries.items():
+            n = len(e.tokens)
+            # a verifying lane checks every row; otherwise only the last row picks a token
+            first = b * rows + (0 if e.verify else n - 1)
+            picked = sampling.verify(
+                values[first : b * rows + n],
+                tokens[first : b * rows + n],
+                e.tokens[1:] if e.verify else [],
+                e.sampling or GREEDY,
+                firsts[b] + first - b * rows + 1,
+            )
+            keep = len(picked) if e.verify else n
+            self.accept(b, e.tokens, keep, rows)
+            nxt = e.next_token if e.next_token is not None else picked[-1]
+            after[b] = e.tokens[1:keep] + [nxt]
+            result[b] = (picked if e.verify else picked[-1:], [])
+        return result, after
 
     def _draft(self, config, firsts: dict[int, int], after: dict[int, list[int]]):
         """Launch the drafter on the kept rows of the last target step: lane b's rows from

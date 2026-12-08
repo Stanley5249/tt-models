@@ -7,7 +7,7 @@ Run `pixi install --locked`. Download the original BF16 checkpoint, then start t
     just serve-qwen4 1 8  # 1 draft, 8 requests at once
     just serve-qwen4 0    # target only, any sampling option
 
-The recipe serves up to `seqs` requests at once (4 by default) with a 16K context. A step holds at most 16 rows, so `seqs` times drafts plus one must not exceed 16. Pass `--max-model-len` to change it. With MTP, the server accepts only greedy requests without logprobs or structured output. With 0 drafts, the backend samples every token from the model's logits, so sampling, logprobs and structured output work. The first start packs the weights into `cache/qwen4/`, which takes a few minutes. Later starts load the cache in about 15 s.
+The recipe serves up to `seqs` requests at once (4 by default) with a 16K context. A step holds at most 16 rows, so `seqs` times drafts plus one must not exceed 16. Pass `--max-model-len` to change it. With MTP, the server accepts greedy requests and sampled ones with top-k up to 64 (the checkpoint's defaults are temperature 1, top-k 20 and top-p 0.95), without logprobs, penalties or structured output. With 0 drafts, the backend samples every token from the model's logits, so sampling, logprobs and structured output work. The first start packs the weights into `cache/qwen4/`, which takes a few minutes. Later starts load the cache in about 15 s.
 
     # from a vllm-tenstorrent checkout beside tt-models
     pixi run python ../vllm-tenstorrent/scripts/bench_agentic.py --label qwen4 \
@@ -25,7 +25,7 @@ The GDN cache keeps the recurrent state before the last step and what each of it
 
 ### MTP
 
-The MTP layer drafts the token after the next from the target's residual streams and the next token, then chains further drafts from its own streams. A step verifies the last token and its drafts as rows and commits the rows up to the first wrong draft. Prompt chunks also run the MTP layer, so its KV cache covers the prompt. Verification compares greedy tokens, so speculation does not change the sampling distribution. Steps of different widths round differently, so greedy text can differ from target-only decoding at near-ties. Accuracy is the same at every width ([record](experiments/2026-12-08-qwen4-consolidation.md)).
+The MTP layer drafts the token after the next from the target's residual streams and the next token, then chains further drafts from its own streams. A step verifies the last token and its drafts as rows and commits the rows up to the first rejected draft. Prompt chunks also run the MTP layer, so its KV cache covers the prompt. The target head returns each row's 64 largest logits. A greedy request accepts the drafts that are the argmax. A sampled request accepts draft d with probability p(d) and draws a rejected position from p without d, so speculation does not change the sampling distribution (`sampling.py`). Steps of different widths round differently, so greedy text can differ from target-only decoding at near-ties. Accuracy is the same at every width ([record](experiments/2026-12-08-qwen4-consolidation.md)).
 
 ### Sequence state and prefix reuse
 
@@ -48,6 +48,6 @@ Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weig
 - Prompts prefill in passes of up to 1024 rows at about 1,650 tok/s, so a cold 9K-token prompt takes about 3.8 s ([record](experiments/2026-12-08-qwen4-prefill-passes.md)).
 - Contexts past 2K tokens use dense attention, not QSA.
 - The KV cache holds about 27K tokens for all lanes together with four lanes and the default snapshots.
-- MTP verification is greedy only.
+- MTP serves only requests with top-k up to 64.
 
 Measurements: [consolidation record](experiments/2026-12-08-qwen4-consolidation.md).

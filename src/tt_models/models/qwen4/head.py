@@ -5,16 +5,28 @@ import ttnn
 
 from tt_models.models.gemma4.ops.dram_linear import linear_blocks
 from tt_models.models.gemma4.ops.lm_head import LmHead
+from tt_models.models.gemma4.ops.sampling import MAX_TOP_K, SampleHead
 
 
 class Head:
     def __init__(
-        self, place, loader, weight: torch.Tensor, dtype=ttnn.bfloat8_b, name="lm_head"
+        self,
+        place,
+        loader,
+        weight: torch.Tensor,
+        dtype=ttnn.bfloat8_b,
+        name="lm_head",
+        lists: bool = False,
     ):
+        """lists: also build `top`, which keeps each row's MAX_TOP_K largest logits per chip."""
         vocab, hidden = weight.shape
         assert vocab % (loader.tp * 32) == 0
         self.mesh = loader.mesh
         self.program = LmHead(place, hidden, vocab // loader.tp, dtype)
+        # the same weight layout as `program`: both stream it as a DramLinear of 4 columns
+        self.top = (
+            SampleHead(place, hidden, vocab // loader.tp, dtype) if lists else None
+        )
         self.weight = loader.put(
             name,
             lambda: linear_blocks(
@@ -33,3 +45,29 @@ class Head:
         cells = pairs.reshape(self.mesh.get_num_devices(), -1, 2)[:, :rows]
         scores = cells[..., 0].contiguous().view(torch.float32)
         return cells[..., 1].long().gather(0, scores.argmax(0, keepdim=True))[0]
+
+    def candidates(self, lists, rows) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each row's largest logits of the whole vocabulary from the lists of `top`, largest
+        first and of equal logits the lowest token first: float32 [rows, K] logits and int64
+        [rows, K] tokens. The first K = MAX_TOP_K hold the K largest of the vocabulary."""
+        chips = self.mesh.get_num_devices()
+        words = ttnn.to_torch(
+            lists, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)
+        ).reshape(chips, -1, MAX_TOP_K, 2)[:, :rows]
+        keys = words[..., 0].to(torch.int64) & 0xFFFFFFFF
+        keys = torch.where(keys >= 1 << 31, keys - (1 << 32), keys)  # the signed keys
+        tokens = words[..., 1].to(torch.int64) & 0xFFFFFFFF
+        keys = keys.permute(1, 0, 2).reshape(rows, -1)
+        tokens = tokens.permute(1, 0, 2).reshape(rows, -1)
+        # key order with ties to the lower token: one int64 sort key
+        order = torch.argsort(keys * (1 << 20) - tokens, dim=-1, descending=True)
+        keys = keys.gather(1, order)[:, :MAX_TOP_K]
+        tokens = tokens.gather(1, order)[:, :MAX_TOP_K]
+        return _key_floats(keys), tokens
+
+
+def _key_floats(keys: torch.Tensor) -> torch.Tensor:
+    """The floats of the kernels' signed monotone keys (`fkey` in sample_lists.hpp)."""
+    bits = torch.where(keys < 0, (1 << 31) - keys, keys)
+    bits = torch.where(bits >= 1 << 31, bits - (1 << 32), bits).to(torch.int32)
+    return bits.view(torch.float32)

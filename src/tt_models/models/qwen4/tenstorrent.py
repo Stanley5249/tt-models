@@ -15,8 +15,10 @@ it and computes from there; otherwise it computes the whole prompt again, which 
 cached blocks with the same values.
 
 With `--speculative-config '{"method":"mtp","num_speculative_tokens":N}'` (N = 1, 3 or 7) a step
-verifies the last token and N drafts of the MTP layer per lane, greedily. Without it the model
-returns the logits of each sampled row to the backend's sampler, so every sampling option works.
+verifies the last token and N drafts of the MTP layer per lane. The target head keeps each row's 64
+largest logits, so the model samples requests with top-k up to 64 itself, by rejection sampling of
+the drafts (`sampling.py`). Without MTP the model returns the logits of each sampled row to the
+backend's sampler, so every sampling option works.
 """
 
 import time
@@ -39,6 +41,7 @@ from vllm_tenstorrent.model import (
 )
 
 from tt_models.common.mesh import KERNEL_CONFIG
+from tt_models.models.gemma4.ops.sampling import MAX_TOP_K
 from tt_models.models.qwen4.checkpoint import cache_revision, snapshot_path
 from tt_models.models.qwen4.model import (
     LANE_COUNTS,
@@ -48,6 +51,7 @@ from tt_models.models.qwen4.model import (
     Qwen4TT,
     Snapshot,
 )
+from tt_models.models.qwen4.sampling import Sampling
 
 TRACE_REGION_BYTES = 160_000_000
 FIRST_SNAPSHOT = 1024  # then every power of two
@@ -89,12 +93,23 @@ class Qwen4Config(BaseModel):
     timing: bool = False
 
 
+def _sampling(batch: Batch, i: int) -> Sampling | None:
+    """Row i's sampling parameters for the model's sampler, None for greedy."""
+    d = batch.device_sampling
+    if d is None or float(d.temperature[i]) <= 0:
+        return None
+    return Sampling(
+        float(d.temperature[i]), int(d.top_k[i]), float(d.top_p[i]), int(d.seed[i])
+    )
+
+
 def _lanes_for(depth: int, seqs: int) -> bool:
     return seqs in LANE_COUNTS and seqs * (depth + 1) <= MAX_STEP_ROWS
 
 
 class Qwen4:
-    max_device_top_k = 0
+    # with MTP: the requests the model samples itself; without, it returns logits
+    max_device_top_k = MAX_TOP_K
     max_drafts = max(STEP_ROWS) - 1
     config_type: ClassVar[type[BaseModel]] = Qwen4Config
 
@@ -115,6 +130,9 @@ class Qwen4:
         self.marks: dict[int, Snapshot] = {}
         self.mark_slots = 0  # the snapshot slots of the marks, the others hold `saved`
         self.lane_of: dict[int, int] = {}  # vLLM slot -> lane
+        self.sampling: dict[
+            int, Sampling | None
+        ] = {}  # by lane, of the current step's rows
 
     # -- setup ---------------------------------------------------------------
 
@@ -363,11 +381,14 @@ class Qwen4:
             table = batch.page_tables[0, i]
             m.set_table(lane, table[: -(-end // bs) + 1].tolist())
             drafts = draft_tokens[i] if draft_tokens else []
+            self.sampling[lane] = _sampling(batch, i)
             if drafts:
                 last = end - len(drafts) - 1  # the token the drafts follow
                 self._resume(lane, tokens[:last], start)
                 self._prefill(lane, tokens[: last + 1], last, min(self.depth, 1))
-                entries[lane] = Entry(tokens[last:end], verify=True)
+                entries[lane] = Entry(
+                    tokens[last:end], verify=True, sampling=self.sampling[lane]
+                )
                 continue
             sample = bool(batch.sample[i])
             # The drafter reads each token with the next one, so an unsampled chunk leaves its last
@@ -404,7 +425,11 @@ class Qwen4:
                     continue
                 end = min(stop, s.position + width)
                 nxt = tokens[end] if end < len(tokens) else None
-                step[lane] = Entry(tokens[s.position : end], next_token=nxt)
+                step[lane] = Entry(
+                    tokens[s.position : end],
+                    next_token=nxt,
+                    sampling=self.sampling.get(lane) if nxt is None else None,
+                )
             if not step:
                 break
             # a lane that chunks to the end of a known prompt keeps the last row's token for the
@@ -453,7 +478,7 @@ class Qwen4:
         lane; draft the next tokens of the sampled rows."""
         t0 = time.perf_counter()
         if batch.host_logits.any():
-            raise RuntimeError("Qwen4 MTP verifies greedy rows only")
+            raise RuntimeError(f"Qwen4 MTP samples only with top-k up to {MAX_TOP_K}")
         entries, prompts = self._rows(batch, draft_tokens)
         rows = {self.lane_of[int(b)]: i for i, b in enumerate(batch.slots)}
         sampled = {lane for lane, p in prompts.items() if p[3]} | set(entries)
