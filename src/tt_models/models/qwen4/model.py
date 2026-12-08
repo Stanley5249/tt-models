@@ -76,7 +76,7 @@ def step_rows(tokens: int) -> int:
 SPARE_DRAM = 350 * 2**20
 # the rows of a prefill pass, padded to the next of these
 PREFILL_ROWS = (128, 256, 512, 1024)
-PREFILL_MIN = 32  # rows below which decode steps beat a prefill pass
+PREFILL_MIN = 56  # rows below which decode steps of 8 rows beat a prefill pass
 # positions past the sequence that a pass's padding may write
 MARGIN = GRID + max(PREFILL_ROWS)
 DRAFT_VOCAB = 65536  # drafts from more ids are not accepted more often

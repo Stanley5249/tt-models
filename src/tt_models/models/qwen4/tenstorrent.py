@@ -54,9 +54,10 @@ FIRST_SNAPSHOT = 1024  # then every power of two
 PROMPT_ENDS = 2  # prompt-end snapshots kept
 BLOCK_SIZE = 64
 MAX_STEP_ROWS = 16  # rows of a step: the hyper-connection reducer's L1 limits it
-TAIL_STEPS = (
-    4  # steps of a prompt's last tokens, beyond which a prefill pass runs the rest
-)
+# A prompt's last tokens that run in steps, beyond which a prefill pass runs the rest first. A pass
+# costs about 190 ms up to 128 rows, five steps of 8 rows 130 ms; steps carry every lane at once,
+# while passes of prompts that arrive together run one after the other.
+TAIL_TOKENS = 40
 KV_TOKENS_PER_LANE = 4096  # KV the snapshots must leave per lane, at least one context
 
 
@@ -321,7 +322,7 @@ class Qwen4:
                     self._prefill(lane, tokens, boundary, min(self.depth, 1))
                     self._save(lane, end=True)
             # the bulk in passes, the last tokens in the steps of every lane
-            if stop - s.position > TAIL_STEPS * width:
+            if stop - s.position > max(TAIL_TOKENS, width):
                 self._prefill(lane, tokens, stop - width, min(self.depth, 1))
             prompts[lane] = (i, tokens, stop, sample)
         return entries, prompts
