@@ -35,7 +35,7 @@ ROW = 8  # tiles of a weight row: the low-rank tiles, or a worker's x tiles
 SLOT_ROWS = SLOT // ROW
 RING_CB = 24  # CB_RING of kernels/hyper.hpp
 # Token counts with gamma pages on the device; the reducer's input buffers grow with the rows.
-GAMMA_ROWS = (1, 2, 4, 8)
+GAMMA_ROWS = (1, 2, 4, 8, 16, 32)
 
 
 @dataclass

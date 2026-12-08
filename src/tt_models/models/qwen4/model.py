@@ -1,4 +1,4 @@
-"""Qwen4 decode on the device: one sequence, steps of 1 to 8 tokens, with MTP drafts.
+"""Qwen4 decode on the device: up to `lanes` sequences per step, 1 to 8 tokens each, with MTP drafts.
 
 The host looks up the step's token embeddings and n-gram rows, so a step starts from the
 embeddings repeated over the residual streams and runs the 40 decoder layers. Each layer mixes the
@@ -7,14 +7,19 @@ output injected, and runs the MoE block, whose output the next mix injects. The 
 the LM head. The residual streams stay replicated on both chips; the blocks split their heads and
 experts over the chips and exchange partial sums. Layer 1 also adds the PLE block's n-gram features.
 
+A step of L lanes and T rows per lane runs L * T rows: lane b's rows are bT .. bT + T - 1, the
+tokens of its sequence from its position on. Every lane has GDN and PLE states of its own
+(`states[b]`), and its attention caches live in blocks of shared paged caches (`Lane.table`), so a
+step runs the sequences of several requests at once. Rows a lane does not fill, and lanes without
+rows, are inactive: they write no cache or state and route to no expert.
+
 The MTP layer (`Drafter`) drafts the token after the next from the target's residual streams and the
 next token, and further tokens from its own residual streams and its last draft. A target step
 verifies the last token and its drafts as rows; the next step keeps the rows of the recurrent
 states up to the first wrong draft (see `Step.meta`).
 
-The device holds the state of one sequence: attention caches at absolute positions, GDN and PLE
-histories. `snapshot` copies the recurrent part into buffers that `prepare` allocates, and
-`restore` brings it back while the attention caches still hold the snapshot's tokens (`written`).
+`snapshot` copies the recurrent state of a lane into buffers that `allocate_snapshots` allocates,
+and `restore` brings it back into a lane whose attention caches hold the snapshot's tokens.
 """
 
 import ctypes
@@ -22,7 +27,7 @@ import json
 import os
 import time
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
@@ -32,7 +37,7 @@ from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextCo
 
 from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
 from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.gemma4.ops.prefetch import Item, Prefetcher
+from tt_models.models.gemma4.ops.prefetch import RING_SLOTS, Item, Prefetcher
 from tt_models.models.qwen4.attention import (
     GRID,
     Attention,
@@ -51,10 +56,11 @@ from tt_models.models.qwen4.moe import Moe, MoeOps
 from tt_models.models.qwen4.ops.gdn import GdnCache
 from tt_models.models.qwen4.ops.hyper import HyperMix, HyperWeights, to_row_tiles
 from tt_models.models.qwen4.ple import HostPLE
-from tt_models.models.qwen4.ple_block import PleBlock, from_streams, to_streams
+from tt_models.models.qwen4.ple_block import PARKED, PleBlock, from_streams, to_streams
 
 PREFIX = "model.language_model."
-STEP_ROWS = (1, 2, 4, 8)  # tokens per step: the tile heights
+STEP_ROWS = (1, 2, 4, 8)  # tokens per lane of a step: tile heights
+LANE_COUNTS = (1, 2, 4, 8)  # lanes of a step: L * T rows must fit a tile
 HIFI4 = ttnn.WormholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False
 )  # exact 0/1 matmuls
@@ -65,8 +71,8 @@ def step_rows(tokens: int) -> int:
     return next(r for r in STEP_ROWS if r >= tokens)
 
 
-# DRAM per chip that snapshot buffers leave for the step inputs, the graphs' intermediates and
-# a prefill pass (up to 121 MiB at 1024 rows), with room for fragmentation
+# DRAM per chip that snapshot buffers and the KV cache leave for the step inputs, the graphs'
+# intermediates and a prefill pass (up to 121 MiB at 1024 rows), with room for fragmentation
 SPARE_DRAM = 350 * 2**20
 # the rows of a prefill pass, padded to the next of these
 PREFILL_ROWS = (128, 256, 512, 1024)
@@ -74,23 +80,58 @@ PREFILL_MIN = 32  # rows below which decode steps beat a prefill pass
 # positions past the sequence that a pass's padding may write
 MARGIN = GRID + max(PREFILL_ROWS)
 DRAFT_VOCAB = 65536  # drafts from more ids are not accepted more often
+# prefetcher ring slots of steps of more than 8 rows, whose programs need more L1
+WIDE_RING_SLOTS = 10
+TRASH = 0  # the cache block that padding rows write, which no sequence uses
+
+
+@dataclass
+class Lane:
+    """The sequence of a lane: its committed tokens and where its state stands."""
+
+    table: list[int]  # the cache block of every block of positions
+    tokens: list[int] = field(default_factory=list)
+    keep: int = 0  # rows of its last target step that continue, not folded in yet
+    last_rows: int = 0  # the rows per lane of that step
+    ple_where: int = TILE  # the PLE state row of that step's first row (`keep_matrix`)
+
+    @property
+    def position(self) -> int:
+        return len(self.tokens)
+
+
+@dataclass
+class Entry:
+    """A lane's rows in a step: its tokens from its position on."""
+
+    tokens: list[int]
+    verify: bool = False  # the rows after the first are drafts to check
+    next_token: int | None = None  # the known token after the rows, if any
 
 
 @dataclass
 class Step:
-    """The device inputs of a step of R consecutive tokens of the sequence."""
+    """The device inputs of a step of L lanes of T rows each."""
 
     x: ttnn.Tensor  # the token embeddings, repeated over the streams, as `row_tiles`
     embed: ttnn.Tensor  # the token embeddings as [1, 1, 32, H] tiles (for the drafter)
-    cur_pos: ttnn.Tensor  # int32 [R]
-    rope: tuple  # (cos table, sin table, uint32 [1, R] rows)
-    page_table: ttnn.Tensor  # int32 [R, width], the same row for every token
-    update_pos: list[ttnn.Tensor] | None  # per row: int32 [R], only that row active
-    meta: ttnn.Tensor  # GDN: how much of the last step continues
+    cur_pos: ttnn.Tensor  # int32 [L * T], -1 for inactive rows
+    rope: tuple  # (cos table, sin table, uint32 [1, L * T] rows)
+    page_table: ttnn.Tensor  # int32 [L * T, width]: the table of each row's lane
+    update_pos: (
+        list[ttnn.Tensor] | None
+    )  # per row t of a lane: int32 [L * T], only rows t active
+    meta: (
+        ttnn.Tensor
+    )  # GDN, per lane: how much of its last step continues, and whether it runs
     ple: ttnn.Tensor  # [1, 1, 32, E] n-gram embedding rows
-    ple_keep: ttnn.Tensor  # PLE: the rows of the last step that continue (`keep_host`)
-    rows: int
-    loaded: bool = False  # whether the page table holds the sequence's pages
+    ple_keep: (
+        ttnn.Tensor
+    )  # PLE, per lane: the history after its last step (`keep_host`)
+    pick: ttnn.Tensor  # drafter: [1, S, 32, 32], row b picks lane b's last kept row
+    lanes: int
+    rows: int  # per lane
+    tables: list | None = None  # the host value of `page_table`
 
 
 @dataclass
@@ -101,6 +142,7 @@ class Snapshot:
     tokens: list[int]
     keep: int
     last_rows: int
+    ple_where: int
 
 
 @dataclass
@@ -168,31 +210,35 @@ class DecoderLayer:
         self.mlp_item = self.ops.hyper.prefetch(self.mlp_hyper, prefetcher)
         self.moe.plan(prefetcher)
 
-    def new_state(self, mesh, blocks: int, block_size: int) -> list:
-        """The GdnCache, or the (k, v) caches; then the PLE state if any."""
+    def new_state(self) -> list:
+        """A lane's recurrent state of the layer: the GdnCache if any, then the PLE history if any."""
+        state = []
         if self.linear_attn is not None:
-            state = [self.linear_attn.cache()]
-        else:
-            ops = self.ops.attention
-            shape = (blocks, ops.n_kv, block_size, ops.dim)
-            state = [
-                tuple(
-                    ttnn.zeros(
-                        shape,
-                        dtype=ttnn.bfloat16,
-                        layout=ttnn.TILE_LAYOUT,
-                        device=mesh,
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    )
-                    for _ in range(2)
-                )
-            ]
+            state.append(self.linear_attn.cache())
         if self.ple is not None:
             state.append(self.ple.history())
         return state
 
-    def decode(self, x, y, w, step: Step, state):
+    def new_kv(self, mesh, blocks: int, block_size: int):
+        """The paged (k, v) caches of an attention layer, or None."""
+        if self.self_attn is None:
+            return None
+        ops = self.ops.attention
+        shape = (blocks, ops.n_kv, block_size, ops.dim)
+        return tuple(
+            ttnn.zeros(
+                shape,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for _ in range(2)
+        )
+
+    def decode(self, x, y, w, step: Step, states: list, kv):
         """x: the residual streams, y and w: the last MoE output and its injection weights (or None).
+        states: the layer's state of each lane of the step; kv: its paged caches.
         Returns the next (x, y, w); frees the inputs."""
         hyper = self.ops.hyper
         if self.ple is not None:
@@ -201,7 +247,7 @@ class DecoderLayer:
                 mixed.deallocate(True)
                 _free(x, y, w)
                 x, y, w = x2, None, None
-            x2 = self.ple(x, step.ple, state[-1], step.ple_keep)
+            x2 = self.ple(x, step.ple, [s[-1] for s in states], step.ple_keep)
             x.deallocate(True)
             x = x2
         fetch = fetched(self.prefetcher, self.attn_item)
@@ -209,10 +255,10 @@ class DecoderLayer:
         if x2 is not x:
             _free(x, y, w)
         if self.linear_attn is not None:
-            out = self.linear_attn.decode(mixed, state[0], step.meta)
+            out = self.linear_attn.decode(mixed, [s[0] for s in states], step.meta)
         else:
             assert self.self_attn is not None
-            k_cache, v_cache = state[0]
+            k_cache, v_cache = kv
             out = self.self_attn.decode(
                 mixed,
                 step.rope,
@@ -230,8 +276,8 @@ class DecoderLayer:
         mixed.deallocate(True)
         return x3, y, w2
 
-    def prefill(self, x, y, w, batch: Prefill, state):
-        """`decode` of a prefill pass: x [1, S, T, H], y [1, 1, T, H], w [1, S, T, 1]."""
+    def prefill(self, x, y, w, batch: Prefill, state, kv):
+        """`decode` of a prefill pass of one lane: x [1, S, T, H], y [1, 1, T, H], w [1, S, T, 1]."""
         hyper = self.ops.hyper
         if self.ple is not None:
             if y is not None:  # inject y first: the PLE gates on the whole residual
@@ -247,7 +293,7 @@ class DecoderLayer:
             out = self.linear_attn.prefill(mixed, state[0], batch.mask, batch.tail)
         else:
             assert self.self_attn is not None
-            k_cache, v_cache = state[0]
+            k_cache, v_cache = kv
             out = self.self_attn.prefill(mixed, k_cache, v_cache, batch.rows)
         mixed.deallocate(True)
         mixed, x3, w2 = hyper.prefill(x2, self.mlp_hyper, out, w1)
@@ -322,36 +368,24 @@ class Drafter:
 
         self.g_hidden = gamma("pre_fc_norm_hidden", (1, S, 1, H))
         self.g_embedding = gamma("pre_fc_norm_embedding", (1, 1, 1, H))
+        # The residual streams of each lane's last draft, lane b in row b: the input of the next.
+        self.h = ttnn.from_torch(
+            torch.zeros(1, S, TILE, H),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
 
-        def put(t):
-            return ttnn.from_torch(
-                t,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.mesh,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-
-        # The residual streams of the last draft, in row 0: the input of the next one.
-        self.h = put(torch.zeros(1, S, TILE, H))
-        # 0/1 matrices that move row r to row 0
-        self.pick = {}
-        for r in range(1, TILE):
-            m = torch.zeros(1, S, TILE, TILE)
-            m[:, :, 0, r] = 1.0
-            self.pick[r] = put(m)
-
-    def forward(self, streams, step: Step, state, keep_rows: int, last: int = 0):
-        """streams: the target's residual `row_tiles` of R rows, of which the first `keep_rows`
-        continue, or None to chain from the last draft (`h`); step: the drafter's step of those
-        rows, with the next tokens' embeddings. Keeps the residual streams of row `last` in `h`.
-        Returns the final mix `row_tiles` for the LM head."""
+    def forward(self, streams, step: Step, kv, pick: bool):
+        """streams: the target's residual `row_tiles` of the step's rows, or None to chain from the
+        last drafts (`h`, one row per lane); step: the drafter's step of those rows, with the next
+        tokens' embeddings. Keeps the residual streams of the lanes' last rows in `h`: with `pick`
+        the rows `step.pick` selects, else all. Returns the final mix `row_tiles` for the LM head."""
         S, H = self.streams, self.hidden
-        if streams is None:
-            hs = self.h
-        else:
-            hs = to_streams(streams, S, H, streams.shape[3] // TILE)
+        rows = step.lanes * step.rows
+        hs = self.h if streams is None else to_streams(streams, S, H, rows)
         sq = ttnn.sum(ttnn.multiply(hs, hs), dim=-1, keepdim=True)
         inv = ttnn.rsqrt(
             ttnn.add(
@@ -364,21 +398,21 @@ class Drafter:
             ttnn.rms_norm(step.embed, epsilon=self.eps), self.g_embedding
         )
         emb = ttnn.matmul(en, self.fc_embedding, compute_kernel_config=HIFI3)
-        x = from_streams(ttnn.add(branch, emb), S, H, keep_rows)
-        x, y, w = self.layer.decode(x, None, None, step, state)
+        x = from_streams(ttnn.add(branch, emb), S, H, rows)
+        x, y, w = self.layer.decode(x, None, None, step, [[]] * step.lanes, kv)
         mixed, out, _ = self.ops.hyper(x, self.final_hyper, y, w)
         _free(x, y, w)
-        hs = to_streams(out, S, H, keep_rows)
+        hs = to_streams(out, S, H, rows)
         out.deallocate(True)
-        if last:
-            row = ttnn.matmul(self.pick[last], hs, compute_kernel_config=HIFI4)
+        if pick:
+            row = ttnn.matmul(step.pick, hs, compute_kernel_config=HIFI4)
             hs.deallocate(True)
             hs = row
         ttnn.copy(hs, self.h)
         hs.deallocate(True)
         return mixed
 
-    def prefill(self, streams, embed, batch: Prefill, state):
+    def prefill(self, streams, embed, batch: Prefill, kv):
         """Write the KV cache of the rows of a prefill pass: streams, the target's residual
         [1, S, T, H] after the final mix; embed [1, 1, T, H], the embeddings of the next tokens.
         The drafts of these rows are not needed, so the layer stops at its attention's K and V."""
@@ -400,7 +434,7 @@ class Drafter:
         mixed, _, w = self.ops.hyper.prefill(x, layer.attn_hyper)
         _free(x, w)
         assert layer.self_attn is not None
-        k_cache, v_cache = state[0]
+        k_cache, v_cache = kv
         layer.self_attn.fill(mixed, k_cache, v_cache, batch.rows)
         mixed.deallocate(True)
 
@@ -416,9 +450,14 @@ class Qwen4TT:
         num_layers: int | None = None,
         mtp: bool = True,
         draft_vocab: int | None = DRAFT_VOCAB,
+        lanes: int = 1,
+        kv_blocks: int | None = None,
     ):
         """draft_vocab: the drafter ranks only the first `draft_vocab` token ids, which byte-level
-        BPE orders by merge, so roughly by frequency."""
+        BPE orders by merge, so roughly by frequency. lanes: the sequences a step can run.
+        kv_blocks: blocks of the paged caches, block 0 being `TRASH`. None gives every lane
+        `max_seq_len` positions of its own; 0 leaves them to `allocate_kv` and the lanes' tables to
+        the caller."""
         self.mesh = mesh
         raw = json.loads((snapshot / "config.json").read_bytes())["text_config"]
         self.cfg = cfg = Qwen4ExpTextConfig.from_dict(raw)
@@ -453,6 +492,7 @@ class Qwen4TT:
         self.ple_at = min(
             ple_layers, default=0
         )  # the host writes the n-gram rows before it
+        self.ple_block = self.layers[self.ple_at].ple if ple_layers else None
         self.split = 1 + max(ple_layers, default=-1)
         self.prefetcher = Prefetcher(place)
         for layer in self.layers[self.split :]:
@@ -479,32 +519,35 @@ class Qwen4TT:
         self.ple_table = HostPLE(snapshot)
         self.logit_buffers = {}  # by rows
         self.traces = {}  # by graph: (trace id, outputs)
-        self.keep_hosts = {}  # host values of `Step.ple_keep`
         self.buffers = {}  # see `_buffer`
-        self.steps: dict[int, Step] = {}
+        self.steps: dict[tuple[int, int], Step] = {}  # target steps by (lanes, rows)
         self.draft_steps: dict[tuple, Step] = {}
+        # A table row covers a pass's padding past the sequence; chunked SDPA reads table rows of
+        # a multiple of 32 bytes.
         blocks = -(-positions // block_size)
-        self.table_width = blocks
-        # Chunked SDPA reads table rows of a multiple of 32 bytes.
-        self.table = list(range(blocks)) + [0] * (-blocks % 8)
-        self.page_table = self._replicated(
-            torch.tensor([self.table], dtype=torch.int32), dtype=ttnn.int32
-        )
+        self.table_width = blocks + (-blocks % 8)
+        self.seq_blocks = -(-max_seq_len // block_size)
         self.states = [
-            layer.new_state(mesh, blocks, block_size) for layer in self.layers
+            [layer.new_state() for layer in self.layers] for _ in range(lanes)
         ]
-        self.draft_state = []
-        if self.drafter is not None:
-            self.draft_state = self.drafter.layer.new_state(mesh, blocks, block_size)
-        self.written: list[
-            int
-        ] = []  # the token at each position of the attention caches
+        self.lanes = [Lane(table=[]) for _ in range(lanes)]
+        self.kv: list = []
+        self.draft_kv = None
+        if kv_blocks is None:
+            # paged ops need tables no wider than the caches
+            self.allocate_kv(max(1 + lanes * self.seq_blocks, self.table_width))
+            for b, lane in enumerate(self.lanes):
+                first = 1 + b * self.seq_blocks
+                lane.table = list(range(first, first + self.seq_blocks))
+        elif kv_blocks:
+            self.allocate_kv(kv_blocks)
         self.write_logits = False
-        self.pending = (
-            None  # the logits buffer of the last step and its rows, see `logits`
-        )
-        self.saved: list[list[ttnn.Tensor]] = []  # snapshot buffers, see `prepare`
-        self.reset()
+        self.pending = None  # the logits buffer of the last step and its lanes' rows
+        self.saved: list[
+            list[ttnn.Tensor]
+        ] = []  # snapshot buffers, see `allocate_snapshots`
+        for b in range(lanes):
+            self.reset(b)
 
     # -- state ---------------------------------------------------------------
 
@@ -520,68 +563,97 @@ class Qwen4TT:
             memory_config=memory or ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def _recurrent(self) -> list[ttnn.Tensor]:
-        """The state tensors besides the attention caches: GDN and PLE histories."""
+    def allocate_kv(self, blocks: int):
+        """Allocate the paged caches of every attention layer: `blocks` blocks each."""
+        self.kv = [
+            layer.new_kv(self.mesh, blocks, self.block_size) for layer in self.layers
+        ]
+        if self.drafter is not None:
+            self.draft_kv = self.drafter.layer.new_kv(
+                self.mesh, blocks, self.block_size
+            )
+
+    def kv_bytes_per_block(self) -> int:
+        """DRAM per chip of one block of every paged cache."""
+        ops = self.ops.attention
+        layers = sum(layer.self_attn is not None for layer in self.layers)
+        layers += self.drafter is not None
+        return layers * 2 * ops.n_kv * self.block_size * ops.dim * 2
+
+    def _recurrent(self, lane: int) -> list[ttnn.Tensor]:
+        """A lane's state besides the attention caches: GDN and PLE histories."""
         out = []
-        for state in self.states:
+        for state in self.states[lane]:
             for t in state:
-                if isinstance(t, GdnCache):
-                    out += vars(t).values()
-                elif not isinstance(t, tuple):
-                    out.append(t)
+                out += vars(t).values() if isinstance(t, GdnCache) else [t]
         return out
 
-    def reset(self):
-        """Start a new sequence: zero the recurrent states in place, so that the traces keep their
-        addresses. The attention caches need no zeros: steps read only the positions before them."""
-        for t in self._recurrent():
+    def reset(self, lane: int = 0):
+        """Start a new sequence in a lane: zero its recurrent states in place, so that the traces
+        keep their addresses. The attention caches need no zeros: steps read only the positions
+        before them."""
+        for t in self._recurrent(lane):
             ttnn.multiply(t, 0.0, output_tensor=t)
-        self.tokens: list[int] = []  # the committed tokens
-        self.position = 0
-        self.last_rows = 0
-        self.keep = 0
+        self.lanes[lane] = Lane(table=self.lanes[lane].table)
 
-    def snapshot(self, slot: int) -> Snapshot:
-        """Copy the sequence state into the buffers of `slot`."""
-        for src, dst in zip(self._recurrent(), self.saved[slot], strict=True):
-            ttnn.copy(src, dst)
-        return Snapshot(slot, list(self.tokens), self.keep, self.last_rows)
+    def set_table(self, lane: int, table: list[int]):
+        """The cache blocks of a lane's positions, block_size positions per block."""
+        self.lanes[lane].table = list(table)
 
-    def restore(self, snap: Snapshot) -> bool:
-        """Continue the sequence of `snap`; False if the attention caches lost its tokens."""
-        if self.written[: len(snap.tokens)] != snap.tokens:
-            return False
-        for src, dst in zip(self.saved[snap.slot], self._recurrent(), strict=True):
+    def allocate_snapshots(self, count: int, spare: int = SPARE_DRAM):
+        """Allocate up to `count` snapshot buffers while more than `spare` bytes stay free."""
+        while len(self.saved) < count and self._dram_free() > spare:
+            self.saved.append([ttnn.clone(t) for t in self._recurrent(0)])
+
+    def snapshot(self, slot: int, lane: int = 0) -> Snapshot:
+        """Copy the sequence state of a lane into the buffers of `slot`."""
+        for src, dst in zip(self._recurrent(lane), self.saved[slot], strict=True):
             ttnn.copy(src, dst)
-        self.tokens = list(snap.tokens)
-        self.position = len(self.tokens)
-        self.keep, self.last_rows = snap.keep, snap.last_rows
-        return True
+        s = self.lanes[lane]
+        return Snapshot(slot, list(s.tokens), s.keep, s.last_rows, s.ple_where)
+
+    def restore(self, snap: Snapshot, lane: int = 0):
+        """Continue the sequence of `snap` in a lane, whose attention caches must hold its tokens."""
+        for src, dst in zip(self.saved[snap.slot], self._recurrent(lane), strict=True):
+            ttnn.copy(src, dst)
+        s = self.lanes[lane]
+        s.tokens = list(snap.tokens)
+        s.keep, s.last_rows, s.ple_where = snap.keep, snap.last_rows, snap.ple_where
+
+    @property
+    def tokens(self) -> list[int]:
+        """The committed tokens of lane 0."""
+        return self.lanes[0].tokens
+
+    @property
+    def position(self) -> int:
+        return self.lanes[0].position
 
     # -- steps ---------------------------------------------------------------
 
-    def new_step(self, rows: int) -> Step:
-        """Device inputs of a step of `rows` tokens, to load with `load_step`."""
+    def new_step(self, lanes: int, rows: int) -> Step:
+        """Device inputs of a step of `lanes` lanes of `rows` tokens each."""
         assert rows in STEP_ROWS
+        assert lanes * rows <= TILE
+        n = lanes * rows
 
         def zeros(shape, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT):
             return self._replicated(torch.zeros(shape), layout, dtype)
 
-        ints = ttnn.int32
+        ints, tile = ttnn.int32, ttnn.TILE_LAYOUT
+        S = self.streams
         return Step(
-            x=zeros((1, 1, self.streams * self.hidden // TILE, TILE * rows)),
-            embed=zeros((1, 1, TILE, self.hidden), layout=ttnn.TILE_LAYOUT),
-            cur_pos=zeros((rows,), ints),
-            rope=(*self.rope_tables, zeros((1, rows), ttnn.uint32)),
-            page_table=zeros((rows, self.table_width), ints),
-            update_pos=[zeros((rows,), ints) for _ in range(rows)]
-            if rows > 1
-            else None,
-            meta=zeros((1, 1, 1, 8), ttnn.uint32),
-            ple=zeros(
-                (1, 1, TILE, self.cfg.ple_embed_dim or 0), layout=ttnn.TILE_LAYOUT
-            ),
-            ple_keep=zeros((1, self.streams, TILE, 2 * TILE), layout=ttnn.TILE_LAYOUT),
+            x=zeros((1, 1, S * self.hidden // TILE, TILE * n)),
+            embed=zeros((1, 1, TILE, self.hidden), layout=tile),
+            cur_pos=zeros((n,), ints),
+            rope=(*self.rope_tables, zeros((1, n), ttnn.uint32)),
+            page_table=zeros((n, self.table_width), ints),
+            update_pos=[zeros((n,), ints) for _ in range(rows)] if rows > 1 else None,
+            meta=zeros((1, 1, lanes, 8), ttnn.uint32),
+            ple=zeros((1, 1, TILE, self.cfg.ple_embed_dim or 0), layout=tile),
+            ple_keep=zeros((lanes, S, TILE, 2 * TILE), layout=tile),
+            pick=zeros((1, S, TILE, TILE), layout=tile),
+            lanes=lanes,
             rows=rows,
         )
 
@@ -596,9 +668,12 @@ class Qwen4TT:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
         )
 
-    def ple_rows(self, tokens: list[int], before: tuple[int, ...] = ()) -> torch.Tensor:
-        """The n-gram rows [R, E] of `tokens`, which follow the accepted tokens and `before`."""
-        history = ([self.cfg.eos_token_id] * 2 + self.tokens[-2:] + list(before))[-2:]
+    def ple_rows(
+        self, tokens: list[int], before: tuple[int, ...] = (), lane: int = 0
+    ) -> torch.Tensor:
+        """The n-gram rows [R, E] of `tokens`, which follow the lane's tokens and `before`."""
+        committed = self.lanes[lane].tokens
+        history = ([self.cfg.eos_token_id] * 2 + committed[-2:] + list(before))[-2:]
         return self.ple_table.lookup(
             torch.tensor(tokens)[None], torch.tensor([history])
         )[0]
@@ -614,86 +689,94 @@ class Qwen4TT:
         value = torch.tensor(values, dtype=torch.int32).reshape(tuple(t.shape))
         self._write(t, value, dtype)
 
-    def load_positions(self, step: Step, first: int, active: int | None = None):
-        """Write the positions first, first + 1, ... of the step's tokens. They do not depend on
-        the tokens, so the host writes them while the graph before the step runs. Rows from
-        `active` on are inactive: they write no cache and route to no expert."""
-        active = step.rows if active is None else active
-        rope = list(range(first, first + step.rows))
-        assert rope[active - 1] < self.max_seq_len
-        rope = [min(p, self.max_seq_len - 1) for p in rope]
-        pos = [p if r < active else -1 for r, p in enumerate(rope)]
+    def _table(self, lane: int) -> list[int]:
+        table = self.lanes[lane].table[: self.table_width]
+        return table + [TRASH] * (self.table_width - len(table))
+
+    def load_positions(self, step: Step, spans: dict[int, tuple[int, int]]):
+        """Write the positions of a step whose lane b runs `spans[b]` = (first position, active
+        rows): first, first + 1, ... They do not depend on the tokens, so the host writes them while
+        the graph before the step runs. The other rows are inactive: they write no cache and route
+        to no expert."""
+        T = step.rows
+        rope, pos = [], []
+        for b in range(step.lanes):
+            first, active = spans.get(b, (0, 0))
+            assert first + active <= self.max_seq_len
+            for t in range(T):
+                p = min(first + t, self.max_seq_len - 1)
+                rope.append(p)
+                pos.append(p if t < active else -1)
         self._ints(step.cur_pos, pos)
         self._ints(step.rope[2], rope, ttnn.uint32)
-        if not step.loaded:  # one sequence: the page tables stay
-            self._ints(step.page_table, [list(range(self.table_width))] * step.rows)
-            step.loaded = True
-        for r, t in enumerate(step.update_pos or []):
-            self._ints(t, [p if r == q else -1 for q, p in enumerate(pos)])
+        tables = [self._table(b) for b in range(step.lanes)]
+        if tables != step.tables:
+            self._ints(step.page_table, [t for t in tables for _ in range(T)])
+            step.tables = tables
+        for t, u in enumerate(step.update_pos or []):
+            self._ints(u, [p if r % T == t else -1 for r, p in enumerate(pos)])
 
-    def load_state(self, step: Step):
-        """Write how much of the last target step continues, after `accept`."""
-        meta = torch.zeros(1, 1, 1, 8, dtype=torch.int32)
-        meta[..., 0], meta[..., 1] = self.keep, max(self.last_rows, 1)
+    def load_state(self, step: Step, running: set[int]):
+        """Write how much of each lane's last target step continues: the lanes in `running` run
+        the step, the others keep their states."""
+        meta = torch.zeros(1, 1, step.lanes, 8, dtype=torch.int32)
+        keeps = []
+        for b in range(step.lanes):
+            s = self.lanes[b]
+            meta[0, 0, b, :3] = torch.tensor(
+                [s.keep, max(s.last_rows, 1), b in running]
+            )
+            keep = s.keep if b in running else None
+            keeps.append((keep, s.last_rows, s.ple_where))
         self._write(step.meta, meta, ttnn.uint32)
-        if self.keep not in self.keep_hosts:
-            block = next(layer.ple for layer in self.layers if layer.ple is not None)
-            value = block.keep_host(self.keep)
-            self.keep_hosts[self.keep] = self._host(value, layout=ttnn.TILE_LAYOUT)
-        ttnn.copy_host_to_device_tensor(self.keep_hosts[self.keep], step.ple_keep)
+        if self.ple_block is not None:
+            value = self.ple_block.keep_host(keeps)
+            self._write(step.ple_keep, value, layout=ttnn.TILE_LAYOUT)
 
-    def load_tokens(
-        self,
-        step: Step,
-        tokens: list[int],
-        target: bool = True,
-        ple: bool = True,
-    ):
-        """Write the inputs of `tokens` into `step`: a target step, or a drafter step. Without
-        `ple`, the n-gram rows of a target step come later, with `load_ple`."""
-        rows = step.rows
-        assert len(tokens) == rows
+    def load_tokens(self, step: Step, tokens: list[int], target: bool = True):
+        """Write the embeddings of the step's rows: the target's input, or the drafter's."""
+        assert len(tokens) == step.lanes * step.rows
         # numpy: a torch gather wakes its thread pool, which costs more than the gather
-        emb = torch.from_numpy(self.embedding_rows[tokens]).view(
-            torch.bfloat16
-        )  # [R, H]
+        emb = torch.from_numpy(self.embedding_rows[tokens]).view(torch.bfloat16)
         if not target:
             embed = self._buffer("embed", (1, 1, TILE, self.hidden))
-            embed[0, 0, :rows] = emb
+            embed[0, 0, : len(tokens)] = emb
             self._write(step.embed, embed, layout=ttnn.TILE_LAYOUT)
             return
         self._write(step.x, to_row_tiles(emb.repeat(1, self.streams)))
-        if ple:
-            self.load_ple(step, self.ple_rows(tokens))
 
     def load_ple(self, step: Step, ple: torch.Tensor):
-        """Write the n-gram rows [R, E] of a target step."""
-        e = self._buffer(f"ple{step.rows}", (1, 1, TILE, self.cfg.ple_embed_dim or 0))
-        e[0, 0, : step.rows] = ple
+        """Write the n-gram rows [L * T, E] of a target step."""
+        e = self._buffer("ple", (1, 1, TILE, self.cfg.ple_embed_dim or 0))
+        e[0, 0, : len(ple)] = ple
         self._write(step.ple, e, layout=ttnn.TILE_LAYOUT)
 
-    def load_step(self, step: Step, tokens: list[int], first: int, target: bool = True):
-        """Write all the inputs of `tokens` at positions first, first + 1, ... into `step`."""
-        self.load_positions(step, first)
-        if target:
-            self.load_state(step)
-        self.load_tokens(step, tokens, target)
+    def load_pick(self, step: Step, rows: dict[int, int]):
+        """Write the drafter's pick: row b of `h` takes row `rows[b]` of the step."""
+        m = torch.zeros(1, self.streams, TILE, TILE)
+        for b, r in rows.items():
+            m[:, :, b, r] = 1.0
+        self._write(step.pick, m, layout=ttnn.TILE_LAYOUT)
 
     # -- prefill -------------------------------------------------------------
 
-    def rewind(self):
-        """Uncommit the last target step's tokens: its GDN and PLE states are not folded in yet, so
-        a prefill pass can run them again from the state before the step."""
-        self.position -= self.keep
-        del self.tokens[self.position :]
-        self.keep = self.last_rows = 0
+    def rewind(self, lane: int = 0):
+        """Uncommit the last target step's tokens of a lane: its GDN and PLE states are not folded
+        in yet, so a prefill pass can run them again from the state before the step."""
+        s = self.lanes[lane]
+        del s.tokens[s.position - s.keep :]
+        s.keep = s.last_rows = 0
+        s.ple_where = TILE
 
-    def prefill_pass(self, rows: list[int], after: list[int] | None = None):
-        """Commit `rows`, the tokens from `position` on, in one pass of TTNN ops on [*, T, *]
-        rows; needs `keep` 0 (see `rewind`). With `after`, the token after each row, the drafter's
-        KV cache covers the rows too."""
-        assert self.keep == 0
-        first, n = self.position, len(rows)
+    def prefill_pass(
+        self, rows: list[int], after: list[int] | None = None, lane: int = 0
+    ):
+        """Commit `rows`, the tokens of a lane from its position on, in one pass of TTNN ops on
+        [*, T, *] rows; needs `keep` 0 (see `rewind`). With `after`, the token after each row, the
+        drafter's KV cache covers the rows too."""
+        s = self.lanes[lane]
+        assert s.keep == 0
+        first, n = s.position, len(rows)
         T = next((t for t in PREFILL_ROWS if t >= n), -(-n // TILE) * TILE)
         assert first + T <= self.max_seq_len + MARGIN - GRID
         S, H = self.streams, self.hidden
@@ -711,7 +794,7 @@ class Qwen4TT:
 
         x = put(embeddings(rows).expand(1, S, T, H).contiguous())
         e = torch.zeros(1, 1, T, self.cfg.ple_embed_dim or 0)
-        e[0, 0, :n] = self.ple_rows(rows)
+        e[0, 0, :n] = self.ple_rows(rows, lane=lane)
         mask = torch.zeros(1, 1, T, 1)
         mask[0, 0, :n] = 1.0
         lead = first % GRID
@@ -723,25 +806,30 @@ class Qwen4TT:
             )
             for t in self.rope_tables
         )
-        fill = self.table[block:]
-        fill += [0] * (-len(fill) % 8)
+        table = self._table(lane)
+        fill = table[block:]
+        fill += [TRASH] * (-len(fill) % 8)
+
+        def ints(values):
+            return put(
+                torch.tensor([values], dtype=torch.int32),
+                ttnn.int32,
+                ttnn.ROW_MAJOR_LAYOUT,
+            )
+
         attention = PrefillRows(
             first=first,
             lead=lead,
             cos=cos,
             sin=sin,
-            page_table=self.page_table,
-            fill_table=put(
-                torch.tensor([fill], dtype=torch.int32),
-                ttnn.int32,
-                ttnn.ROW_MAJOR_LAYOUT,
-            ),
+            page_table=ints(table),
+            fill_table=ints(fill),
             start=put(
                 torch.tensor([first - lead], dtype=torch.int32),
                 ttnn.int32,
                 ttnn.ROW_MAJOR_LAYOUT,
             ),
-            block=self.table[block],
+            block=table[block],
         )
         tail = torch.zeros(1, 1, TILE, T)
         for i in range(3):
@@ -749,24 +837,26 @@ class Qwen4TT:
         batch = Prefill(n, put(mask), put(tail), put(e), attention)
         self.place.split_grid(False)
         y = w = None
-        for layer, state in zip(self.layers, self.states, strict=True):
-            x, y, w = layer.prefill(x, y, w, batch, state)
+        for layer, state, kv in zip(
+            self.layers, self.states[lane], self.kv, strict=True
+        ):
+            x, y, w = layer.prefill(x, y, w, batch, state, kv)
         if after is not None and self.drafter is not None:
             assert len(after) == n
             yw = ttnn.multiply(y, w)
             streams = ttnn.add(x, yw)
             yw.deallocate(True)
             embed = put(embeddings(after))
-            self.drafter.prefill(streams, embed, batch, self.draft_state)
+            self.drafter.prefill(streams, embed, batch, self.draft_kv)
             _free(streams, embed)
         _free(x, y, w)
-        self.written[first : first + n] = rows
-        self.tokens += rows
-        self.position += n
+        s.tokens += rows
 
     def _layers(self, first: int, end: int, step: Step, x, y=None, w=None):
+        lanes = self.states[: step.lanes]
         for i in range(first, end):
-            x, y, w = self.layers[i].decode(x, y, w, step, self.states[i])
+            states = [s[i] for s in lanes]
+            x, y, w = self.layers[i].decode(x, y, w, step, states, self.kv[i])
         return x, y, w
 
     def forward_embed(self, step: Step):
@@ -781,12 +871,13 @@ class Qwen4TT:
 
     def forward_tail(self, step: Step, x, y, w, logits=False):
         """The other layers and the head, on the split grid next to the prefetcher."""
-        self.prefetcher.start()
+        rows = step.lanes * step.rows
+        self.prefetcher.start(RING_SLOTS if rows <= 8 else WIDE_RING_SLOTS)
         x, y, w = self._layers(self.split, len(self.layers), step, x, y, w)
         self.prefetcher.stop()
         mixed, streams, _ = self.ops.hyper(x, self.final_hyper, y, w)
         _free(x, y, w)
-        return streams, self._head(mixed, step.rows, logits)
+        return streams, self._head(mixed, step.lanes * step.rows, logits)
 
     def _head(self, mixed, rows: int, logits: bool) -> ttnn.Tensor:
         """The best pairs, or with `logits` the logits buffer."""
@@ -812,25 +903,33 @@ class Qwen4TT:
         )
         return out.reshape(rows, -1).float()
 
-    def accept(self, tokens: list[int], keep: int):
-        """Account for a target step of `tokens` of which the first `keep` continue the sequence."""
-        self.tokens += tokens[:keep]
-        self.position += keep
-        self.last_rows = len(tokens)
-        self.keep = keep
+    def accept(self, lane: int, tokens: list[int], keep: int, rows: int):
+        """Account for a target step of `tokens` of a lane, of `rows` rows per lane, of which the
+        first `keep` continue the sequence."""
+        s = self.lanes[lane]
+        s.tokens += tokens[:keep]
+        s.keep, s.last_rows, s.ple_where = keep, rows, TILE
 
-    def draft_graph(self, streams, step: Step, last: int = 0):
-        """The drafter's device graph on the first `step.rows` rows of the target streams, or with
-        `streams` None on the last draft. Keeps row `last` for the next draft."""
+    def draft_graph(self, streams, step: Step):
+        """The drafter's device graph on the rows of the target streams, or with `streams` None on
+        the lanes' last drafts."""
         assert self.drafter is not None
         assert self.draft_head is not None
-        rows = 1 if streams is None else step.rows
-        mixed = self.drafter.forward(streams, step, self.draft_state, rows, last)
+        mixed = self.drafter.forward(streams, step, self.draft_kv, streams is not None)
         best = self.draft_head.program(mixed, self.draft_head.weight)
         mixed.deallocate(True)
         return best
 
     # -- traces --------------------------------------------------------------
+
+    def configs(self, target=STEP_ROWS, depth: int = 0) -> list[tuple[int, int]]:
+        """The (lanes, rows) of the target steps: one lane of any of `target` rows, and every
+        lane count of `LANE_COUNTS` up to the model's lanes with `depth` + 1 rows per lane."""
+        out = {(1, r) for r in target}
+        for lanes in LANE_COUNTS[1:]:
+            if lanes <= len(self.lanes) and lanes * (depth + 1) <= TILE:
+                out.add((lanes, depth + 1))
+        return sorted(out)
 
     def prepare(
         self,
@@ -839,37 +938,33 @@ class Qwen4TT:
         write_logits: bool = False,
         snapshots: int = 0,
     ):
-        """Allocate the step inputs and up to `snapshots` snapshot buffers, compile the graphs and capture
-        them as traces: the target steps of `target` rows, writing the best pairs or with
-        `write_logits` the logits, and with `depth` drafts the drafter's graphs for `advance`. Allocations after a
-        capture could take the addresses of the traces' intermediates, so every persistent tensor
-        comes first."""
+        """Allocate the step inputs, compile the graphs and capture them as traces: the target
+        steps of `configs`, writing the best pairs or with `write_logits` the logits, and with
+        `depth` drafts the drafter's graphs for `run`. Allocations after a capture could take the
+        addresses of the traces' intermediates, so every persistent tensor comes first."""
         mesh = self.mesh
         self.write_logits = write_logits
-        drafts = set()
+        self.depth = depth
+        configs = self.configs(target, depth)
         if depth:
             assert self.drafter is not None
-            assert depth + 1 in target, depth
-            drafts = {(r, r) for r in target} | {
-                (depth + 1, k) for k in range(1, depth + 2)
-            }
-        chain = depth > 1
-        self.steps = {r: self.new_step(r) for r in target}
-        self.draft_steps = {k: self.new_step(step_rows(k[1])) for k in drafts}
-        if chain:
-            self.draft_steps[("chain",)] = self.new_step(1)
-        self.saved = []
-        while len(self.saved) < snapshots and self._dram_free() > SPARE_DRAM:
-            self.saved.append([ttnn.clone(t) for t in self._recurrent()])
+        self.steps = {c: self.new_step(*c) for c in configs}
+        self.draft_steps = {}
+        if depth:
+            self.draft_steps = {c: self.new_step(*c) for c in configs}
+            if depth > 1:
+                for lanes in {c[0] for c in configs}:
+                    self.draft_steps[lanes,] = self.new_step(lanes, 1)
+        self.allocate_snapshots(snapshots)
         for step in self.steps.values():  # valid inputs to compile with
-            self.load_step(step, [0] * step.rows, 0)
+            self.load_step(step)
         for step in self.draft_steps.values():
-            self.load_step(step, [0] * step.rows, 0, target=False)
-        for r in set(target) | {step_rows(k[1]) for k in drafts}:
-            self.logit_buffers.setdefault(r, self.head.program.allocate_logits(r))
-            for layer in self.layers:
-                if layer.ple is not None:
-                    layer.ple._taps(r)  # noqa: SLF001 - its constant inputs
+            self.load_step(step, target=False)
+        for lanes, rows in configs:
+            n = lanes * rows
+            self.logit_buffers.setdefault(n, self.head.program.allocate_logits(n))
+            if self.ple_block is not None:
+                self.ple_block._taps(rows, lanes)  # noqa: SLF001 - its constant inputs
 
         def capture(key, run):
             trace = ttnn.begin_trace_capture(mesh, cq_id=0)
@@ -880,8 +975,8 @@ class Qwen4TT:
 
         place = self.place
         streams = {}
-        for r in target:
-            step = self.steps[r]
+        for c in configs:
+            step = self.steps[c]
             head = self.forward_head(step, *self.forward_embed(step))  # compiles
             place.split_grid(True)
             streams_out, head_out = self.forward_tail(step, *head, logits=write_logits)
@@ -891,36 +986,43 @@ class Qwen4TT:
             place.split_grid(False)
             # A graph frees the outputs of the one before, whose addresses later graphs may take.
             # Only the next graph reads them, right after.
-            embed = capture(("embed", r), partial(self.forward_embed, step))
-            head = capture(("head", r), partial(self.forward_head, step, *embed))
+            embed = capture(("embed", *c), partial(self.forward_embed, step))
+            head = capture(("head", *c), partial(self.forward_head, step, *embed))
             place.split_grid(True)
             tail = capture(
-                ("target", r),
+                ("target", *c),
                 partial(self.forward_tail, step, *head, logits=write_logits),
             )
             place.split_grid(False)
-            streams[r] = tail[0]
-        for r, k in sorted(drafts):
-            run = partial(self.draft_graph, streams[r], self.draft_steps[r, k], k - 1)
+            streams[c] = tail[0]
+        for key, step in sorted(self.draft_steps.items()):
+            source = streams[key] if len(key) == 2 else None
+            run = partial(self.draft_graph, source, step)
             first = run()  # compiles the programs
             first.deallocate(True)
-            capture(("draft", r, k), run)
-        if chain:
-            run = partial(self.draft_graph, None, self.draft_steps[("chain",)])
-            first = run()
-            first.deallocate(True)
-            capture(("chain",), run)
-        self.reset()
+            capture(("draft", *key), run)
+        for b in range(len(self.lanes)):
+            self.reset(b)
+
+    def load_step(self, step: Step, target: bool = True):
+        """Valid inputs: every lane runs from position 0."""
+        n = step.lanes * step.rows
+        spans = dict.fromkeys(range(step.lanes), (0, step.rows))
+        self.load_positions(step, spans)
+        if target:
+            self.load_state(step, set(spans))
+            self.load_ple(step, self.ple_rows([0] * n))
+        self.load_tokens(step, [0] * n, target)
 
     def compile_prefill(self):
         """Run a prefill pass of every size once, so that a request does not wait for the programs.
         A pass's attention grid holds T rows plus up to 63 earlier ones, in three sizes."""
         for rows in PREFILL_ROWS:
             for lead in (0, TILE // 2, TILE + TILE // 2):
-                self.reset()
-                self.position = lead
+                self.reset(0)
+                self.lanes[0].tokens = [0] * lead
                 self.prefill_pass([0] * rows, [0] * rows if self.drafter else None)
-        self.reset()
+        self.reset(0)
         ttnn.synchronize_device(self.mesh)
 
     def _dram_free(self) -> int:
@@ -938,36 +1040,166 @@ class Qwen4TT:
         ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
         return out
 
-    def launch_target(self, rows: int, ple=None):
-        """Start a target step of `rows` rows: returns its (streams, best pairs). ple: a function
-        that writes the n-gram rows, which runs while the layers before the PLE layer run."""
-        self.launch(("embed", rows))
+    def launch_target(self, config: tuple[int, int], ple=None):
+        """Start a target step: returns its (streams, best pairs). ple: a function that writes the
+        n-gram rows, which runs while the layers before the PLE layer run."""
+        self.launch(("embed", *config))
         if ple is not None:
             ple()
-        self.launch(("head", rows))
+        self.launch(("head", *config))
         self.place.split_grid(True)
-        out = self.launch(("target", rows))
+        out = self.launch(("target", *config))
         self.place.split_grid(False)
         return out
 
     # -- generation ----------------------------------------------------------
 
-    def logits(self) -> torch.Tensor:
-        """The logits of the rows of the last `advance`, with `write_logits`."""
-        assert self.pending is not None
-        buffer, rows = self.pending
-        return self.host_logits(buffer, step_rows(rows))[:rows]
+    def config(self, lanes: int, rows: int) -> tuple[int, int]:
+        """The smallest step of `prepare` with lanes 0 .. lanes - 1 and `rows` rows each."""
+        return min(
+            (c for c in self.steps if c[0] >= lanes and c[1] >= rows),
+            key=lambda c: (c[0] * c[1], c[1]),
+        )
 
-    def chain(self, drafts: list[int], depth: int) -> list[int]:
-        """Extend the drafts of the token at `position` by drafts from the last one, up to `depth`."""
-        step = self.draft_steps.get(("chain",))
-        while len(drafts) < depth:
+    def widths(self, lane: int) -> list[int]:
+        """The rows per lane of the steps that run `lane`."""
+        lanes = min(c[0] for c in self.steps if c[0] > lane)
+        return sorted(c[1] for c in self.steps if c[0] == lanes)
+
+    def logits(self, lane: int = 0) -> torch.Tensor:
+        """The logits of a lane's rows of the last `run`, with `write_logits`."""
+        assert self.pending is not None
+        buffer, n, spans = self.pending
+        if not isinstance(buffer, torch.Tensor):  # read every lane's rows once
+            buffer = self.host_logits(buffer, n)
+            self.pending = (buffer, n, spans)
+        first, rows = spans[lane]
+        return buffer[first : first + rows]
+
+    def run(
+        self, entries: dict[int, Entry], depth: int = 0
+    ) -> dict[int, tuple[list[int], list[int]]]:
+        """Run one target step of the lanes of `entries`, and commit each lane's rows up to its
+        first wrong draft when it verifies drafts.
+
+        Returns per lane (the target's next token after each kept row, the drafts of the tokens
+        after them), or nothing with `write_logits` (see `logits`). With `depth`, the drafter reads
+        the kept rows and the token after each: the next row, then `next_token` or the target's own
+        token, and lanes without `next_token` chain drafts up to `depth`.
+
+        When every lane knows its `next_token`, the step returns nothing and reads nothing back:
+        the host goes on to the next step while the device runs this one."""
+        lanes = 1 + max(entries)
+        config = self.config(lanes, max(len(e.tokens) for e in entries.values()))
+        L, T = config
+        step = self.steps[config]
+        spans = {b: (self.lanes[b].position, len(e.tokens)) for b, e in entries.items()}
+        rows = []
+        for b in range(L):
+            e = entries.get(b)
+            tokens = e.tokens if e is not None else [0]
+            rows += tokens + tokens[-1:] * (T - len(tokens))  # inactive rows
+        self.load_positions(step, spans)
+        self.load_state(step, set(entries))
+        self.load_tokens(step, rows)
+
+        def ple():  # while the layers before the PLE layer run
+            parts = []
+            for b in range(L):
+                e = entries.get(b)
+                lane_rows = rows[b * T : (b + 1) * T]
+                parts.append(
+                    self.ple_rows(lane_rows, lane=b)
+                    if e is not None
+                    else torch.zeros(T, self.cfg.ple_embed_dim or 0)
+                )
+            self.load_ple(step, torch.cat(parts))
+
+        _, out = self.launch_target(config, ple)
+        for b in range(L):
+            if b not in entries:  # see `keep_matrix`
+                self.lanes[b].ple_where = PARKED
+        if self.write_logits:
+            for b, e in entries.items():
+                self.accept(b, e.tokens, len(e.tokens), T)
+            self.pending = (
+                out,
+                L * T,
+                {b: (b * T, len(e.tokens)) for b, e in entries.items()},
+            )
+            return {}
+        firsts = {b: self.lanes[b].position for b in entries}
+        if all(e.next_token is not None for e in entries.values()):
+            for b, e in entries.items():
+                assert not e.verify
+                self.accept(b, e.tokens, len(e.tokens), T)
+            if depth:  # only for the drafter's KV cache
+                after = {
+                    b: [*e.tokens[1:], e.next_token or 0] for b, e in entries.items()
+                }
+                self._draft(config, firsts, after)
+            return {}
+        got = self.greedy(out, L * T)
+        result, after = {}, {}
+        for b, e in entries.items():
+            g = got[b * T : b * T + len(e.tokens)]
+            keep = len(e.tokens)
+            if e.verify:
+                keep = next(
+                    (i for i in range(1, keep) if g[i - 1] != e.tokens[i]), keep
+                )
+            self.accept(b, e.tokens, keep, T)
+            nxt = e.next_token if e.next_token is not None else g[keep - 1]
+            after[b] = e.tokens[1:keep] + [nxt]
+            result[b] = (g[:keep], [])
+        if depth:
+            best = self.greedy(self._draft(config, firsts, after), L * T)
+            drafting = {
+                b: [best[b * T + len(after[b]) - 1]]
+                for b, e in entries.items()
+                if e.next_token is None
+            }
+            for b, drafts in self.chain(drafting, depth, L).items():
+                result[b] = (result[b][0], drafts)
+        return result
+
+    def _draft(self, config, firsts: dict[int, int], after: dict[int, list[int]]):
+        """Launch the drafter on the kept rows of the last target step: lane b's rows from
+        `firsts[b]`, `after[b]` the token after each. Returns its best pairs."""
+        L, T = config
+        step = self.draft_steps[config]
+        spans = {b: (firsts[b], len(t)) for b, t in after.items()}
+        tokens = []
+        for b in range(L):
+            t = after.get(b, [0])
+            tokens += t + t[-1:] * (T - len(t))  # inactive rows
+        self.load_positions(step, spans)
+        self.load_tokens(step, tokens, target=False)
+        self.load_pick(step, {b: b * T + len(t) - 1 for b, t in after.items()})
+        return self.launch(("draft", *config))
+
+    def chain(
+        self, drafts: dict[int, list[int]], depth: int, lanes: int
+    ) -> dict[int, list[int]]:
+        """Extend each lane's drafts of the token at its position by drafts from the last one, up to
+        `depth` or the end of the lane's room."""
+        step = self.draft_steps.get((lanes,))
+        goal = {
+            b: min(depth, self.max_seq_len - self.lanes[b].position) for b in drafts
+        }
+        while True:
+            live = [b for b, d in drafts.items() if len(d) < goal[b]]
+            if not live:
+                return drafts
             assert step is not None
-            self.load_positions(step, self.position + len(drafts) - 1)
-            self.load_tokens(step, drafts[-1:], target=False)
-            best = self.launch(("chain",))
-            drafts.append(self.greedy(best, 1)[0])
-        return drafts
+            spans = {b: (self.lanes[b].position + len(drafts[b]) - 1, 1) for b in live}
+            self.load_positions(step, spans)
+            tokens = [drafts[b][-1] if b in spans else 0 for b in range(lanes)]
+            self.load_tokens(step, tokens, target=False)
+            best = self.launch(("draft", lanes))
+            got = self.greedy(best, lanes)
+            for b in live:
+                drafts[b].append(got[b])
 
     def advance(
         self,
@@ -976,96 +1208,51 @@ class Qwen4TT:
         verify: bool = False,
         next_token: int | None = None,
         depth: int = 0,
+        lane: int = 0,
     ):
-        """Run a target step on `rows`, the tokens from `position` on, and commit them up to the
-        first wrong draft when the rows after the first are drafts (`verify`).
+        """`run` of one lane: returns its (tokens, drafts), or empty lists when `run` returns
+        nothing."""
+        out = self.run({lane: Entry(rows, verify, next_token)}, depth)
+        return out.get(lane, ([], []))
 
-        Returns (the target's next token after each kept row, or with `write_logits` nothing: see
-        `logits`; the drafts of the tokens after the kept rows). With `depth`, the drafter reads the
-        kept rows and the token after each: the next row, then `next_token` (a known prompt token)
-        or the target's own token. It chains drafts up to `depth`.
-
-        With `next_token`, the step's tokens are known already, so it returns nothing and reads
-        nothing back: the host goes on to the next step while the device runs this one."""
-        active = len(rows)
-        size = step_rows(active)
-        rows = rows + rows[-1:] * (size - active)  # inactive rows
-        first = self.position
-        step = self.steps[size]
-        self.load_positions(step, first, active)
-        self.load_state(step)
-        self.load_tokens(step, rows, ple=False)
-
-        def ple():  # while the layers before the PLE layer run
-            self.load_ple(step, self.ple_rows(rows))
-
-        _, out = self.launch_target(size, ple)
-        self.written[first : first + active] = rows[:active]
-        if self.write_logits:
-            self.accept(rows, active)
-            self.pending = (out, active)
-            return [], []
-        if next_token is not None:
-            assert not verify
-            self.accept(rows, active)
-            if depth:  # only for the drafter's KV cache
-                self._draft(size, active, rows[1:active] + [next_token], first)
-            return [], []
-        got = self.greedy(out, size)
-        keep = active
-        if verify:
-            keep = next((i for i in range(1, active) if got[i - 1] != rows[i]), active)
-        self.accept(rows, keep)
-        drafts = []
-        if depth:
-            best = self._draft(size, keep, rows[1:keep] + [got[keep - 1]], first)
-            room = self.max_seq_len - self.position
-            drafts = self.chain([self.greedy(best, keep)[-1]], min(depth, room))
-        return got[:keep], drafts
-
-    def _draft(self, size: int, keep: int, tokens: list[int], first: int):
-        """Launch the drafter on the first `keep` rows of the last target step of `size` rows, with
-        `tokens`, the token after each. Returns its best pairs."""
-        key = (size, keep)
-        draft = self.draft_steps[key]
-        tokens += tokens[-1:] * (draft.rows - keep)  # inactive rows
-        self.load_positions(draft, first, keep)
-        self.load_tokens(draft, tokens, target=False)
-        return self.launch(("draft", *key))
-
-    def prefill(self, tokens: list[int], stop: int, depth: int = 0):
-        """Commit the known `tokens` from `position` to `stop`: prefill passes for all but the last
-        token of a long span, then the largest steps. With `depth`,
-        the drafter reads them too, and drafts `depth` tokens after `stop` if it is the end of
-        `tokens`. Returns the last `advance` result."""
+    def prefill(self, tokens: list[int], stop: int, depth: int = 0, lane: int = 0):
+        """Commit the known `tokens` of a lane from its position to `stop`: prefill passes for all
+        but the last token of a long span, then the largest steps. With `depth`, the drafter reads
+        them too, and drafts `depth` tokens after `stop` if it is the end of `tokens`. Returns the
+        last `advance` result."""
         assert stop <= len(tokens)
-        if stop - self.position > PREFILL_MIN:
-            self.rewind()  # the pass runs the last step's rows again
-        while stop - 1 - self.position >= PREFILL_MIN:
-            first = self.position
+        s = self.lanes[lane]
+        if stop - s.position > PREFILL_MIN:
+            self.rewind(lane)  # the pass runs the last step's rows again
+        while stop - 1 - s.position >= PREFILL_MIN:
+            first = s.position
             end = min(stop - 1, first + PREFILL_ROWS[-1])
             after = tokens[first + 1 : end + 1] if depth else None
-            self.prefill_pass(tokens[first:end], after)
+            self.prefill_pass(tokens[first:end], after, lane)
         out = None
-        while self.position < stop:
-            first = self.position
-            end = first + max(r for r in self.steps if first + r <= stop)
+        widths = self.widths(lane)
+        while s.position < stop:
+            first = s.position
+            end = first + max(
+                [r for r in widths if first + r <= stop] or [stop - first]
+            )
             known = end < len(tokens)
             out = self.advance(
                 tokens[first:end],
                 next_token=tokens[end] if known else None,
                 depth=min(depth, 1) if known else depth,
+                lane=lane,
             )
         return out
 
     def generate(
         self, prompt: list[int], count: int, depth: int = 0, fresh: bool = True
     ):
-        """Greedy decode of `count` tokens after `prompt` with `depth` drafts per step, on the
-        traces of `prepare`; without `fresh`, from the committed tokens, which start `prompt`.
-        Returns (tokens, target steps of the decode, decode seconds)."""
+        """Greedy decode of `count` tokens after `prompt` in lane 0 with `depth` drafts per step,
+        on the traces of `prepare`; without `fresh`, from the committed tokens, which start
+        `prompt`. Returns (tokens, target steps of the decode, decode seconds)."""
         if fresh:
-            self.reset()
+            self.reset(0)
         assert prompt[: self.position] == self.tokens
         result = self.prefill(prompt, len(prompt), depth)
         assert result is not None

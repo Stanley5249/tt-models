@@ -483,13 +483,22 @@ FORCE_INLINE void gated_norm(uint32_t eps) {
 }
 
 void kernel_main() {
-    const uint32_t h = get_arg_val<uint32_t>(0);
     const uint32_t eps = get_arg_val<uint32_t>(1);
+    const uint32_t lane0 = get_arg_val<uint32_t>(2);
+    const uint32_t lane_step = get_arg_val<uint32_t>(3);
     compute_kernel_hw_startup(CB_XS, CB_CW, CB_QKV);
-    convolve();
-    normalize();
-    gates();
-    fold();
-    chunk();
-    gated_norm(eps);
+    for (uint32_t lane = lane0; lane < LANES; lane += lane_step) {
+        cb_wait_front(CB_META, 1);
+        if (!read_tile_value(CB_META, 0, 2)) {
+            cb_pop_front(CB_META, 1);
+            continue;
+        }
+        convolve();
+        normalize();
+        gates();
+        fold();
+        la_next = 0;
+        chunk();
+        gated_norm(eps);
+    }
 }

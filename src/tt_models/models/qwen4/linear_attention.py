@@ -206,11 +206,14 @@ class LinearAttention:
     def cache(self) -> GdnCache:
         return self.ops.gdn.cache()
 
-    def decode(self, x: ttnn.Tensor, cache: GdnCache, meta: ttnn.Tensor) -> ttnn.Tensor:
-        """x: the mixed block input as `row_tiles` -> the block output as `row_tiles`, on both chips."""
+    def decode(
+        self, x: ttnn.Tensor, caches: list[GdnCache], meta: ttnn.Tensor
+    ) -> ttnn.Tensor:
+        """x: the mixed block input as `row_tiles` of the step's lanes, caches their states ->
+        the block output as `row_tiles`, on both chips."""
         ops = self.ops
         proj = ops.in_proj(x, self.in_proj, **fetched(self.prefetcher, self.in_item))
-        heads = ops.gdn(proj, self.core, cache, meta)
+        heads = ops.gdn(proj, self.core, caches, meta)
         proj.deallocate(True)  # pyrefly: ignore [missing-attribute] - one tensor without a tail
         out = ops.out_proj(
             heads, self.out_proj, **fetched(self.prefetcher, self.out_item)

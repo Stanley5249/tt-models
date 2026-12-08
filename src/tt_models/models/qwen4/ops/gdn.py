@@ -40,7 +40,7 @@ MAX_ROWS = 8
 CB = {
     "XEXT": 0, "XS": 1, "CW": 2, "QKV": 3, "Z": 4, "AB": 5, "C": 6, "ONES": 7, "SQ": 8, "INV": 9, "QKVN": 10, "EGB": 11, "META": 12,
     "SX": 13, "S": 14, "PREV": 15, "KTP": 16, "SIG": 17, "GB": 18, "GW": 19, "K": 20, "TOKF": 21, "GAMS": 22, "QKB": 23, "R": 24,
-    "LA": 25, "KTC": 26, "D": 27, "O": 28, "OUT": 29, "KT": 30,
+    "LA": 25, "KTC": 26, "D": 27, "O": 28, "OUT": 29, "KT": 30, "WMETA": 31,
 }  # fmt: skip
 K_TILES = 4
 
@@ -109,13 +109,12 @@ class GatedDeltaNet:
         self.ab = self.z0 + self.hv * D_T
         self.proj_tiles = self.ab + 1
         self.out_tiles = self.hv * D_T
-        # head h runs on bank worker h: bank h % banks, the (h // banks)-th worker of that bank
-        self.banks = place.banks
-        assert self.hv <= len(place.chips[0][0])
-        self.cores = []
+        # the cores of the heads: bank workers, then idle ones; a program of several lanes runs every
+        # head on as many cores as there are groups of lanes
+        self.pools = []
         for chip, (bank_workers, _hub) in enumerate(place.chips):
-            pool = [c for _, _, c in bank_workers] + place.idle[chip]
-            self.cores.append(pool[: self.hv])
+            self.pools.append([c for _, _, c in bank_workers] + place.idle[chip])
+        self.max_groups = min(len(p) for p in self.pools) // self.hv
         self.mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0)
 
     # ---- host layouts
@@ -185,11 +184,9 @@ class GatedDeltaNet:
         return GdnWeights(cw, consts)
 
     def head_pages(self, n: int) -> torch.Tensor:
-        """[hv, n] pages of the tiles of every head in a per-head tensor: a head's tiles stay in the
-        DRAM bank next to its core (head_page in kernels/gdn.hpp)."""
-        h = torch.arange(self.hv)[:, None]
-        k = torch.arange(n)[None, :]
-        return h % self.banks + self.banks * ((h // self.banks) * n + k)
+        """[hv, n] pages of the tiles of every head in a per-head tensor (head_page in
+        kernels/gdn.hpp)."""
+        return torch.arange(self.hv * n).reshape(self.hv, n)
 
     def head_tiles(self, n: int) -> int:
         """Pages of a per-head tensor of `n` tiles per head."""
@@ -228,36 +225,35 @@ class GatedDeltaNet:
         self,
         proj: ttnn.Tensor,
         weights: GdnWeights,
-        cache: GdnCache,
+        caches: list[GdnCache],
         meta: ttnn.Tensor,
     ) -> ttnn.Tensor:
-        """proj: `row_tiles` [proj_tiles] of the step's rows. Returns `row_tiles` [out_tiles] on the hub."""
+        """proj: `row_tiles` [proj_tiles] of the step's rows, T consecutive rows per lane; caches: the
+        state of every lane; meta: uint32 [1, 1, lanes, 8], per lane the accepted tokens of its last
+        step, that step's rows, and whether the lane runs. Returns `row_tiles` [out_tiles] on the hub;
+        a lane that does not run gets zero rows and keeps its state."""
         rows = proj.shape[3] // TILE
-        assert rows <= MAX_ROWS
+        lanes = len(caches)
+        assert rows % lanes == 0
+        assert rows // lanes <= MAX_ROWS
         out = self.place.row_tiles(self.out_tiles, rows)
-        c = cache
-        io = [
-            proj,
-            weights.conv[rows],
-            weights.consts,
-            c.hist,
-            c.state,
-            c.kt,
-            c.d,
-            c.g,
-            meta,
-            out,
-        ]
+        io = [proj, weights.conv[rows // lanes], weights.consts, meta, out]
+        for c in caches:
+            io += [c.hist, c.state, c.kt, c.d, c.g]
         self.place.run(
             io,
             lambda chip, _w, _h: self._program(
-                chip, rows, proj, weights, cache, meta, out
+                chip, rows // lanes, proj, weights, caches, meta, out
             ),
         )
         return out
 
-    def _program(self, chip, rows, proj, weights, cache, meta, out):
-        cores = self.cores[chip]
+    def _program(self, chip, rows, proj, weights, caches, meta, out):
+        """rows: T, the rows of a lane."""
+        lanes = len(caches)
+        groups = min(lanes, self.max_groups)
+        # core (g, h) runs head h of lanes g, g + groups, ...
+        cores = self.pools[chip][: groups * self.hv]
         where = core_set(cores)
         bf16, f32 = ttnn.bfloat16, ttnn.float32
 
@@ -270,7 +266,7 @@ class GatedDeltaNet:
         def raw(name, pages, size):
             return cb(CB[name], pages, bf16, where, page_size=size)
 
-        la = 2 + 2 * factors(rows) + 1
+        la = 2 * factors(rows) + 2  # LA_TILES
         cbs = [
             full("XEXT", CH, bf16),
             short("XS", CH * TAPS, bf16),
@@ -280,8 +276,8 @@ class GatedDeltaNet:
             short("AB", 1, bf16),
             short("C", 2 + D_T, f32),
             full("ONES", 1, bf16),
-            short("SQ", 2, f32),
-            short("INV", 2, f32),
+            short("SQ", 3, f32),
+            short("INV", 3, f32),
             short("QKVN", CH, bf16),
             short("EGB", 2, f32),
             raw("META", 1, 32),
@@ -303,6 +299,7 @@ class GatedDeltaNet:
             short("O", D_T, f32),
             short("OUT", D_T, bf16),
             full("KT", D_T, bf16),
+            raw("WMETA", 1, 32),
         ]
         common = [
             rows,
@@ -313,33 +310,44 @@ class GatedDeltaNet:
             self.ab,
             self.group,
             self.hv,
-            self.banks,
+            lanes,
         ]
         defines = [("TILE_H", str(rows))]
+        c0 = caches[0]
         reads = (
             proj,
-            cache.hist,
-            cache.state,
-            cache.kt,
-            cache.d,
-            cache.g,
+            c0.hist,
+            c0.state,
+            c0.kt,
+            c0.d,
+            c0.g,
             weights.conv[rows],
             weights.consts,
             meta,
         )
-        writes = (cache.state, cache.kt, cache.d, cache.g, out)
+        writes = (c0.state, c0.kt, c0.d, c0.g, out, meta)
+        lane_args = []
+        for c in caches:
+            lane_args += [t.buffer_address() for t in (c.hist, c.state, c.kt, c.d, c.g)]
         reader_ct = common + accessor_args(*reads)
         writer_ct = common + accessor_args(*writes)
-        addrs = [t.buffer_address() for t in reads]
-        reader_rt = {c: addrs + [h] for h, c in enumerate(cores)}
-        waddrs = [t.buffer_address() for t in writes]
-        writer_rt = {c: waddrs + [h] for h, c in enumerate(cores)}
-        compute_rt = {c: [h, f32_bits(self.eps)] for h, c in enumerate(cores)}
-        # a head's core reads its bank over NoC w % 2 for the w-th worker of the bank (as the
-        # streaming workers do) and writes over the other one
+        head_of = {c: (i % self.hv, i // self.hv) for i, c in enumerate(cores)}
+        top = [proj, weights.conv[rows], weights.consts, meta]
+        reader_rt = {
+            c: [t.buffer_address() for t in top] + [h, g, groups] + lane_args
+            for c, (h, g) in head_of.items()
+        }
+        writer_rt = {
+            c: [out.buffer_address(), meta.buffer_address(), h, g, groups] + lane_args
+            for c, (h, g) in head_of.items()
+        }
+        compute_rt = {
+            c: [h, f32_bits(self.eps), g, groups] for c, (h, g) in head_of.items()
+        }
+        # half of the cores read over NoC 0 and write over NoC 1, the others the other way round
         kernels = []
         for noc in (0, 1):
-            group = [c for h, c in enumerate(cores) if (h // self.banks) % 2 == noc]
+            group = [c for i, c in enumerate(cores) if i % 2 == noc]
             if not group:
                 continue
             at = core_set(group)

@@ -26,6 +26,7 @@ from tt_models.models.qwen4.checkpoint import Weights
 TAPS = 4
 DILATION = 3
 HISTORY = (TAPS - 1) * DILATION  # inputs the convolution keeps
+PARKED = 16  # where the state of a lane that skipped a step keeps its last step's rows
 
 
 def _at(i: int) -> int:
@@ -43,12 +44,20 @@ def tap_matrices(rows: int) -> torch.Tensor:
     return m
 
 
-def keep_matrix(keep: int) -> torch.Tensor:
-    """[32, 64]: the history after the first `keep` rows of the last step, from its
-    [history; step]."""
+def keep_matrix(keep: int, rows: int = 0, where: int = TILE) -> torch.Tensor:
+    """[32, 64]: from a state whose last step's `rows` rows start at row `where`, the history
+    after the first `keep` of them in rows 0..8. A lane that does not run (`keep` None) keeps its
+    history and moves the rows of its last step to row 16, out of the way of this step's rows."""
     m = torch.zeros(TILE, 2 * TILE)
+    if keep is None:
+        for i in range(HISTORY):
+            m[i, i] = 1.0
+        for r in range(rows):
+            m[PARKED + r, where + r] = 1.0
+        return m
     for i in range(HISTORY):
-        m[i, _at(keep + i)] = 1.0
+        j = keep + i
+        m[i, j if j < HISTORY else where + j - HISTORY] = 1.0
     return m
 
 
@@ -104,31 +113,40 @@ class PleBlock:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def keep_host(self, keep: int) -> torch.Tensor:
-        """The host value of the `keep` input of a step: see `keep_matrix`."""
-        return keep_matrix(keep).expand(1, self.streams, -1, -1).contiguous()
+    def keep_host(self, keeps: list[tuple]) -> torch.Tensor:
+        """The host value of the `keep` input of a step: per lane the `keep_matrix` arguments."""
+        m = torch.stack([keep_matrix(*k) for k in keeps])[:, None]
+        return m.expand(-1, self.streams, -1, -1).contiguous()
 
-    def _taps(self, rows: int) -> list[ttnn.Tensor]:
-        if rows not in self.shifts:
-            m = tap_matrices(rows)[:, None].expand(-1, self.streams, -1, -1)
-            self.shifts[rows] = [self._put(t[None].contiguous()) for t in m]
-        return self.shifts[rows]
+    def _taps(self, rows: int, lanes: int = 1) -> list[ttnn.Tensor]:
+        key = (rows, lanes)
+        if key not in self.shifts:
+            m = tap_matrices(rows)[:, None, None].expand(
+                -1, lanes, self.streams, -1, -1
+            )
+            self.shifts[key] = [self._put(t.contiguous()) for t in m]
+        return self.shifts[key]
 
-    def __call__(self, x, e, state, keep) -> ttnn.Tensor:
-        """x: the residual as `row_tiles` [S * H_T] of R rows; e: [1, 1, 32, E] embedding rows.
-        state: see `history`; keep: `keep_host` of the rows of its last step that continue.
+    def __call__(self, x, e, states: list, keep) -> ttnn.Tensor:
+        """x: the residual as `row_tiles` [S * H_T] of L * T rows, T consecutive rows per lane;
+        e: [1, 1, 32, E] their n-gram rows. states: the `history` of each of the L lanes; keep:
+        `keep_host` of the lanes.
 
-        Returns the new residual as `row_tiles`, and updates the state in place.
+        Returns the new residual as `row_tiles`, and updates the states in place.
         """
         S, H = self.streams, self.hidden
         rows = x.shape[3] // TILE
-        xs = to_streams(x, S, H, rows)
+        lanes = len(states)
+        T = rows // lanes
+        xs = to_lanes(to_streams(x, S, H, rows), lanes, T)  # [L, S, 32, H]
         kv = ttnn.linear(e, self.kv, compute_kernel_config=HIFI3)
         keys = ttnn.reshape(
             ttnn.slice(kv, [0, 0, 0, 0], [1, 1, TILE, S * H]), [1, TILE, S, H]
         )
-        keys = ttnn.permute(keys, [0, 2, 1, 3])
-        value = ttnn.slice(kv, [0, 0, 0, S * H], [1, 1, TILE, S * H + H])
+        keys = to_lanes(ttnn.permute(keys, [0, 2, 1, 3]), lanes, T)
+        value = to_lanes(
+            ttnn.slice(kv, [0, 0, 0, S * H], [1, 1, TILE, S * H + H]), lanes, T
+        )
         kv.deallocate(True)
         key = ttnn.multiply(ttnn.rms_norm(keys, epsilon=self.eps), self.g_key)
         query = ttnn.multiply(ttnn.rms_norm(xs, epsilon=self.eps), self.g_query)
@@ -141,17 +159,22 @@ class PleBlock:
             ttnn.repeat(value, ttnn.Shape([1, S, 1, 1])), ttnn.sigmoid(gate)
         )
         normed = ttnn.multiply(ttnn.rms_norm(gated, epsilon=self.eps), self.g_conv)
+        state = states[0] if lanes == 1 else ttnn.concat(states, dim=0)
         history = ttnn.matmul(keep, state, compute_kernel_config=HIFI3)
         seq = ttnn.concat([history, normed], dim=2)
         conv = None
-        for tap_matrix, tap in zip(self._taps(rows), self.taps):
+        for tap_matrix, tap in zip(self._taps(T, lanes), self.taps):
             t = ttnn.multiply(
                 ttnn.matmul(tap_matrix, seq, compute_kernel_config=HIFI3), tap
             )
             conv = t if conv is None else ttnn.add(conv, t)
-        ttnn.copy(seq, state)
+        if lanes == 1:
+            ttnn.copy(seq, states[0])
+        else:
+            for b, dst in enumerate(states):
+                ttnn.copy(ttnn.slice(seq, [b, 0, 0, 0], [b + 1, S, 2 * TILE, H]), dst)
         out = ttnn.add(xs, ttnn.add(gated, ttnn.silu(conv)))
-        return from_streams(out, S, H, rows)
+        return from_streams(from_lanes(out, lanes, T), S, H, rows)
 
     def prefill(self, x, e, state, active: int) -> ttnn.Tensor:
         """x: the residual [1, S, T, H] of T rows, of which the first `active` continue the sequence
@@ -207,6 +230,30 @@ class PleBlock:
         gated.deallocate(True)
         conv.deallocate(True)
         return out
+
+
+def to_lanes(t, lanes: int, rows: int) -> ttnn.Tensor:
+    """[1, C, 32, W] tiles of L * T rows -> [L, C, 32, W], lane b's rows first in its tile."""
+    if lanes == 1:
+        return t
+    C, W = t.shape[1], t.shape[3]
+    t = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+    t = ttnn.slice(t, [0, 0, 0, 0], [1, C, lanes * rows, W])
+    t = ttnn.permute(ttnn.reshape(t, [C, lanes, rows, W]), [1, 0, 2, 3])
+    t = ttnn.pad(t, [(0, 0), (0, 0), (0, TILE - rows), (0, 0)], 0.0)
+    return ttnn.to_layout(t, ttnn.TILE_LAYOUT)
+
+
+def from_lanes(t, lanes: int, rows: int) -> ttnn.Tensor:
+    """Inverse of `to_lanes`."""
+    if lanes == 1:
+        return t
+    C, W = t.shape[1], t.shape[3]
+    t = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+    t = ttnn.slice(t, [0, 0, 0, 0], [lanes, C, rows, W])
+    t = ttnn.reshape(ttnn.permute(t, [1, 0, 2, 3]), [1, C, lanes * rows, W])
+    t = ttnn.pad(t, [(0, 0), (0, 0), (0, TILE - lanes * rows), (0, 0)], 0.0)
+    return ttnn.to_layout(t, ttnn.TILE_LAYOUT)
 
 
 def to_streams(x, streams: int, hidden: int, rows: int) -> ttnn.Tensor:
