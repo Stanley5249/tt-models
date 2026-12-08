@@ -24,7 +24,6 @@ from tt_models.models.gemma4.ops.prefetch import Prefetcher
 from tt_models.models.gemma4.ops.program import tile_rows
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.linear_attention import fetched
-from tt_models.models.qwen4.ops.gate import gate
 
 DENSE_TOKENS = 2051  # the indexer keeps every token up to here
 K_CHUNK = 64  # keys per SDPA chunk
@@ -207,10 +206,8 @@ class Attention:
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )
         q.deallocate(True)
-        heads = concat_heads(place, attn, ops.n_q, rows)
+        gated = concat_heads(place, attn, ops.n_q, rows, xqkv, ops.gate_first)
         attn.deallocate(True)
-        gated = gate(place, heads, xqkv, ops.gate_first)
-        heads.deallocate(True)
         xqkv.deallocate(True)  # pyrefly: ignore [missing-attribute] - one tensor without a tail
         out = ops.wo(gated, self.wo, **fetched(self.prefetcher, self.wo_item))
         gated.deallocate(True)

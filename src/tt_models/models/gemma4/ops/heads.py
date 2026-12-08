@@ -116,7 +116,7 @@ def qkv_heads(
     return outs
 
 
-def concat_heads(place, x, heads: int, rows: int):
+def concat_heads(place, x, heads: int, rows: int, gate=None, gate_first: int = 0):
     """x [1, B, heads (padded to 32), dim] bf16 TILE interleaved -> `row_tiles` tensor of `rows`
     rows (the first B of them live) and heads * dim columns."""
     batch, dim = x.shape[1], x.shape[3]
@@ -126,29 +126,41 @@ def concat_heads(place, x, heads: int, rows: int):
     # a unit is one column tile of the head dim and a group of heads
     group = next(h for h in range(1, heads + 1) if cols * -(-heads // h) <= n_grid)
     groups = -(-heads // group)
-    units = cols * groups
-    n = min(units, n_grid)
-    per = [units // n + (1 if i < units % n else 0) for i in range(n)]
-    cores = place.cores(n)
+    # The group size makes each unit fit on a separate core.
+    cores = place.cores(cols * groups)
     where = core_set(cores)
-    ct = [0, 1, batch, heads, cols, group, groups] + accessor_args(x, out)
+    inputs = [x, out] if gate is None else [x, out, gate]
+    ct = [batch, heads, cols, group, groups] + accessor_args(*inputs)
+    extra = [] if gate is None else [gate.buffer_address()]
     rt = {
-        c: [x.buffer_address(), out.buffer_address(), sum(per[:i]), per[i]]
-        for i, c in enumerate(cores)
+        core: [x.buffer_address(), out.buffer_address(), i, *extra]
+        for i, core in enumerate(cores)
     }
-    cbs = [
-        cb(0, TILE, ttnn.bfloat16, where),
-        cb(1, group, ttnn.bfloat16, where, rows=rows),
-    ]
-    kernels = [
+    fmt = ttnn.bfloat16
+    cbs = [cb(3, batch, fmt, where), cb(0, group, fmt, where, rows=rows)]
+    defines = [("TILE_H", str(rows))]
+    kernels = []
+    if gate is not None:
+        defines.append(("GATE_FIRST", str(gate_first)))
+        cbs.extend(cb(i, group, fmt, where, rows=rows) for i in (1, 2))
+        counts = {
+            c: [min(group, heads - i % groups * group)] for i, c in enumerate(cores)
+        }
+        compute = compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True)
+        kernels.append(
+            kernel("concat_heads_gate.cpp", where, compute, [], counts, defines)
+        )
+    kernels.append(
         kernel(
             "concat_heads_decode.cpp",
             where,
             ttnn.ReaderConfigDescriptor(),
             ct,
             rt,
-            [("TILE_H", str(rows))],
+            defines,
         )
-    ]
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    return ttnn.generic_op([x, out], program)
+    )
+    ttnn.generic_op(
+        inputs, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    )
+    return out

@@ -8,7 +8,6 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "rows.hpp"
-#include "sfpu_rows.hpp"
 
 void kernel_main() {
     const uint32_t count = get_arg_val<uint32_t>(0);
@@ -22,7 +21,7 @@ void kernel_main() {
         copy_init(1);
         copy_tile(1, i, 0);
         sigmoid_tile_init();
-        sigmoid_rows<TILE_H>(0);
+        sigmoid_tile(0);
         reconfig_data_format_srca(0);
         mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(0);
         mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(0, i, 0);
