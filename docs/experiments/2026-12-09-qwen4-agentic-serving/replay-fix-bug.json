@@ -1,0 +1,221 @@
+{
+ "session": "scripts/serve/sessions/pi-fix-bug.jsonl.gz",
+ "requests": [
+  {
+   "prompt": 1350,
+   "output": 70,
+   "captured": 68,
+   "ttft": 0.5447544369962998,
+   "total": 0.9963673049933277,
+   "kept": true,
+   "decode_tps": 172.55963617670088
+  },
+  {
+   "prompt": 1488,
+   "output": 121,
+   "captured": 114,
+   "ttft": 0.3241847130120732,
+   "total": 1.4544747350009857,
+   "kept": true,
+   "decode_tps": 108.70749715665175
+  },
+  {
+   "prompt": 1682,
+   "output": 48,
+   "captured": 40,
+   "ttft": 0.40256237899302505,
+   "total": 0.6964420000003884,
+   "kept": true,
+   "decode_tps": 175.570381095013
+  },
+  {
+   "prompt": 2062,
+   "output": 195,
+   "captured": 256,
+   "ttft": 0.5193474300031085,
+   "total": 2.536647058004746,
+   "kept": true,
+   "decode_tps": 99.14285310481159
+  },
+  {
+   "prompt": 2432,
+   "output": 144,
+   "captured": 127,
+   "ttft": 0.6291808969981503,
+   "total": 2.0566951079963474,
+   "kept": true,
+   "decode_tps": 102.32617192167939
+  },
+  {
+   "prompt": 2939,
+   "output": 52,
+   "captured": 47,
+   "ttft": 0.8431444200105034,
+   "total": 1.2326890360127436,
+   "kept": true,
+   "decode_tps": 141.75615457043378
+  },
+  {
+   "prompt": 3482,
+   "output": 146,
+   "captured": 172,
+   "ttft": 0.8787365989992395,
+   "total": 2.4294483749981737,
+   "kept": true,
+   "decode_tps": 95.30718396384857
+  },
+  {
+   "prompt": 4194,
+   "output": 306,
+   "captured": 224,
+   "ttft": 1.1907977539958665,
+   "total": 4.62625821500842,
+   "kept": true,
+   "decode_tps": 90.337606753601
+  },
+  {
+   "prompt": 4776,
+   "output": 303,
+   "captured": 373,
+   "ttft": 0.656625300005544,
+   "total": 3.8536043259955477,
+   "kept": true,
+   "decode_tps": 96.23584802531313
+  },
+  {
+   "prompt": 5151,
+   "output": 94,
+   "captured": 373,
+   "ttft": 0.42894616500416305,
+   "total": 1.3199232899933122,
+   "kept": true,
+   "decode_tps": 108.03085107553238
+  },
+  {
+   "prompt": 5447,
+   "output": 286,
+   "captured": 273,
+   "ttft": 0.5420818470011,
+   "total": 3.4579317919997266,
+   "kept": true,
+   "decode_tps": 98.74077904319545
+  },
+  {
+   "prompt": 6152,
+   "output": 270,
+   "captured": 1048,
+   "ttft": 0.583063559999573,
+   "total": 3.1184316069993656,
+   "kept": true,
+   "decode_tps": 107.3597761448488
+  },
+  {
+   "prompt": 7534,
+   "output": 187,
+   "captured": 412,
+   "ttft": 1.4031291720020818,
+   "total": 3.3500898749916814,
+   "kept": true,
+   "decode_tps": 97.02275904244489
+  },
+  {
+   "prompt": 7887,
+   "output": 186,
+   "captured": 146,
+   "ttft": 0.44686558000103105,
+   "total": 2.2190487650077557,
+   "kept": true,
+   "decode_tps": 106.17848482342733
+  },
+  {
+   "prompt": 8844,
+   "output": 415,
+   "captured": 487,
+   "ttft": 1.2380631069972878,
+   "total": 5.695274198995321,
+   "kept": true,
+   "decode_tps": 93.50964225229828
+  },
+  {
+   "prompt": 9332,
+   "output": 96,
+   "captured": 362,
+   "ttft": 0.536687850006274,
+   "total": 1.5323603150027338,
+   "kept": true,
+   "decode_tps": 98.37495855824238
+  },
+  {
+   "prompt": 11069,
+   "output": 201,
+   "captured": 557,
+   "ttft": 2.1353743500076234,
+   "total": 4.12607000299613,
+   "kept": true,
+   "decode_tps": 102.02985046083401
+  },
+  {
+   "prompt": 11364,
+   "output": 84,
+   "captured": 209,
+   "ttft": 0.5121100740070688,
+   "total": 1.3015312790084863,
+   "kept": true,
+   "decode_tps": 113.81367408982943
+  },
+  {
+   "prompt": 11554,
+   "output": 97,
+   "captured": 424,
+   "ttft": 0.554776173987193,
+   "total": 1.4511147789889947,
+   "kept": true,
+   "decode_tps": 110.85337790510451
+  },
+  {
+   "prompt": 11836,
+   "output": 110,
+   "captured": 507,
+   "ttft": 0.6578759140102193,
+   "total": 1.6349240170093253,
+   "kept": true,
+   "decode_tps": 115.24448800927316
+  },
+  {
+   "prompt": 11974,
+   "output": 124,
+   "captured": 625,
+   "ttft": 0.3759207799885189,
+   "total": 1.4270372969913296,
+   "kept": true,
+   "decode_tps": 120.53276469710346
+  },
+  {
+   "prompt": 12126,
+   "output": 76,
+   "captured": 159,
+   "ttft": 0.15362180599186104,
+   "total": 0.8212731660023564,
+   "kept": true,
+   "decode_tps": 118.97314563407372
+  },
+  {
+   "prompt": 12257,
+   "output": 75,
+   "captured": 263,
+   "ttft": 0.47618422099913005,
+   "total": 1.180019583000103,
+   "kept": true,
+   "decode_tps": 110.10063328818099
+  },
+  {
+   "prompt": 12371,
+   "output": 115,
+   "captured": 321,
+   "ttft": 0.4362031179916812,
+   "total": 1.5511361399985617,
+   "kept": null,
+   "decode_tps": 105.84660215300244
+  }
+ ]
+}

@@ -18,8 +18,9 @@ the pairs (j, j + 128). The q and k weights and norms take their head dims in th
 Prefill attends with ttnn's chunked SDPA, whose chunks start on the 64-token grid. A pass that
 starts inside a block puts the block's earlier rows before its own, with their K and V from the
 cache, and drops their outputs. A pass also writes the indexer keys of the groups it completes and
-the raw keys of its last, incomplete group; a pass that reaches past `DENSE_TOKENS` attends like the
-decode steps instead, `PREFILL_SPARSE_ROWS` rows at a time.
+the raw keys of its last, incomplete group; a pass that reaches past `DENSE_TOKENS` selects groups
+like the decode steps, `PREFILL_SPARSE_ROWS` rows at a time, and attends through a mask that keeps
+each row's selection (`_sparse_prefill`).
 """
 
 from dataclasses import dataclass

@@ -3,15 +3,16 @@
 Run `pixi install --locked`. Download the original BF16 checkpoint, then start the server, which listens on 127.0.0.1:8000:
 
     pixi run hf download Qwen/Qwen4-35B-A3B --revision e45bb9529f2e6c3f4c2c91984926a3e1619f296d
-    just serve-qwen4      # greedy MTP with 3 drafts, 4 requests at once, model "qwen4"
+    just serve-qwen4 3 1  # one request at a time with a 128K context: for a coding agent
+    just serve-qwen4      # 4 requests at once with a 16K context
     just serve-qwen4 1 8  # 1 draft, 8 requests at once
     just serve-qwen4 0    # target only, any sampling option
 
-The recipe serves up to `seqs` requests at once (4 by default) with a 16K context. A step holds at most 16 rows, so `seqs` times drafts plus one must not exceed 16. Pass `--max-model-len` to change it. With MTP, the server accepts greedy requests and sampled ones with top-k up to 64 (the checkpoint's defaults are temperature 1, top-k 20 and top-p 0.95), without logprobs, penalties or structured output. With 0 drafts, the backend samples every token from the model's logits, so sampling, logprobs and structured output work. The first start packs the weights into `cache/qwen4/`, which takes a few minutes. Later starts load the cache in about 15 s.
+The recipe arguments are the MTP drafts (3 by default) and the requests served at once (`seqs`, 4 by default). One request gets a 128K context, more get 16K each; pass `--max-model-len` to change it. A step holds at most 16 rows, so `seqs` times drafts plus one must not exceed 16. The server parses Qwen4's tool calls and reasoning, so agents such as Pi work against it. With MTP, the server accepts greedy requests and sampled ones with top-k up to 64 (the checkpoint's defaults are temperature 1, top-k 20 and top-p 0.95), without logprobs, penalties or structured output. With 0 drafts, the backend samples every token from the model's logits, so sampling, logprobs and structured output work. The first start packs the weights into `cache/qwen4/`, which takes a few minutes. Later starts take about a minute.
 
-    # from a vllm-tenstorrent checkout beside tt-models
-    pixi run python ../vllm-tenstorrent/scripts/bench_agentic.py --label qwen4 \
-        --model qwen4 --tokenizer Qwen/Qwen4-35B-A3B --trust-remote-code
+To measure an agent workload, replay a captured Pi session; each request continues the conversation the server holds, as the agent's would:
+
+    pixi run python scripts/serve/replay.py scripts/serve/sessions/pi-fix-bug.jsonl.gz
 
 ## Architecture
 
@@ -25,29 +26,30 @@ The GDN cache keeps the recurrent state before the last step and what each of it
 
 ### MTP
 
-The MTP layer drafts the token after the next from the target's residual streams and the next token, then chains further drafts from its own streams. A step verifies the last token and its drafts as rows and commits the rows up to the first rejected draft. Prompt chunks also run the MTP layer, so its KV cache covers the prompt. The target head returns each row's 64 largest logits. A greedy request accepts the drafts that are the argmax. A sampled request accepts draft d with probability p(d) and draws a rejected position from p without d, so speculation does not change the sampling distribution (`sampling.py`). Steps of different widths round differently, so greedy text can differ from target-only decoding at near-ties. Accuracy is the same at every width ([record](experiments/2026-12-08-qwen4-consolidation.md)).
+The MTP layer drafts the token after the next from the target's residual streams and the next token, then chains further drafts from its own streams. A step verifies the last token and its drafts as rows and commits the rows up to the first rejected draft. Prompt chunks also run the MTP layer, so its KV cache covers the prompt. The target head returns each row's 64 largest logits. A greedy request drafts the drafter's argmax and accepts the drafts that are the target's argmax. A sampled request draws each draft from the drafter's top-64 distribution q, accepts it with probability min(1, p/q) and draws a rejected position from the residual max(0, p - q), so speculation does not change the sampling distribution (`sampling.py`). Steps of different widths round differently, so greedy text can differ from target-only decoding at near-ties. Accuracy is the same at every width ([record](experiments/2026-12-08-qwen4-consolidation.md)).
 
 ### Sequence state and prefix reuse
 
 Each lane holds one request's GDN states and PLE history, 56 MB per chip. The attention caches are vLLM's paged KV blocks, so vLLM's prefix cache tells the model how many tokens of a request are already computed. Running requests keep lanes 0 to n - 1, because a step costs as much as its highest lane. A new request takes the lane whose sequence it continues, as the next turn of a conversation does. Otherwise the model restores the longest snapshot that the request starts with, or starts over.
 
-The prefix cache holds whole blocks of 64 tokens, so each lane also keeps its state at the last block boundary it crossed. The model also saves snapshots before the last token of the two latest prompts and at prompt positions 1024, 2048, 4096 and so on, so conversations that share a system prompt reuse most of it. `snapshots` in `additional_config.tenstorrent` caps the general snapshots (2 by default), and the model keeps fewer when DRAM runs short ([record](experiments/2026-12-08-qwen4-batched-decode.md)).
+The prefix cache holds whole blocks of 64 tokens, so each lane also keeps its state at the last block boundary it crossed. The model also saves snapshots before the last token of the four latest prompts and at prompt positions 1024, 2048, 4096 and so on, so a conversation whose history changes, or that shares a system prompt with another, reuses most of it. Snapshots take the device slots that DRAM leaves (`snapshots` in `additional_config.tenstorrent`, 2 by default), then host memory (`host_snapshots`, 8 by default). A host snapshot costs about 50 ms to save and 9 ms to restore ([record](experiments/2026-12-09-qwen4-agentic-serving.md)).
 
 ### Attention
 
-QSA selects 2048 tokens in blocks of four from longer contexts. The device attends to every token instead, which is exact up to 2051 tokens. At 6K tokens, the BF16 reference with dense attention stays at 0.012 nats mean KL from QSA, well below the quantization error ([record](experiments/2026-12-08-qwen4-consolidation.md)).
+QSA keeps the top 2048 tokens of a context in groups of four. Up to 2051 tokens attention is dense. Past that, a decode step scores the groups up to the context with a fused program (`ops/qsa.py`), selects each row's top 512 groups, gathers their K and V, and attends to those. A prefill pass scores and selects the same way, then runs an SDPA over the pass's keys with a mask that keeps each row's selection. The key width is padded to about 20 sizes, which the server compiles at startup.
 
 ### Precision
 
-Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weights are BFP8. The KV cache is BF16, and the GDN states are FP32. The MTP draft head uses a BFP4 copy of the first 65,536 rows of the LM head.
+Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weights are BFP8. The KV cache is BFP8 (`kv_dtype`), the QSA indexer keys BF16, and the GDN states FP32. The MTP draft head uses a BFP4 copy of the first 65,536 rows of the LM head.
 
 ## Limits
 
+- One request decodes at about 100 tok/s in coding-agent sessions: a step keeps about 3 of 4 tokens and takes 29 to 32 ms from 4K to 40K tokens of context ([record](experiments/2026-12-09-qwen4-agentic-serving.md)).
 - Routed experts read their weights at the DRAM limit, so busy lanes share about 250 tok/s at most ([record](experiments/2026-12-08-qwen4-batched-decode.md)).
 - Prefill passes run one lane at a time and stall the other lanes' decode.
-- Prompts prefill in passes of up to 1024 rows at about 1,650 tok/s, so a cold 9K-token prompt takes about 3.8 s ([record](experiments/2026-12-08-qwen4-prefill-passes.md)).
-- Contexts past 2K tokens use dense attention, not QSA.
-- The KV cache holds about 27K tokens for all lanes together with four lanes and the default snapshots.
+- Prefill slows with context: 2048 tokens take 1.3 s at the start, 5.0 s at 32K and 11.5 s at 94K, so a cold 110K-token prompt takes about 6.5 minutes.
+- The KV cache holds about 134K tokens with one lane and about 48K tokens for all lanes together with four.
+- 256K tokens do not fit in the N300d's DRAM.
 - MTP serves only requests with top-k up to 64.
 
-Measurements: [consolidation record](experiments/2026-12-08-qwen4-consolidation.md).
+Measurements: [agentic serving record](experiments/2026-12-09-qwen4-agentic-serving.md), [consolidation record](experiments/2026-12-08-qwen4-consolidation.md).
