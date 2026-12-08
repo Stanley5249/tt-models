@@ -76,9 +76,10 @@ class Qwen4Config(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    # Most sequence states kept on the device for prefix reuse, 56 MB per chip each. The model
-    # keeps fewer if the DRAM left after the weights, lanes and a minimal KV cache does not hold them.
-    snapshots: int = Field(default=4, ge=0)
+    # Most sequence states kept on the device for prefix reuse, 56 MB per chip each, besides one
+    # per lane at its last block boundary. The model keeps fewer if the DRAM left after the
+    # weights, lanes and a minimal KV cache does not hold them.
+    snapshots: int = Field(default=2, ge=0)
     # Log every step's lanes, tokens and time.
     timing: bool = False
 
@@ -104,6 +105,10 @@ class Qwen4:
         self.depth = depth  # drafts per step, 0 without MTP
         self.max_model_len = max_model_len
         self.saved: list[_Saved] = []
+        # Each lane's state at the last block boundary it crossed, in snapshot slot `lane`: vLLM's
+        # prefix cache holds whole blocks, so the next turn of a conversation starts there.
+        self.marks: dict[int, Snapshot] = {}
+        self.mark_slots = 0  # the snapshot slots of the marks, the others hold `saved`
         self.lane_of: dict[int, int] = {}  # vLLM slot -> lane
 
     # -- setup ---------------------------------------------------------------
@@ -187,7 +192,8 @@ class Qwen4:
         lanes = len(m.lanes)
         tokens = max(self.max_model_len, lanes * KV_TOKENS_PER_LANE)
         kv_min = -(-tokens // BLOCK_SIZE) * m.kv_bytes_per_block()
-        m.allocate_snapshots(self.settings.snapshots, SPARE_DRAM + kv_min)
+        m.allocate_snapshots(lanes + self.settings.snapshots, SPARE_DRAM + kv_min)
+        self.mark_slots = min(lanes, len(m.saved))
         free = m._dram_free() - SPARE_DRAM  # noqa: SLF001 - one free-memory probe
         logger.info(
             f"Qwen4 N300: {len(m.saved)} snapshot buffers, {free / 2**20:.0f} MiB for KV"
@@ -219,10 +225,11 @@ class Qwen4:
         n = s.position
         if n <= limit and tokens[:n] == s.tokens:
             return
-        for saved in sorted(self.saved, key=lambda x: x.length, reverse=True):
-            n = saved.length
-            if n <= limit and tokens[:n] == saved.snap.tokens:
-                m.restore(saved.snap, lane)
+        snaps = [x.snap for x in self.saved] + list(self.marks.values())
+        for snap in sorted(snaps, key=lambda x: len(x.tokens), reverse=True):
+            n = len(snap.tokens)
+            if n <= limit and tokens[:n] == snap.tokens:
+                m.restore(snap, lane)
                 return
         m.reset(lane)
 
@@ -238,14 +245,16 @@ class Qwen4:
         ends = [s for s in live if s.end]
         if end and len(ends) >= PROMPT_ENDS:
             live.remove(ends[0])
-        elif len(live) == len(m.saved):
+        elif len(live) == len(m.saved) - self.mark_slots:
             # Full: drop the oldest prompt end, or the deepest snapshot.
             if not ends and not end:
                 return
             live.remove(ends[0] if ends else max(live, key=lambda s: s.length))
-        if len(live) == len(m.saved):
+        if len(live) == len(m.saved) - self.mark_slots:
             return
-        slot = min(set(range(len(m.saved))) - {s.snap.slot for s in live})
+        slot = min(
+            set(range(self.mark_slots, len(m.saved))) - {s.snap.slot for s in live}
+        )
         live.append(_Saved(m.snapshot(slot, lane), end))
 
     def _prefill(self, lane: int, tokens: list[int], stop: int, depth: int):
@@ -260,20 +269,54 @@ class Qwen4:
                 self._save(lane, end=False)
         return out
 
-    def _assign(self, slots: list[int]) -> dict[int, int]:
-        """Give the batch's n slots lanes 0 .. n - 1: a slot keeps its lane below n, a higher lane
-        moves to a free one, and a new slot takes a free one."""
-        n = len(set(slots))
-        lane_of = {s: b for s, b in self.lane_of.items() if s in slots}
+    def _assign(self, rows: dict[int, tuple[list[int], int]]) -> dict[int, int]:
+        """Give the batch's n slots lanes 0 .. n - 1. rows: per slot its tokens and how many of
+        them vLLM has computed. A slot keeps its lane; a new one takes the free lane whose sequence
+        it continues, as the next turn of a conversation does, or else a free one. Lanes from n
+        on move down."""
+        m = self.model
+        n = len(rows)
+        lane_of = {s: b for s, b in self.lane_of.items() if s in rows}
+        for s in sorted(rows.keys() - lane_of.keys()):
+            free = [b for b in range(len(m.lanes)) if b not in lane_of.values()]
+            best = max(free, key=lambda b: self._held(b, *rows[s]))
+            if self._held(best, *rows[s]):
+                lane_of[s] = best
         free = sorted(set(range(n)) - set(lane_of.values()))
+        for s in sorted(rows.keys() - lane_of.keys()):
+            lane_of[s] = free.pop(0)
         for s, b in sorted(lane_of.items(), key=lambda x: -x[1]):
             if b >= n:
                 lane_of[s] = free.pop(0)
-                self.model.move(b, lane_of[s])
-        for s in sorted(set(slots) - lane_of.keys()):
-            lane_of[s] = free.pop(0)
+                m.move(b, lane_of[s])
         self.lane_of = lane_of
         return lane_of
+
+    def _held(self, lane: int, tokens: list[int], computed: int) -> int:
+        """The tokens of a request that a lane holds: all of its sequence, if the request starts
+        with it and vLLM has computed that far, else none."""
+        best = 0
+        mark = self.marks.get(lane)
+        for t in [self.model.lanes[lane].tokens] + ([mark.tokens] if mark else []):
+            if best < len(t) <= computed and tokens[: len(t)] == t:
+                best = len(t)
+        return best
+
+    def _run(self, step: dict[int, Entry], depth: int = 0) -> dict:
+        """`Qwen4TT.run`, then mark the lanes that crossed a block boundary (see `marks`)."""
+        m = self.model
+        before = {b: m.lanes[b].position for b in step}
+        out = m.run(step, depth)
+        for b, first in before.items():
+            s = m.lanes[b]
+            end = s.position // BLOCK_SIZE * BLOCK_SIZE
+            # the step's rows are not folded in yet: dropping some gives the state at `end`
+            if first < end and b < self.mark_slots:
+                snap = m.snapshot(b, b)
+                cut = s.position - end
+                snap.tokens, snap.keep = snap.tokens[:end], snap.keep - cut
+                self.marks[b] = snap
+        return out
 
     def _log(self, batch: Batch, t0: float) -> None:
         if self.settings.timing:
@@ -291,7 +334,15 @@ class Qwen4:
         """Bring every row's lane to the start of the row's last tokens, and return the entries
         of the first step and the rest of each prompt row: {lane: (row, tokens, stop, sample)}."""
         m = self.model
-        lane_of = self._assign([int(b) for b in batch.slots])
+        lane_of = self._assign(
+            {
+                int(batch.slots[i]): (
+                    batch.tokens[i][: int(batch.ends[i])].tolist(),
+                    int(batch.starts[i]),
+                )
+                for i in range(batch.num_rows)
+            }
+        )
         width = max(m.widths(max(lane_of.values())))
         entries: dict[int, Entry] = {}
         prompts = {}
@@ -349,7 +400,7 @@ class Qwen4:
                 break
             # a lane that chunks to the end of a known prompt keeps the last row's token for the
             # next chunk, so only sampled rows draft
-            out = m.run(step, depth)
+            out = self._run(step, depth)
             results.update(out)
             for lane in list(prompts):
                 if m.lanes[lane].position >= prompts[lane][2]:
@@ -376,7 +427,7 @@ class Qwen4:
                 if end == stop:
                     ends.append(lane)
                     del prompts[lane]
-            m.run(step)
+            self._run(step)
             for lane in ends:
                 if lane in sampled:
                     last[lane] = m.logits(lane)[-1:]
