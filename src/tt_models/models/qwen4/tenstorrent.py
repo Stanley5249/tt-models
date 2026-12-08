@@ -9,8 +9,8 @@ highest moves down.
 
 vLLM's prefix cache hands a request the blocks of a cached prefix of its tokens, but the GDN and
 PLE states of that prefix are not in blocks. The model keeps snapshots of lane states at block
-boundaries: before the last token of the two latest prompts, rounded down to a block, and at
-positions 1024, 2048, 4096, ... of a prompt. A request whose prefix hit covers a snapshot restores
+boundaries: before the last token of the four latest prompts, rounded down to a block, and at
+positions 1024, 2048, 4096, ... of a prompt, in free device slots or else in host memory. A request whose prefix hit covers a snapshot restores
 it and computes from there; otherwise it computes the whole prompt again, which rewrites the
 cached blocks with the same values.
 
@@ -57,7 +57,7 @@ TRACE_REGION_BYTES = 160_000_000
 # one lane captures 4 of the 6 target configs of four lanes; the rest goes to a 128K KV cache
 ONE_LANE_TRACE_BYTES = 80_000_000
 FIRST_SNAPSHOT = 1024  # then every power of two
-PROMPT_ENDS = 2  # prompt-end snapshots kept
+PROMPT_ENDS = 4  # prompt-end snapshots kept
 BLOCK_SIZE = 64
 MAX_STEP_ROWS = 16  # rows of a step: the hyper-connection reducer's L1 limits it
 # A prompt's last tokens that run in steps, beyond which a prefill pass runs the rest first. A pass
@@ -86,6 +86,9 @@ class Qwen4Config(BaseModel):
     # per lane at its last block boundary. The model keeps fewer if the DRAM left after the
     # weights, lanes and a minimal KV cache does not hold them.
     snapshots: int = Field(default=2, ge=0)
+    # Most sequence states kept in host memory besides those, 112 MB each. Saving one takes about
+    # 50 ms and restoring one 9 ms, which beats computing a long prompt again.
+    host_snapshots: int = Field(default=8, ge=0)
     # The paged KV caches' data type: "bf16", "bfp8", "bfp4", or the K and V types as "bfp8/bfp4".
     # BFP8 matches BF16's accuracy at half the memory; BFP4 V costs about 30% more KL, BFP4 K more.
     kv_dtype: str = Field(
@@ -265,7 +268,9 @@ class Qwen4:
 
     def _save(self, lane: int, end: bool) -> None:
         m = self.model
-        if len(m.saved) <= self.mark_slots:  # every slot holds a lane's mark
+        # the device slots that no mark holds, then host memory
+        capacity = len(m.saved) - self.mark_slots + self.settings.host_snapshots
+        if capacity <= 0:
             return
         length = m.lanes[lane].position
         tokens = m.lanes[lane].tokens
@@ -275,16 +280,15 @@ class Qwen4:
         ends = [s for s in live if s.end]
         if end and len(ends) >= PROMPT_ENDS:
             live.remove(ends[0])
-        elif len(live) == len(m.saved) - self.mark_slots:
+        elif len(live) == capacity:
             # Full: drop the oldest prompt end, or the deepest snapshot.
             if not ends and not end:
                 return
             live.remove(ends[0] if ends else max(live, key=lambda s: s.length))
-        if len(live) == len(m.saved) - self.mark_slots:
+        if len(live) == capacity:
             return
-        slot = min(
-            set(range(self.mark_slots, len(m.saved))) - {s.snap.slot for s in live}
-        )
+        free = set(range(self.mark_slots, len(m.saved))) - {s.snap.slot for s in live}
+        slot = min(free) if free else None
         live.append(_Saved(m.snapshot(slot, lane), end))
 
     def _prefill(self, lane: int, tokens: list[int], stop: int, depth: int):

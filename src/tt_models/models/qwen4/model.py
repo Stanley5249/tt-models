@@ -165,13 +165,14 @@ class Step:
 
 @dataclass
 class Snapshot:
-    """A sequence state saved on the device: see `Qwen4TT.snapshot`."""
+    """A sequence state saved in a device slot or in host memory: see `Qwen4TT.snapshot`."""
 
-    slot: int
+    slot: int | None  # None: in `host`
     tokens: list[int]
     keep: int
     last_rows: int
     ple_where: int
+    host: list[ttnn.Tensor] | None = None
 
 
 @dataclass
@@ -637,17 +638,29 @@ class Qwen4TT:
                 return
             self.saved.append(buffers)
 
-    def snapshot(self, slot: int, lane: int = 0) -> Snapshot:
-        """Copy the sequence state of a lane into the buffers of `slot`."""
-        for src, dst in zip(self._recurrent(lane), self.saved[slot], strict=True):
-            ttnn.copy(src, dst)
+    def snapshot(self, slot: int | None, lane: int = 0) -> Snapshot:
+        """Copy the sequence state of a lane into the buffers of `slot`, or into host memory if
+        `slot` is None."""
+        host = None
+        if slot is None:
+            host = [ttnn.from_device(t) for t in self._recurrent(lane)]
+        else:
+            for src, dst in zip(self._recurrent(lane), self.saved[slot], strict=True):
+                ttnn.copy(src, dst)
         s = self.lanes[lane]
-        return Snapshot(slot, list(s.tokens), s.keep, s.last_rows, s.ple_where)
+        return Snapshot(slot, list(s.tokens), s.keep, s.last_rows, s.ple_where, host)
 
     def restore(self, snap: Snapshot, lane: int = 0):
         """Continue the sequence of `snap` in a lane, whose attention caches must hold its tokens."""
-        for src, dst in zip(self.saved[snap.slot], self._recurrent(lane), strict=True):
-            ttnn.copy(src, dst)
+        if snap.host is not None:
+            for src, dst in zip(snap.host, self._recurrent(lane), strict=True):
+                ttnn.copy_host_to_device_tensor(src, dst)
+        else:
+            assert snap.slot is not None
+            for src, dst in zip(
+                self.saved[snap.slot], self._recurrent(lane), strict=True
+            ):
+                ttnn.copy(src, dst)
         s = self.lanes[lane]
         s.tokens = list(snap.tokens)
         s.keep, s.last_rows, s.ple_where = snap.keep, snap.last_rows, snap.ple_where
