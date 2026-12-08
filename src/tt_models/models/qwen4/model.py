@@ -65,8 +65,9 @@ def step_rows(tokens: int) -> int:
     return next(r for r in STEP_ROWS if r >= tokens)
 
 
-# DRAM per chip that snapshot buffers leave for the step inputs and the graphs' intermediates
-SPARE_DRAM = 200 * 2**20
+# DRAM per chip that snapshot buffers leave for the step inputs, the graphs' intermediates and
+# a prefill pass (up to 121 MiB at 1024 rows), with room for fragmentation
+SPARE_DRAM = 350 * 2**20
 # the rows of a prefill pass, padded to the next of these
 PREFILL_ROWS = (128, 256, 512, 1024)
 PREFILL_MIN = 32  # rows below which decode steps beat a prefill pass
@@ -910,6 +911,17 @@ class Qwen4TT:
             first.deallocate(True)
             capture(("chain",), run)
         self.reset()
+
+    def compile_prefill(self):
+        """Run a prefill pass of every size once, so that a request does not wait for the programs.
+        A pass's attention grid holds T rows plus up to 63 earlier ones, in three sizes."""
+        for rows in PREFILL_ROWS:
+            for lead in (0, TILE // 2, TILE + TILE // 2):
+                self.reset()
+                self.position = lead
+                self.prefill_pass([0] * rows, [0] * rows if self.drafter else None)
+        self.reset()
+        ttnn.synchronize_device(self.mesh)
 
     def _dram_free(self) -> int:
         view = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)

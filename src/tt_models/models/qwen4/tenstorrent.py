@@ -138,6 +138,7 @@ class Qwen4:
 
     def warmup(self) -> None:
         t0 = time.perf_counter()
+        self.model.compile_prefill()
         self.model.prepare(
             depth=self.depth,
             write_logits=not self.depth,
