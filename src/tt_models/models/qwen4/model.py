@@ -302,7 +302,8 @@ class Qwen4TT:
             self.draft_head, self.draft_head_weight = head(
                 ttnn.bfloat4_b, "lm_head_bfp4"
             )
-        self.embeddings = weights.tensor(PREFIX + "embed_tokens.weight")  # host, mapped
+        # host RAM: a mapped table would fault on the first use of a token
+        self.embeddings = weights.tensor(PREFIX + "embed_tokens.weight").clone()
         self.rope_tables = [
             self._replicated(t.reshape(1, 1, max_seq_len, -1), ttnn.ROW_MAJOR_LAYOUT)
             for t in rope_tables(cfg, max_seq_len)
@@ -311,6 +312,7 @@ class Qwen4TT:
         self.logits = {}  # buffers by rows
         self.traces = {}  # by graph: (trace id, outputs)
         self.keep_hosts = {}  # host values of `Step.ple_keep`
+        self.buffers = {}  # see `_buffer`
         self.steps: dict[int, Step] = {}
         self.draft_steps: dict[tuple[int, int], Step] = {}
         blocks = -(-max_seq_len // block_size)
@@ -400,50 +402,71 @@ class Qwen4TT:
         history = torch.tensor((history + list(before))[-2:])[None]
         return self.ple_table.lookup(torch.tensor(tokens)[None], history)[0]
 
-    def load_step(
-        self,
-        step: Step,
-        tokens: list[int],
-        first: int,
-        target: bool = True,
-        ple: torch.Tensor | None = None,
-    ):
-        """Write the inputs of `tokens` at positions first, first + 1, ... into `step`: a target
-        step, or a drafter step. ple: the n-gram rows, if known already."""
-        rows = step.rows
-        assert len(tokens) == rows
-        pos = list(range(first, first + rows))
+    def _buffer(self, name: str, shape: tuple[int, ...]) -> torch.Tensor:
+        """A reused BF16 host buffer: fresh allocations of this size cost page faults."""
+        key = (name, shape)
+        if key not in self.buffers:
+            self.buffers[key] = torch.zeros(shape, dtype=torch.bfloat16)
+        return self.buffers[key]
+
+    def _ints(self, t, values, dtype=ttnn.int32):
+        value = torch.tensor(values, dtype=torch.int32).reshape(tuple(t.shape))
+        self._write(t, value, dtype)
+
+    def load_positions(self, step: Step, first: int):
+        """Write the positions first, first + 1, ... of the step's tokens. They do not depend on
+        the tokens, so the host writes them while the graph before the step runs."""
+        pos = list(range(first, first + step.rows))
         assert pos[-1] < self.max_seq_len
-        emb = self.embeddings[torch.tensor(tokens)].float()  # [R, H]
-
-        def ints(t, values, dtype=ttnn.int32):
-            value = torch.tensor(values, dtype=torch.int32).reshape(tuple(t.shape))
-            self._write(t, value, dtype)
-
-        ints(step.cur_pos, pos)
-        ints(step.rope[2], pos, ttnn.uint32)
+        self._ints(step.cur_pos, pos)
+        self._ints(step.rope[2], pos, ttnn.uint32)
         if not step.loaded:  # one sequence: the page tables stay
-            ints(step.page_table, [list(range(self.table_width))] * rows)
+            self._ints(step.page_table, [list(range(self.table_width))] * step.rows)
             step.loaded = True
         for r, t in enumerate(step.update_pos or []):
-            ints(t, [p if r == q else -1 for q, p in enumerate(pos)])
-        if not target:
-            embed = torch.zeros(1, 1, TILE, self.hidden)
-            embed[0, 0, :rows] = emb
-            self._write(step.embed, embed, layout=ttnn.TILE_LAYOUT)
-            return
-        self._write(step.x, to_row_tiles(emb.repeat(1, self.streams)))
+            self._ints(t, [p if r == q else -1 for q, p in enumerate(pos)])
+
+    def load_state(self, step: Step):
+        """Write how much of the last target step continues, after `accept`."""
         meta = torch.zeros(1, 1, 1, 8, dtype=torch.int32)
         meta[..., 0], meta[..., 1] = self.keep, max(self.last_rows, 1)
         self._write(step.meta, meta, ttnn.uint32)
-        e = torch.zeros(1, 1, TILE, self.cfg.ple_embed_dim or 0)
-        e[0, 0, :rows] = self.ple_rows(tokens) if ple is None else ple
-        self._write(step.ple, e, layout=ttnn.TILE_LAYOUT)
         if self.keep not in self.keep_hosts:
             block = next(layer.ple for layer in self.layers if layer.ple is not None)
             value = block.keep_host(self.keep)
             self.keep_hosts[self.keep] = self._host(value, layout=ttnn.TILE_LAYOUT)
         ttnn.copy_host_to_device_tensor(self.keep_hosts[self.keep], step.ple_keep)
+
+    def load_tokens(
+        self,
+        step: Step,
+        tokens: list[int],
+        target: bool = True,
+        ple: torch.Tensor | None = None,
+    ):
+        """Write the inputs of `tokens` into `step`: a target step, or a drafter step.
+        ple: the n-gram rows, if known already."""
+        rows = step.rows
+        assert len(tokens) == rows
+        emb = self.embeddings[torch.tensor(tokens)]  # [R, H]
+        if not target:
+            embed = self._buffer("embed", (1, 1, TILE, self.hidden))
+            embed[0, 0, :rows] = emb
+            self._write(step.embed, embed, layout=ttnn.TILE_LAYOUT)
+            return
+        self._write(step.x, to_row_tiles(emb.repeat(1, self.streams)))
+        e = self._buffer(f"ple{rows}", (1, 1, TILE, self.cfg.ple_embed_dim or 0))
+        e[0, 0, :rows] = self.ple_rows(tokens) if ple is None else ple
+        self._write(step.ple, e, layout=ttnn.TILE_LAYOUT)
+
+    def load_step(
+        self, step: Step, tokens: list[int], first: int, target: bool = True
+    ):
+        """Write all the inputs of `tokens` at positions first, first + 1, ... into `step`."""
+        self.load_positions(step, first)
+        if target:
+            self.load_state(step)
+        self.load_tokens(step, tokens, target)
 
     def forward(self, step: Step, logits: bool = False):
         """The target's device graph of a step. Returns (the residual streams before the final mix,
@@ -548,22 +571,11 @@ class Qwen4TT:
             capture(("draft", r, k), run)
         self.reset()
 
-    def run_target(self, tokens: list[int], first: int, ple=None):
-        """Start a target step: returns its (streams, best pairs)."""
-        step = self.steps[len(tokens)]
-        self.load_step(step, tokens, first, ple=ple)
-        trace, out = self.traces["target", len(tokens)]
+    def launch(self, key) -> ttnn.Tensor:
+        """Start the trace of a graph of `prepare`: returns its output."""
+        trace, out = self.traces[key]
         ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
         return out
-
-    def run_draft(self, rows: int, tokens: list[int], first: int):
-        """Start the drafter on its rows `tokens` of the last target step of `rows` rows: returns
-        its best pairs, whose last row is the draft."""
-        key = (rows, len(tokens))
-        self.load_step(self.draft_steps[key], tokens, first, target=False)
-        trace, best = self.traces[("draft", *key)]
-        ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
-        return best
 
     # -- generation ----------------------------------------------------------
 
@@ -589,33 +601,54 @@ class Qwen4TT:
         while start < len(prompt):
             size = next(r for r in STEP_ROWS[::-1] if r <= len(prompt) - start)
             chunk = prompt[start : start + size]
-            _, best = self.run_target(chunk, start)
+            self.load_step(self.steps[size], chunk, start)
+            _, best = self.launch(("target", size))
             last = self.greedy(best, size)[-1]
             self.accept(chunk, size)
             if mtp:
                 nxt = prompt[start + 1 : start + size + 1]
                 nxt += [last] * (size - len(nxt))
-                draft = self.greedy(self.run_draft(size, nxt, start), size)[-1]
+                self.load_step(self.draft_steps[size, size], nxt, start, False)
+                best = self.launch(("draft", size, size))
+                draft = self.greedy(best, size)[-1]
             start += size
         token = last
         out.append(token)
         steps = 0
+        rows = [token] if draft is None else [token, draft]
+        step = self.steps[len(rows)]
+        self.load_positions(step, self.position)
+        self.load_state(step)
         ple = None
         t0 = time.perf_counter()
+        # The host writes every input that does not wait for a token while the graph before runs.
         while len(out) < count:
-            rows = [token] if draft is None else [token, draft]
             first = self.position
-            _, best = self.run_target(rows, first, ple)
+            self.load_tokens(step, rows, ple=ple)
+            _, best = self.launch(("target", len(rows)))
             steps += 1
+            if mtp:
+                for k in range(1, len(rows) + 1):
+                    self.load_positions(self.draft_steps[len(rows), k], first)
             got = self.greedy(best, len(rows))
-            keep = 2 if draft is not None and got[0] == draft else 1
+            keep = 2 if len(rows) == 2 and got[0] == rows[1] else 1
             self.accept(rows, keep)
             out += got[:keep]  # with a right draft, got[0] is the draft
             token = out[-1]
             ple = None
             if mtp:
-                best = self.run_draft(len(rows), rows[1:keep] + [token], first)
+                key = (len(rows), keep)
+                self.load_tokens(
+                    self.draft_steps[key], rows[1:keep] + [token], target=False
+                )
+                best = self.launch(("draft", *key))
+            step = self.steps[2 if mtp else 1]
+            self.load_positions(step, self.position)
+            self.load_state(step)
+            rows = [token]
+            if mtp:
                 head = self.ple_rows([token])  # while the drafter runs
                 draft = self.greedy(best, keep)[-1]
+                rows = [token, draft]
                 ple = torch.cat([head, self.ple_rows([draft], (token,))])
         return out[:count], steps, time.perf_counter() - t0
