@@ -1,0 +1,150 @@
+{
+  "hyper": [
+    {
+      "prompt": "Write a short Python function that checks whether a number is prime.",
+      "depth": 0,
+      "vs_serial": 128,
+      "first_diff": 44,
+      "rate": 69.86181219677633,
+      "steps": 127
+    },
+    {
+      "prompt": "Write a short Python function that checks whether a number is prime.",
+      "depth": 1,
+      "vs_serial": 18,
+      "first_diff": 18,
+      "rate": 113.55931806917465,
+      "steps": 66
+    },
+    {
+      "prompt": "Write a short Python function that checks whether a number is prime.",
+      "depth": 3,
+      "vs_serial": 38,
+      "first_diff": 38,
+      "rate": 127.11404048895827,
+      "steps": 44
+    },
+    {
+      "prompt": "The history of the printing press begins in",
+      "depth": 0,
+      "vs_serial": 128,
+      "first_diff": 3,
+      "rate": 70.51187227542185,
+      "steps": 127
+    },
+    {
+      "prompt": "The history of the printing press begins in",
+      "depth": 1,
+      "vs_serial": 30,
+      "first_diff": 3,
+      "rate": 107.47767558142037,
+      "steps": 70
+    },
+    {
+      "prompt": "The history of the printing press begins in",
+      "depth": 3,
+      "vs_serial": 23,
+      "first_diff": 3,
+      "rate": 106.51899602172675,
+      "steps": 53
+    },
+    {
+      "prompt": "What is the capital of France? Answer in three words.",
+      "depth": 0,
+      "vs_serial": 128,
+      "first_diff": 43,
+      "rate": 70.74868393719126,
+      "steps": 127
+    },
+    {
+      "prompt": "What is the capital of France? Answer in three words.",
+      "depth": 1,
+      "vs_serial": 43,
+      "first_diff": 48,
+      "rate": 105.27955593780862,
+      "steps": 71
+    },
+    {
+      "prompt": "What is the capital of France? Answer in three words.",
+      "depth": 3,
+      "vs_serial": 31,
+      "first_diff": 31,
+      "rate": 91.09605450807916,
+      "steps": 62
+    }
+  ],
+  "ordered": [
+    {
+      "prompt": "Write a short Python function that checks whether a number is prime.",
+      "depth": 0,
+      "vs_serial": 128,
+      "first_diff": 44,
+      "rate": 67.64138253967775,
+      "steps": 127
+    },
+    {
+      "prompt": "Write a short Python function that checks whether a number is prime.",
+      "depth": 1,
+      "vs_serial": 128,
+      "first_diff": 44,
+      "rate": 103.83796304643612,
+      "steps": 67
+    },
+    {
+      "prompt": "Write a short Python function that checks whether a number is prime.",
+      "depth": 3,
+      "vs_serial": 128,
+      "first_diff": 44,
+      "rate": 129.96953057759828,
+      "steps": 39
+    },
+    {
+      "prompt": "The history of the printing press begins in",
+      "depth": 0,
+      "vs_serial": 128,
+      "first_diff": 3,
+      "rate": 67.3544582909639,
+      "steps": 127
+    },
+    {
+      "prompt": "The history of the printing press begins in",
+      "depth": 1,
+      "vs_serial": 128,
+      "first_diff": 3,
+      "rate": 98.03167018357757,
+      "steps": 71
+    },
+    {
+      "prompt": "The history of the printing press begins in",
+      "depth": 3,
+      "vs_serial": 128,
+      "first_diff": 3,
+      "rate": 110.85924259777195,
+      "steps": 46
+    },
+    {
+      "prompt": "What is the capital of France? Answer in three words.",
+      "depth": 0,
+      "vs_serial": 128,
+      "first_diff": 31,
+      "rate": 67.23240964146576,
+      "steps": 127
+    },
+    {
+      "prompt": "What is the capital of France? Answer in three words.",
+      "depth": 1,
+      "vs_serial": 128,
+      "first_diff": 31,
+      "rate": 93.88850476601813,
+      "steps": 73
+    },
+    {
+      "prompt": "What is the capital of France? Answer in three words.",
+      "depth": 3,
+      "vs_serial": 128,
+      "first_diff": 31,
+      "rate": 104.79917118187916,
+      "steps": 48
+    }
+  ]
+}
