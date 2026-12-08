@@ -11,6 +11,10 @@ The MTP layer (`Drafter`) drafts the token after the next from the target's resi
 next token, and further tokens from its own residual streams and its last draft. A target step
 verifies the last token and its drafts as rows; the next step keeps the rows of the recurrent
 states up to the first wrong draft (see `Step.meta`).
+
+The device holds the state of one sequence: attention caches at absolute positions, GDN and PLE
+histories. `snapshot` copies the recurrent part into buffers that `prepare` allocates, and
+`restore` brings it back while the attention caches still hold the snapshot's tokens (`written`).
 """
 
 import ctypes
@@ -592,12 +596,6 @@ class Qwen4TT:
             self.load_state(step)
         self.load_tokens(step, tokens, target)
 
-    def forward(self, step: Step, logits: bool = False):
-        """The target's device graph of a step, eager and without the prefetcher. Returns (the
-        residual streams before the final mix, the logits buffer or the best (value, token) pairs)."""
-        head = self.forward_head(step, *self.forward_embed(step))
-        return self.forward_tail(step, *head, logits, prefetch=False)
-
     def _layers(self, first: int, end: int, step: Step, x, y=None, w=None):
         for i in range(first, end):
             x, y, w = self.layers[i].decode(x, y, w, step, self.states[i])
@@ -613,10 +611,9 @@ class Qwen4TT:
         """The layers from the PLE layer to `split`, on the whole grid."""
         return self._layers(self.ple_at, self.split, step, x, y, w)
 
-    def forward_tail(self, step: Step, x, y, w, logits=False, prefetch=True):
-        """The other layers and the head; with `prefetch` the grid must be split."""
-        if prefetch:
-            self.prefetcher.start()
+    def forward_tail(self, step: Step, x, y, w, logits=False):
+        """The other layers and the head, on the split grid next to the prefetcher."""
+        self.prefetcher.start()
         x, y, w = self._layers(self.split, len(self.layers), step, x, y, w)
         self.prefetcher.stop()
         mixed, streams, _ = self.ops.hyper(x, self.final_hyper, y, w)
@@ -781,15 +778,6 @@ class Qwen4TT:
         assert self.pending is not None
         buffer, rows = self.pending
         return self.host_logits(buffer, step_rows(rows))[:rows]
-
-    def step_logits(self, tokens: list[int]) -> torch.Tensor:
-        """Teacher-forced, eager: run the next `tokens` of the sequence; returns their logits."""
-        step = self.new_step(len(tokens))
-        self.load_step(step, tokens, self.position)
-        streams, buffer = self.forward(step, logits=True)
-        streams.deallocate(True)
-        self.accept(tokens, len(tokens))
-        return self.host_logits(buffer, len(tokens))
 
     def chain(self, drafts: list[int], depth: int) -> list[int]:
         """Extend the drafts of the token at `position` by drafts from the last one, up to `depth`."""
