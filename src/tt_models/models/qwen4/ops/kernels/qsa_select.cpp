@@ -8,19 +8,17 @@
 // threshold go to the lower cores first.
 //
 // Output: row r of `sel` (int32, row-major) holds C segments of SEG ints: core j's count, then its group ids.
-// compile-time args: [TOPK, C, SEG, S_COLS, WB, SLOTS, POS_BYTES, KEYS, ROW_TILES] + accessors (S, pos, sel)
-// runtime args: [S, pos, sel, row, lane, j, leader x, leader y] + (leader) the NoC x, y of cores 1 .. C - 1
+// compile-time args: [TOPK, C, SEG, SLOTS] + accessors (S, pos, sel)
+// runtime args: [S, pos, sel, row, lane, j, leader x, leader y, S_COLS, WB, POS_BYTES, KEYS]
+//               + (leader) the NoC x, y of cores 1 .. C - 1
 #include "api/dataflow/dataflow_api.h"
 
 constexpr uint32_t TOPK = get_compile_time_arg_val(0);
 constexpr uint32_t C = get_compile_time_arg_val(1);
 constexpr uint32_t SEG = get_compile_time_arg_val(2);
-constexpr uint32_t S_COLS = get_compile_time_arg_val(3);  // tile columns of S
-constexpr uint32_t WB = get_compile_time_arg_val(4);  // blocks (tile columns) per lane
-constexpr uint32_t SLOTS = get_compile_time_arg_val(5);  // groups per block
-constexpr uint32_t POS_BYTES = get_compile_time_arg_val(6);
-constexpr uint32_t KEYS = get_compile_time_arg_val(7);  // key capacity of a core
-constexpr auto s_args = TensorAccessorArgs<8>();
+constexpr uint32_t SLOTS = get_compile_time_arg_val(3);  // groups per block
+constexpr auto s_args = TensorAccessorArgs<4>();
+constexpr uint32_t OTHERS = 12;  // the runtime arg of the leader's first other core
 constexpr auto pos_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
 constexpr auto sel_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
 constexpr uint32_t CB_WORK = 0;  // positions, score staging, keys, the output segment
@@ -66,14 +64,14 @@ struct Comm {
             return;
         }
         for (uint32_t k = 1; k < C; ++k) {
-            const uint32_t x = get_arg_val<uint32_t>(8 + 2 * (k - 1));
-            const uint32_t y = get_arg_val<uint32_t>(9 + 2 * (k - 1));
+            const uint32_t x = get_arg_val<uint32_t>(OTHERS + 2 * (k - 1));
+            const uint32_t y = get_arg_val<uint32_t>(OTHERS + 1 + 2 * (k - 1));
             noc_async_write(base + CTRL, get_noc_addr(x, y, base + CTRL), 32 + 16 * C);
         }
         noc_async_write_barrier();
         for (uint32_t k = 1; k < C; ++k) {
-            const uint32_t x = get_arg_val<uint32_t>(8 + 2 * (k - 1));
-            const uint32_t y = get_arg_val<uint32_t>(9 + 2 * (k - 1));
+            const uint32_t x = get_arg_val<uint32_t>(OTHERS + 2 * (k - 1));
+            const uint32_t y = get_arg_val<uint32_t>(OTHERS + 1 + 2 * (k - 1));
             noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(SEM_DOWN)), 1);
         }
     }
@@ -87,6 +85,10 @@ void kernel_main() {
     const uint32_t lane = get_arg_val<uint32_t>(4);
     const uint32_t j = get_arg_val<uint32_t>(5);
     Comm comm{get_write_ptr(CB_COMM), j, get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(7), 0, 0};
+    const uint32_t S_COLS = get_arg_val<uint32_t>(8);  // tile columns of S
+    const uint32_t WB = get_arg_val<uint32_t>(9);  // blocks (tile columns) per lane
+    const uint32_t POS_BYTES = get_arg_val<uint32_t>(10);
+    const uint32_t KEYS = get_arg_val<uint32_t>(11);  // key capacity of a core
     const auto s = TensorAccessor(s_args, s_addr, F32_TILE_BYTES);
     const auto pos = TensorAccessor(pos_args, pos_addr, POS_BYTES);
     const auto sel = TensorAccessor(sel_args, sel_addr, C * SEG * 4);

@@ -1,18 +1,18 @@
 // QSA page gather: copies the cache blocks of a lane, in the order of its page table, into a plain tensor.
 // Block i of lane b goes to output tiles (b * WB + i) * TPB .. + TPB; its source tiles are blk * TPB .. + TPB
 // with blk = table[i]. Only the blocks up to the lane's last position are copied: the others are not read.
-// compile-time args: [TPB, PAGE, TABLE_BYTES, POS_BYTES, ROWS_PER_LANE] + accessors (src, table, pos, out)
-// runtime args: [src, table, pos, out, lane, first block, blocks]
+// With ZERO, the blocks after the lane's last position, up to WB, get zero tiles, so that a masked SDPA over a
+// padded width reads no stale NaN.
+// compile-time args: [TPB, PAGE, ROWS_PER_LANE, BLOCK, ZERO] + accessors (src, table, pos, out)
+// runtime args: [src, table, pos, out, lane, first block, blocks, TABLE_BYTES, POS_BYTES, WB]
 #include "api/dataflow/dataflow_api.h"
 
 constexpr uint32_t TPB = get_compile_time_arg_val(0);  // tiles per block
 constexpr uint32_t PAGE = get_compile_time_arg_val(1);
-constexpr uint32_t TABLE_BYTES = get_compile_time_arg_val(2);  // one row of the page table
-constexpr uint32_t POS_BYTES = get_compile_time_arg_val(3);
-constexpr uint32_t ROWS = get_compile_time_arg_val(4);  // rows per lane: the lane's rows share its table
-constexpr uint32_t BLOCK = get_compile_time_arg_val(5);  // positions per block
-constexpr uint32_t WB = get_compile_time_arg_val(6);  // blocks per lane in the output
-constexpr auto src_args = TensorAccessorArgs<7>();
+constexpr uint32_t ROWS = get_compile_time_arg_val(2);  // rows per lane: the lane's rows share its table
+constexpr uint32_t BLOCK = get_compile_time_arg_val(3);  // positions per block
+constexpr uint32_t ZERO = get_compile_time_arg_val(4);
+constexpr auto src_args = TensorAccessorArgs<5>();
 constexpr auto table_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
 constexpr auto pos_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
 constexpr auto out_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
@@ -27,6 +27,9 @@ void kernel_main() {
     const uint32_t lane = get_arg_val<uint32_t>(4);
     const uint32_t first = get_arg_val<uint32_t>(5);
     const uint32_t count = get_arg_val<uint32_t>(6);
+    const uint32_t TABLE_BYTES = get_arg_val<uint32_t>(7);  // one row of the page table
+    const uint32_t POS_BYTES = get_arg_val<uint32_t>(8);
+    const uint32_t WB = get_arg_val<uint32_t>(9);  // blocks per lane in the output
     const auto src = TensorAccessor(src_args, src_addr, PAGE);
     const auto table = TensorAccessor(table_args, table_addr, TABLE_BYTES);
     const auto pos = TensorAccessor(pos_args, pos_addr, POS_BYTES);
@@ -73,4 +76,20 @@ void kernel_main() {
         }
     }
     noc_async_write_barrier();
+    if (ZERO) {
+        const uint32_t stop = first + count < WB ? first + count : WB;
+        const uint32_t from = blocks > first ? blocks : first;
+        if (from < stop) {
+            volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tiles);
+            for (uint32_t w = 0; w < PAGE / 4; ++w) {
+                z[w] = 0;
+            }
+            for (uint32_t i = from; i < stop; ++i) {
+                for (uint32_t k = 0; k < TPB; ++k) {
+                    noc_async_write(tiles, out.get_noc_addr((lane * WB + i) * TPB + k), PAGE);
+                }
+            }
+            noc_async_write_barrier();
+        }
+    }
 }

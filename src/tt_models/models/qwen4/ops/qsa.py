@@ -49,23 +49,33 @@ def gather_pages(
     rows_per_lane: int,
     blocks: int,
     block: int = 64,
+    zero_rest: bool = False,
 ):
     """Copy the blocks of every lane's table (row `lane * rows_per_lane` of `table`) up to the lane's
     last position in `pos` (int32 [rows]) from the paged `src` into `out`: lane b's block i to tiles
-    (b * blocks + i) * tiles_per_block on. The cores split each lane's blocks."""
+    (b * blocks + i) * tiles_per_block on. The cores split each lane's blocks. With `zero_rest`,
+    the lane's later blocks up to `blocks` are zeros."""
     page = TILE_BYTES[src.dtype]
     per_lane = max(1, len(cores) // lanes)
     split = -(-blocks // per_lane)
     where = core_set(cores[: per_lane * lanes])
     table_bytes = table.shape[-1] * 4
     pos_bytes = pos.shape[-1] * 4
-    ct = [tiles_per_block, page, table_bytes, pos_bytes, rows_per_lane, block, blocks]
+    ct = [tiles_per_block, page, rows_per_lane, block, int(zero_rest)]
     ct += accessor_args(src, table, pos, out)
     addr = [t.buffer_address() for t in (src, table, pos, out)]
     rt = {}
     for b in range(lanes):
         for k in range(per_lane):
-            rt[cores[b * per_lane + k]] = addr + [b, k * split, split]
+            rt[cores[b * per_lane + k]] = (
+                addr
+                + [b, k * split, split]
+                + [
+                    table_bytes,
+                    pos_bytes,
+                    blocks,
+                ]
+            )
     stage = 2 * 32 + -(-table_bytes // 32) * 32 + -(-pos_bytes // 32) * 32 + 8 * page
     program = ttnn.ProgramDescriptor(
         kernels=[
@@ -87,10 +97,12 @@ def select(
     rows_per_lane: int,
     blocks: int,
     topk: int = TOPK,
+    first_row: int = 0,
 ):
-    """Per row r < `rows` of `scores` (see qsa_select.cpp), the `topk` best visible groups into row r of
-    `sel` (int32 [rows, C * seg_ints]), from the scores of the lane of r (`r // rows_per_lane`), whose
-    blocks are tile columns `lane * blocks` on. Every row gets C = len(cores) // rows cores."""
+    """Per row r of `first_row` .. + `rows` of `scores` (see qsa_select.cpp), the `topk` best visible
+    groups into row r of `sel` (int32 [rows, C * seg_ints]), from the scores of the lane of r
+    (`r // rows_per_lane`), whose blocks are tile columns `lane * blocks` on. Every row gets
+    C = len(cores) // rows cores."""
     per_row = len(cores) // rows
     assert per_row >= 1
     assert sel.shape[-1] == per_row * seg_ints(topk)
@@ -98,8 +110,8 @@ def select(
     keys = -(-blocks // per_row) * SLOTS
     pos_bytes = pos.shape[-1] * 4
     where = core_set(cores[: per_row * rows])
-    ct = [topk, per_row, seg_ints(topk), s_cols, blocks, SLOTS, pos_bytes, keys]
-    ct += accessor_args(scores, pos, sel)
+    ct = [topk, per_row, seg_ints(topk), SLOTS] + accessor_args(scores, pos, sel)
+    sizes = [s_cols, blocks, pos_bytes, keys]
     addr = [t.buffer_address() for t in (scores, pos, sel)]
     rt = {}
     for r in range(rows):
@@ -109,8 +121,9 @@ def select(
         for c in group[1:]:
             n = mesh.worker_core_from_logical_core(c)
             others += [n.x, n.y]
+        row = first_row + r
         for j, c in enumerate(group):
-            rt[c] = addr + [r, r // rows_per_lane, j, lead.x, lead.y]
+            rt[c] = addr + [row, row // rows_per_lane, j, lead.x, lead.y] + sizes
             rt[c] += others if j == 0 else []
     work = -(-pos_bytes // 32) * 32 + 64 * 64 + keys * 4 + seg_ints(topk) * 4
     comm = per_row * 1024 + 32 + 16 * per_row
@@ -127,6 +140,47 @@ def select(
         ],
     )
     return ttnn.generic_op([scores, pos, sel], program)
+
+
+MASK_TILES = 128  # key tiles of a `mask` item: 256 KB of L1
+
+
+def mask(cores, sel: ttnn.Tensor, pos: ttnn.Tensor, out: ttnn.Tensor):
+    """The additive mask out [1, 1, R, W * 32] bf16 of R query rows over the keys of a pass: 0 at
+    the tokens of each row's groups in `sel` (int32 [R, C * seg_ints], see `select`) and of its own
+    incomplete group up to its position in `pos` (int32 [R]), -inf elsewhere. Items of up to
+    MASK_TILES tiles of a tile row go to the cores in turn."""
+    rows, width = out.shape[-2], out.shape[-1] // TILE
+    segments = -(-width // MASK_TILES)
+    split = -(-width // segments)
+    items = [
+        (tr, c0, min(split, width - c0))
+        for tr in range(rows // TILE)
+        for c0 in range(0, width, split)
+    ]
+    used = cores[: min(len(cores), len(items))]
+    ints = sel.shape[-1]
+    pos_bytes = pos.shape[-1] * 4
+    ct = [ints // seg_ints(), seg_ints()] + accessor_args(sel, pos, out)
+    addr = [t.buffer_address() for t in (sel, pos, out)]
+    rt = {}
+    for i, c in enumerate(used):
+        mine = items[i :: len(used)]
+        rt[c] = (
+            addr + [width, pos_bytes, len(mine)] + [v for item in mine for v in item]
+        )
+    up = lambda b: -(-b // 32) * 32  # noqa: E731
+    stage = up(pos_bytes) + TILE * up(ints * 4) + split * 2048
+    program = ttnn.ProgramDescriptor(
+        kernels=[
+            _kernel(
+                "qsa_mask.cpp", core_set(used), ttnn.ReaderConfigDescriptor(), ct, rt
+            )
+        ],
+        semaphores=[],
+        cbs=[cb(0, 1, ttnn.uint32, core_set(used), page_size=stage)],
+    )
+    return ttnn.generic_op([sel, pos, out], program)
 
 
 FACE_ROWS = {ttnn.bfloat16: (32, 0), ttnn.bfloat8_b: (16, 64), ttnn.bfloat4_b: (8, 64)}
