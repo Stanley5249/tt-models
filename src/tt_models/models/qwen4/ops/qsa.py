@@ -117,22 +117,25 @@ def select(
     for r in range(rows):
         group = cores[r * per_row : (r + 1) * per_row]
         lead = mesh.worker_core_from_logical_core(group[0])
-        others = []
-        for c in group[1:]:
+        coords = []
+        for c in group:
             n = mesh.worker_core_from_logical_core(c)
-            others += [n.x, n.y]
+            coords += [n.x, n.y]
         row = first_row + r
         for j, c in enumerate(group):
-            rt[c] = addr + [row, row // rows_per_lane, j, lead.x, lead.y] + sizes
-            rt[c] += others if j == 0 else []
+            rt[c] = (
+                addr + [row, row // rows_per_lane, j, lead.x, lead.y] + sizes + coords
+            )
     work = -(-pos_bytes // 32) * 32 + 64 * 64 + keys * 4 + seg_ints(topk) * 4
-    comm = per_row * 1024 + 32 + 16 * per_row
+    bins = per_row * ((-(-256 // per_row) + 3) // 4 * 4)  # see qsa_select.cpp
+    comm = 3 * bins * 4 + 16 * per_row + 32 + 16 * per_row
     program = ttnn.ProgramDescriptor(
         kernels=[
             _kernel("qsa_select.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)
         ],
         semaphores=[
-            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, where, 0) for i in (0, 1)
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, where, 0)
+            for i in (0, 1, 2)
         ],
         cbs=[
             cb(0, 1, ttnn.uint32, where, page_size=work),

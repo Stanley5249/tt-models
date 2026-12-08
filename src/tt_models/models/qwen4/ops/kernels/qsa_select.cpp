@@ -4,13 +4,14 @@
 // first SLOTS columns are the scores of the block's groups (the others belong to the raw-key ring and are not read).
 // Row r sees the groups g < (pos[r] + 1) / 4. Up to TOPK visible groups it keeps all of them; beyond, C cores split
 // the row's blocks and select the TOPK largest scores by a radix select on their bits (non-negative floats order as
-// unsigned integers), 8 bits per pass, with the counts summed on the row's first core (the leader). Ties at the
+// unsigned integers), 8 bits per pass. Core k sums bins [k B, k B + B) of every core's histogram and sends the sums to
+// the row's first core (the leader), which picks the digit: no core adds more than 256 + C counts. Ties at the
 // threshold go to the lower cores first.
 //
 // Output: row r of `sel` (int32, row-major) holds C segments of SEG ints: core j's count, then its group ids.
 // compile-time args: [TOPK, C, SEG, SLOTS] + accessors (S, pos, sel)
 // runtime args: [S, pos, sel, row, lane, j, leader x, leader y, S_COLS, WB, POS_BYTES, KEYS]
-//               + (leader) the NoC x, y of cores 1 .. C - 1
+//               + the NoC x, y of the row's cores 0 .. C - 1
 #include "api/dataflow/dataflow_api.h"
 
 constexpr uint32_t TOPK = get_compile_time_arg_val(0);
@@ -18,41 +19,81 @@ constexpr uint32_t C = get_compile_time_arg_val(1);
 constexpr uint32_t SEG = get_compile_time_arg_val(2);
 constexpr uint32_t SLOTS = get_compile_time_arg_val(3);  // groups per block
 constexpr auto s_args = TensorAccessorArgs<4>();
-constexpr uint32_t OTHERS = 12;  // the runtime arg of the leader's first other core
+constexpr uint32_t CORES = 12;  // the runtime arg of the row's first core
 constexpr auto pos_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
 constexpr auto sel_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
 constexpr uint32_t CB_WORK = 0;  // positions, score staging, keys, the output segment
-constexpr uint32_t CB_COMM = 1;  // C slots of 1 KB that the leader gathers, then 32 bytes of control
+constexpr uint32_t CB_COMM = 1;  // see `Comm`
 constexpr uint32_t SEM_UP = 0;
 constexpr uint32_t SEM_DOWN = 1;
+constexpr uint32_t SEM_SWAP = 2;
 constexpr uint32_t F32_TILE_BYTES = 4096;
 constexpr uint32_t STAGE_BLOCKS = 64;
-constexpr uint32_t SLOT_BYTES = 1024;
-constexpr uint32_t CTRL = C * SLOT_BYTES;
+constexpr uint32_t B = ((256 + C - 1) / C + 3) & ~3u;  // bins a core sums, a multiple of 16 bytes
+constexpr uint32_t BINS = C * B;  // 256 and zero bins up to a multiple of C
+// the comm buffer: this core's histogram, the B bins of every core's (its inbox), the leader's merged histogram,
+// the leader's 16-byte slot per core, then 32 bytes of control and 16 per core
+constexpr uint32_t HIST = 0;
+constexpr uint32_t INBOX = HIST + BINS * 4;
+constexpr uint32_t MERGED = INBOX + BINS * 4;
+constexpr uint32_t SLOTS16 = MERGED + BINS * 4;
+constexpr uint32_t CTRL = SLOTS16 + C * 16;
 
 struct Comm {
     uint32_t base;
     uint32_t j;
     uint32_t lx, ly;
-    uint32_t up_rounds, down_rounds;
+    uint32_t up_rounds, down_rounds, swap_rounds;
 
-    // the slot words of core j (the leader's L1), and the control words (every core's L1)
-    volatile tt_l1_ptr uint32_t* slot(uint32_t k) const {
-        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + k * SLOT_BYTES);
+    volatile tt_l1_ptr uint32_t* at(uint32_t offset) const {
+        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + offset);
     }
-    volatile tt_l1_ptr uint32_t* ctrl() const { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + CTRL); }
+    volatile tt_l1_ptr uint32_t* ctrl() const { return at(CTRL); }
+    uint64_t core(uint32_t k, uint32_t addr) const {
+        return get_noc_addr(get_arg_val<uint32_t>(CORES + 2 * k), get_arg_val<uint32_t>(CORES + 1 + 2 * k), addr);
+    }
 
-    // A core sends `bytes` of its slot to the leader; the leader waits for all of them.
-    void up(uint32_t bytes) {
+    // A core sends `bytes` from `offset` in its buffer to `to` in the leader's; the leader waits for all of them.
+    void up(uint32_t offset, uint32_t to, uint32_t bytes) {
         ++up_rounds;
         if (j == 0) {
             noc_semaphore_wait_min(
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_UP)), up_rounds * (C - 1));
             return;
         }
-        noc_async_write(base + j * SLOT_BYTES, get_noc_addr(lx, ly, base + j * SLOT_BYTES), bytes);
+        noc_async_write(base + offset, get_noc_addr(lx, ly, base + to), bytes);
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(lx, ly, get_semaphore(SEM_UP)), 1);
+    }
+
+    // The histogram of the keys `hist` counted, summed over the row's cores into the leader's MERGED: core k sends
+    // bins [k B, k B + B) to core k's inbox, which sums them and sends the sums up.
+    void merge() {
+        ++swap_rounds;
+        for (uint32_t k = 0; k < C; ++k) {
+            if (k != j) {
+                noc_async_write(base + HIST + k * B * 4, core(k, base + INBOX + j * B * 4), B * 4);
+            }
+        }
+        noc_async_write_barrier();
+        for (uint32_t k = 0; k < C; ++k) {
+            if (k != j) {
+                noc_semaphore_inc(core(k, get_semaphore(SEM_SWAP)), 1);
+            }
+        }
+        noc_semaphore_wait_min(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_SWAP)), swap_rounds * (C - 1));
+        volatile tt_l1_ptr uint32_t* hist = at(HIST);
+        volatile tt_l1_ptr uint32_t* inbox = at(INBOX);
+        volatile tt_l1_ptr uint32_t* sums = at(MERGED);  // staged in this core's MERGED at the same offset
+        for (uint32_t i = 0; i < B; ++i) {
+            uint32_t total = hist[j * B + i];
+            for (uint32_t k = 0; k < C; ++k) {
+                total += k == j ? 0 : inbox[k * B + i];
+            }
+            sums[j * B + i] = total;
+        }
+        up(MERGED + j * B * 4, MERGED + j * B * 4, B * 4);
     }
 
     // The leader sends the control words (32 bytes, the k-th core's at word 4 k when `per_core`) to every core;
@@ -64,15 +105,11 @@ struct Comm {
             return;
         }
         for (uint32_t k = 1; k < C; ++k) {
-            const uint32_t x = get_arg_val<uint32_t>(OTHERS + 2 * (k - 1));
-            const uint32_t y = get_arg_val<uint32_t>(OTHERS + 1 + 2 * (k - 1));
-            noc_async_write(base + CTRL, get_noc_addr(x, y, base + CTRL), 32 + 16 * C);
+            noc_async_write(base + CTRL, core(k, base + CTRL), 32 + 16 * C);
         }
         noc_async_write_barrier();
         for (uint32_t k = 1; k < C; ++k) {
-            const uint32_t x = get_arg_val<uint32_t>(OTHERS + 2 * (k - 1));
-            const uint32_t y = get_arg_val<uint32_t>(OTHERS + 1 + 2 * (k - 1));
-            noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(SEM_DOWN)), 1);
+            noc_semaphore_inc(core(k, get_semaphore(SEM_DOWN)), 1);
         }
     }
 };
@@ -84,7 +121,7 @@ void kernel_main() {
     const uint32_t row = get_arg_val<uint32_t>(3);
     const uint32_t lane = get_arg_val<uint32_t>(4);
     const uint32_t j = get_arg_val<uint32_t>(5);
-    Comm comm{get_write_ptr(CB_COMM), j, get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(7), 0, 0};
+    Comm comm{get_write_ptr(CB_COMM), j, get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(7), 0, 0, 0};
     const uint32_t S_COLS = get_arg_val<uint32_t>(8);  // tile columns of S
     const uint32_t WB = get_arg_val<uint32_t>(9);  // blocks (tile columns) per lane
     const uint32_t POS_BYTES = get_arg_val<uint32_t>(10);
@@ -142,12 +179,13 @@ void kernel_main() {
     // radix select: `prefix` holds the chosen digits above bit `sh`, `want` how many of the keys with that
     // prefix are still to take
     uint32_t prefix = 0, want = TOPK, sh = 32;
-    volatile tt_l1_ptr uint32_t* hist = comm.slot(j);
+    volatile tt_l1_ptr uint32_t* hist = comm.at(HIST);
+    volatile tt_l1_ptr uint32_t* merged = comm.at(MERGED);
     volatile tt_l1_ptr uint32_t* ctrl = comm.ctrl();
     for (uint32_t pass = 0; pass < 4; ++pass) {
         const uint32_t hi = sh;  // keys whose bits from `hi` up equal `prefix` compete
         sh -= 8;
-        for (uint32_t d = 0; d < 256; ++d) {
+        for (uint32_t d = 0; d < BINS; ++d) {
             hist[d] = 0;
         }
         for (uint32_t k = 0; k < m; ++k) {
@@ -156,24 +194,18 @@ void kernel_main() {
                 ++hist[(key >> sh) & 255];
             }
         }
-        comm.up(SLOT_BYTES);
+        comm.merge();
         if (j == 0) {
-            for (uint32_t k = 1; k < C; ++k) {
-                volatile tt_l1_ptr uint32_t* other = comm.slot(k);
-                for (uint32_t d = 0; d < 256; ++d) {
-                    hist[d] += other[d];
-                }
-            }
             uint32_t above = 0, d = 255;
             for (;; --d) {
-                if (above + hist[d] >= want || d == 0) {
+                if (above + merged[d] >= want || d == 0) {
                     break;
                 }
-                above += hist[d];
+                above += merged[d];
             }
             ctrl[0] = d;
             ctrl[1] = want - above;
-            ctrl[2] = hist[d] == want - above;  // every key with this prefix is taken
+            ctrl[2] = merged[d] == want - above;  // every key with this prefix is taken
         }
         comm.down();
         prefix = (prefix << 8) | ctrl[0];
@@ -190,12 +222,13 @@ void kernel_main() {
         above += key > prefix;
         equal += key == prefix;
     }
-    hist[0] = equal;
-    comm.up(32);
+    volatile tt_l1_ptr uint32_t* slots = comm.at(SLOTS16);
+    slots[4 * j] = equal;
+    comm.up(SLOTS16 + 16 * j, SLOTS16 + 16 * j, 16);
     if (j == 0) {
         uint32_t left = want;
         for (uint32_t k = 0; k < C; ++k) {
-            const uint32_t e = k == 0 ? equal : comm.slot(k)[0];
+            const uint32_t e = slots[4 * k];
             const uint32_t take = e < left ? e : left;
             ctrl[8 + 4 * k] = take;
             left -= take;
