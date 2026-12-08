@@ -3,11 +3,11 @@
 Check out vllm-tenstorrent's `feat/qwen4` branch beside tt-models and run `pixi install --locked`. Download the original BF16 checkpoint, then start the server, which listens on 127.0.0.1:8000:
 
     pixi run hf download Qwen/Qwen4-35B-A3B --revision e45bb9529f2e6c3f4c2c91984926a3e1619f296d
-    just serve-qwen4      # greedy MTP with 3 drafts, model "qwen4"
-    just serve-qwen4 1    # 1 draft
+    just serve-qwen4      # greedy MTP with 3 drafts, 4 requests at once, model "qwen4"
+    just serve-qwen4 1 8  # 1 draft, 8 requests at once
     just serve-qwen4 0    # target only, any sampling option
 
-The recipe serves one request at a time with a 16K context. Pass `--max-model-len` to change it. With MTP, the server accepts only greedy requests without logprobs or structured output. With 0 drafts, the backend samples every token from the model's logits, so sampling, logprobs and structured output work. The first start packs the weights into `cache/qwen4/`, which takes a few minutes. Later starts load the cache in about 15 s.
+The recipe serves up to `seqs` requests at once (4 by default) with a 16K context. A step holds at most 16 rows, so `seqs` times drafts plus one must not exceed 16. Pass `--max-model-len` to change it. With MTP, the server accepts only greedy requests without logprobs or structured output. With 0 drafts, the backend samples every token from the model's logits, so sampling, logprobs and structured output work. The first start packs the weights into `cache/qwen4/`, which takes a few minutes. Later starts load the cache in about 15 s.
 
     pixi run python ../vllm-tenstorrent/scripts/bench_agentic.py --label qwen4 \
         --model qwen4 --tokenizer Qwen/Qwen4-35B-A3B --trust-remote-code
@@ -18,7 +18,7 @@ The recipe serves one request at a time with a 16K context. Pass `--max-model-le
 
 ### Decoder
 
-A step runs 1, 2, 4 or 8 consecutive tokens of the sequence as rows. Each of the 40 layers mixes the four residual streams into the block input (`ops/hyper.py`), runs the Gated DeltaNet (`linear_attention.py`, `ops/gdn.py`) or attention block (`attention.py`), mixes again and runs the MoE block (`moe.py`). Layer 1 also adds the PLE block's n-gram features (`ple_block.py`), whose rows the host looks up (`ple.py`) while layer 0 runs. The streams stay replicated on both chips; the blocks split their heads and experts over the chips and exchange partial sums. The layers after the PLE layer run next to Gemma 4's weight prefetcher. A step is three traces, and the host writes the next step's inputs while one runs.
+A step runs 1, 2, 4 or 8 consecutive tokens of each of 1, 2, 4 or 8 requests (lanes) as rows: the other programs see one tile of rows, and the GDN program reads each lane's state. Each of the 40 layers mixes the four residual streams into the block input (`ops/hyper.py`), runs the Gated DeltaNet (`linear_attention.py`, `ops/gdn.py`) or attention block (`attention.py`), mixes again and runs the MoE block (`moe.py`). Layer 1 also adds the PLE block's n-gram features (`ple_block.py`), whose rows the host looks up (`ple.py`) while layer 0 runs. The streams stay replicated on both chips; the blocks split their heads and experts over the chips and exchange partial sums. The layers after the PLE layer run next to Gemma 4's weight prefetcher. A step is three traces, and the host writes the next step's inputs while one runs.
 
 The GDN cache keeps the recurrent state before the last step and what each of its tokens adds, so the next step commits the accepted rows first and a rejected draft costs nothing to undo.
 
@@ -28,7 +28,9 @@ The MTP layer drafts the token after the next from the target's residual streams
 
 ### Sequence state and prefix reuse
 
-The device holds one sequence: its attention caches, GDN states and PLE history. The model owns its KV pages and declares one sequence of `--max-model-len` tokens to vLLM. A request continues the device's sequence when it starts with the committed tokens, as the next turn of a conversation does. Otherwise the model restores the longest snapshot of the sequence state that the request starts with, or starts over. It saves snapshots before the last token of the two latest prompts and at prompt positions 1024, 2048, 4096 and so on. Conversations that share a system prompt therefore reuse most of it. Each snapshot takes 84 MB per chip. `snapshots` in `additional_config.tenstorrent` caps their number (8 by default), and the model keeps fewer when DRAM runs short.
+Each lane holds one request's GDN states and PLE history, 56 MB per chip. The attention caches are vLLM's paged KV blocks, so vLLM's prefix cache tells the model how many tokens of a request are already computed. Running requests keep lanes 0 to n - 1, because a step costs as much as its highest lane. A new request takes the lane whose sequence it continues, as the next turn of a conversation does. Otherwise the model restores the longest snapshot that the request starts with, or starts over.
+
+The prefix cache holds whole blocks of 64 tokens, so each lane also keeps its state at the last block boundary it crossed. The model also saves snapshots before the last token of the two latest prompts and at prompt positions 1024, 2048, 4096 and so on, so conversations that share a system prompt reuse most of it. `snapshots` in `additional_config.tenstorrent` caps the general snapshots (2 by default), and the model keeps fewer when DRAM runs short ([record](experiments/2026-12-08-qwen4-batched-decode.md)).
 
 ### Attention
 
@@ -40,10 +42,11 @@ Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weig
 
 ## Limits
 
-- One request at a time: concurrent requests wait in vLLM's queue.
+- Routed experts read their weights at the DRAM limit, so busy lanes share about 250 tok/s at most ([record](experiments/2026-12-08-qwen4-batched-decode.md)).
+- Prefill passes run one lane at a time and stall the other lanes' decode.
 - Prompts prefill in passes of up to 1024 rows at about 1,650 tok/s, so a cold 9K-token prompt takes about 3.8 s ([record](experiments/2026-12-08-qwen4-prefill-passes.md)).
 - Contexts past 2K tokens use dense attention, not QSA.
-- DRAM limits the context to about 16K tokens with snapshots, or 32K without.
+- The KV cache holds about 27K tokens for all lanes together with four lanes and the default snapshots.
 - MTP verification is greedy only.
 
 Measurements: [consolidation record](experiments/2026-12-08-qwen4-consolidation.md).
