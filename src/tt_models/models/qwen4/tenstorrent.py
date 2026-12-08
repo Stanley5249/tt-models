@@ -6,9 +6,9 @@ the spec it declares only reserves one sequence of `max_model_len` tokens in vLL
 
 A request continues the device's sequence when its tokens start with the committed ones, as the
 next turn of a conversation does. Otherwise the model restores the longest snapshot whose tokens
-start the request, or starts over. It saves snapshots before the last token of the last two prompts,
-for a repeated prompt or a next turn that rewrites the last answer, and at positions 1024, 2048, 4096, ... of a prompt, so
-conversations that share a system prompt reuse most of it. A snapshot lives while the attention
+start the request, or starts over. It saves snapshots before the last token of the last two
+prompts, for a repeated prompt or a next turn that rewrites the last answer, and at positions 1024,
+2048, 4096, ... of a prompt, so conversations that share a system prompt reuse most of it. A snapshot lives while the attention
 caches hold its tokens, so all of them lie on the device's sequence.
 
 With `--speculative-config '{"method":"mtp","num_speculative_tokens":N}'` (N = 1, 3 or 7) a step
@@ -176,9 +176,8 @@ class Qwen4:
         ends = [s for s in live if s.end]
         if end and len(ends) >= PROMPT_ENDS:
             live.remove(ends[0])
-        elif len(live) == len(
-            m.saved
-        ):  # full: drop the oldest prompt end or the deepest
+        elif len(live) == len(m.saved):
+            # Full: drop the oldest prompt end, or the deepest snapshot.
             if not ends and not end:
                 return
             live.remove(ends[0] if ends else max(live, key=lambda s: s.length))
