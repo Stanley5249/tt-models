@@ -113,22 +113,28 @@ void kernel_main() {
         int32_t key[K];
         uint32_t id[K], bits[K];
         uint32_t n = 0;
-        for (uint32_t j = 0; j < RANKED; ++j) {
-            const uint32_t c = j & 31;
-            const uint32_t b = lg[((j >> 5) * TB + face_row(row, c >> 4, 4)) / 4 + (c & 15)];
-            const int32_t k = fkey(b);
-            if (n == K && k <= key[K - 1]) {
-                continue;
+        int32_t floor = 0;  // key[K - 1] once the list is full
+        // 16 logits of a face row at a time, in expert order
+        for (uint32_t j0 = 0; j0 < RANKED; j0 += 16) {
+            volatile tt_l1_ptr uint32_t* src = lg + ((j0 >> 5) * TB + face_row(row, (j0 >> 4) & 1, 4)) / 4;
+            const uint32_t end = RANKED - j0 < 16 ? RANKED - j0 : 16;
+            for (uint32_t i = 0; i < end; ++i) {
+                const uint32_t b = src[i];
+                const int32_t k = fkey(b);
+                if (n == K && k <= floor) {
+                    continue;
+                }
+                uint32_t p = n < K ? n++ : K - 1;
+                for (; p > 0 && key[p - 1] < k; --p) {
+                    key[p] = key[p - 1];
+                    id[p] = id[p - 1];
+                    bits[p] = bits[p - 1];
+                }
+                key[p] = k;
+                id[p] = j0 + i;
+                bits[p] = b;
+                floor = key[K - 1];
             }
-            uint32_t p = n < K ? n++ : K - 1;
-            for (; p > 0 && key[p - 1] < k; --p) {
-                key[p] = key[p - 1];
-                id[p] = id[p - 1];
-                bits[p] = bits[p - 1];
-            }
-            key[p] = k;
-            id[p] = j;
-            bits[p] = b;
         }
         FU32 top;
         top.u = bits[0];
