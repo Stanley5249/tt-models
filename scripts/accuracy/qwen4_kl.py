@@ -1,0 +1,195 @@
+"""Teacher-forced KL of the Qwen4 device decoder against BF16-checkpoint reference logits.
+
+`reference` writes the FP32-compute logits of the BF16 checkpoint on the host. Texts are files,
+or by default four short texts in English, Python, a chat and Chinese. With `--tail T` it keeps the
+last T positions of a long text, and `--attention dense` replaces QSA by dense attention.
+
+    pixi run python scripts/accuracy/qwen4_kl.py reference artifacts/qwen4-kl/short.pt
+    pixi run python scripts/accuracy/qwen4_kl.py reference artifacts/qwen4-kl/long.pt \\
+        --files docs/qwen4.md src/tt_models/models/qwen4/model.py --length 6144 --tail 512
+
+`device` runs the reference ids through the decoder in steps of each `--widths` rows and prints
+the mean KL(reference || device) in nats, in FP64 over the whole vocabulary, and the top-1
+agreement.
+
+    pixi run python scripts/accuracy/qwen4_kl.py device artifacts/qwen4-kl/short.pt
+"""
+
+# ruff: noqa: RUF001 - the Chinese text uses full-width commas
+
+import argparse
+import json
+import time
+from pathlib import Path
+from types import MethodType
+
+import torch
+
+SNAPSHOT = "Qwen/Qwen4-35B-A3B"
+REVISION = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
+TEXTS = [
+    (
+        "The Wormhole card has two chips, and each chip has twelve DRAM banks. To run a large "
+        "mixture of experts model quickly, the program must stream the weights of every layer from "
+        "DRAM while the compute cores multiply them with the activations. In this note we explain how "
+        "the decode step is split between the two chips, and why the residual streams stay replicated."
+    ),
+    (
+        "def merge_intervals(intervals):\n"
+        '    """Merge overlapping intervals and return them sorted."""\n'
+        "    if not intervals:\n        return []\n"
+        "    intervals.sort(key=lambda pair: pair[0])\n    merged = [intervals[0]]\n"
+        "    for start, end in intervals[1:]:\n        last = merged[-1]\n"
+        "        if start <= last[1]:\n            last[1] = max(last[1], end)\n"
+        "        else:\n            merged.append([start, end])\n    return merged\n"
+    ),
+    (
+        "<|im_start|>user\nA train leaves the station at 9:40 and travels 210 km at an average speed "
+        "of 84 km/h. At what time does it arrive?<|im_end|>\n<|im_start|>assistant\n"
+        "The travel time is 210 km / 84 km/h = 2.5 hours, which is 2 hours and 30 minutes. Adding "
+        "that to 9:40 gives 12:10. So the train arrives at 12:10."
+    ),
+    (
+        "台北是台灣最大的城市之一，也是政治、經濟與文化的中心。每年都有許多旅客來到這裡，參觀博物館、"
+        "夜市與古蹟。對於第一次來訪的人，建議先搭乘捷運熟悉城市，再安排一天前往陽明山或淡水。"
+    ),
+]
+
+
+def snapshot() -> Path:
+    from huggingface_hub import snapshot_download
+
+    return Path(snapshot_download(SNAPSHOT, revision=REVISION, local_files_only=True))
+
+
+def reference(args: argparse.Namespace) -> None:
+    from tokenizers import Tokenizer
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextQSAIndexer,
+    )
+
+    from tt_models.models.qwen4.reference import Reference
+
+    root = snapshot()
+    tok = Tokenizer.from_file(str(root / "tokenizer-compat/tokenizer.json"))
+    texts = ["".join(Path(f).read_text() for f in args.files)] if args.files else TEXTS
+    ref = Reference(root)
+    model = ref.model
+    if args.attention == "dense":
+
+        def dense(_self, _hidden, _rope, mask, _cache=None, **_kwargs):
+            return mask if mask.dtype == torch.bool else mask == 0
+
+        for m in model.modules():
+            if isinstance(m, Qwen4ExpTextQSAIndexer):
+                m.forward = MethodType(dense, m)
+
+    def to_fp32(module, inputs):
+        module.saved = {n: p.data for n, p in module.named_parameters()}
+        for p in module.parameters():
+            p.data = p.data.float()
+        return tuple(
+            a.float() if torch.is_tensor(a) and a.is_floating_point() else a
+            for a in inputs
+        )
+
+    def restore(module, _inputs, _output):
+        for n, p in module.named_parameters():
+            p.data = module.saved[n]
+
+    # FP32 compute with the BF16 weights, one layer at a time: FP32 copies of all of them would
+    # not fit in host memory.
+    for m in [*model.layers, model.hyper_connection_mixer]:
+        m.register_forward_pre_hook(to_fp32)
+        m.register_forward_hook(restore)
+    model.embed_tokens.register_forward_hook(lambda _m, _a, o: o.float())
+    for name, m in model.named_modules():
+        if name.endswith("ple.ple_embedding"):
+            m.register_forward_hook(lambda _m, _a, o: o.float())
+    head = ref.head.float()
+    out = []
+    for text in texts:
+        ids = torch.tensor(tok.encode(text).ids[: args.length])
+        t0 = time.time()
+        with torch.inference_mode():
+            hidden = model(input_ids=ids[None], use_cache=False).last_hidden_state
+            hidden = hidden[0, -(args.tail or len(ids)) :].float()
+            logits = torch.nn.functional.linear(hidden, head)
+        out.append({"ids": ids, "logits": logits.to(torch.bfloat16)})
+        print(f"{len(ids)} tokens in {time.time() - t0:.0f} s", flush=True)
+    args.path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(out, args.path)
+
+
+def kl(ref: torch.Tensor, dev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row KL(ref || dev) in nats and top-1 agreement."""
+    p = torch.log_softmax(ref.double(), -1)
+    q = torch.log_softmax(dev.double(), -1)
+    return (p.exp() * (p - q)).sum(-1), ref.argmax(-1) == dev.argmax(-1)
+
+
+def device(args: argparse.Namespace) -> None:
+    from tt_models.common.mesh import open_n300
+    from tt_models.models.qwen4.checkpoint import cache_revision
+    from tt_models.models.qwen4.model import STEP_ROWS, Qwen4TT
+
+    root = snapshot()
+    entries = torch.load(args.path)
+    longest = max(len(e["ids"]) for e in entries)
+    cache = Path("cache/qwen4") / cache_revision(root)
+    results = {}
+    with open_n300(trace_region_size=400_000_000) as mesh:
+        model = Qwen4TT(
+            mesh, root, cache, max_seq_len=-(-longest // 64) * 64, mtp=False
+        )
+        model.prepare(target=STEP_ROWS, write_logits=True)
+        for width in args.widths:
+            kls, tops = [], []
+            for e in entries:
+                ids = e["ids"].tolist()
+                first = len(ids) - len(e["logits"])  # the first compared position
+                model.reset()
+                rows = []
+                while model.position < len(ids) - 1:
+                    p = model.position
+                    n = min(width, len(ids) - 1 - p)
+                    n = max(r for r in STEP_ROWS if r <= n)
+                    model.advance(ids[p : p + n])
+                    if p + n > first:
+                        rows.append(model.logits()[max(first - p, 0) :])
+                dev = torch.cat(rows)
+                k, t = kl(e["logits"][: len(dev)], dev)
+                kls.append(k)
+                tops.append(t)
+            k, t = torch.cat(kls), torch.cat(tops)
+            results[width] = {
+                "positions": len(k),
+                "kl": k.mean().item(),
+                "kl_p99": k.quantile(0.99).item(),
+                "top1": t.float().mean().item(),
+            }
+            print(json.dumps({"width": width, **results[width]}), flush=True)
+    if args.out:
+        args.out.write_text(json.dumps(results, indent=1) + "\n")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="command", required=True)
+    r = sub.add_parser("reference")
+    r.add_argument("path", type=Path)
+    r.add_argument("--files", nargs="*", default=[])
+    r.add_argument("--length", type=int, default=None)
+    r.add_argument("--tail", type=int, default=0)
+    r.add_argument("--attention", choices=["qsa", "dense"], default="qsa")
+    d = sub.add_parser("device")
+    d.add_argument("path", type=Path)
+    d.add_argument("--widths", type=int, nargs="+", default=[1, 2, 4, 8])
+    d.add_argument("--out", type=Path)
+    args = p.parse_args()
+    torch.set_num_threads(16)
+    reference(args) if args.command == "reference" else device(args)
+
+
+if __name__ == "__main__":
+    main()
