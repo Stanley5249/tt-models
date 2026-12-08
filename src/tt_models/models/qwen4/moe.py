@@ -16,6 +16,7 @@ from tt_models.models.gemma4.ops.feed_forward import (
     gate_up_units,
 )
 from tt_models.models.gemma4.ops.placement import Placement
+from tt_models.models.gemma4.ops.prefetch import Prefetcher
 from tt_models.models.gemma4.ops.router import PARTS, DecodeRouter, router_shards
 from tt_models.models.qwen4.checkpoint import Weights
 
@@ -70,6 +71,7 @@ class Moe:
         ops: MoeOps,
     ):
         self.ops = ops
+        self.prefetcher: Prefetcher | None = None
         p = layer + "mlp."
         tp = loader.tp
         op = ops.experts
@@ -119,6 +121,10 @@ class Moe:
             cfg.hidden_size // TILE // PARTS,
         )
 
+    def plan(self, prefetcher: Prefetcher):
+        """The experts read their weights themselves: a running prefetcher leaves them the banks."""
+        self.prefetcher = prefetcher
+
     def decode(self, x: ttnn.Tensor, cur_pos: ttnn.Tensor) -> ttnn.Tensor:
         """x: the mixed block input as `row_tiles` -> the block output as `row_tiles`, on both chips."""
         ops = self.ops
@@ -130,6 +136,11 @@ class Moe:
             router.io() + [router.out],
             lambda chip, _w, _h: router.program(place, chip),
         )
-        out = ops.experts(x, router.out, self.gate_up, self.down, exchange=True)
+        claim = self.prefetcher
+        if claim is not None and claim.ring is None:
+            claim = None
+        out = ops.experts(
+            x, router.out, self.gate_up, self.down, claim=claim, exchange=True
+        )
         router.out.deallocate(True)
         return out

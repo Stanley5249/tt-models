@@ -26,6 +26,7 @@ from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
 from tt_models.models.gemma4.ops.dram_linear import linear_blocks
 from tt_models.models.gemma4.ops.lm_head import LmHead
 from tt_models.models.gemma4.ops.placement import Placement
+from tt_models.models.gemma4.ops.prefetch import Prefetcher
 from tt_models.models.qwen4.attention import Attention, AttentionOps, rope_tables
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.linear_attention import LinearAttention, LinearAttentionOps
@@ -85,6 +86,13 @@ class DecoderLayer:
             self.self_attn = Attention(loader, weights, cfg, layer, key, ops.attention)
         self.moe = Moe(loader, weights, cfg, layer, key, ops.moe)
         self.ple = PleBlock(loader, weights, cfg, layer, key) if ple else None
+
+    def plan(self, prefetcher: Prefetcher):
+        """Add the layer's prefetched weights to the plan, in the order of their use."""
+        block = self.linear_attn or self.self_attn
+        assert block is not None
+        block.plan(prefetcher)
+        self.moe.plan(prefetcher)
 
     def new_state(self, mesh, blocks: int, block_size: int) -> list:
         """The GdnCache, or the (k, v) caches; then the PLE state if any."""
@@ -278,6 +286,15 @@ class Qwen4TT:
             )
             for i in range(self.num_layers)
         ]
+        # The layers up to the PLE layer use TTNN ops on the whole grid; the others run next to the
+        # prefetcher, which streams their static weights on cores of its own.
+        self.split = 1 + max(
+            (i for i, layer in enumerate(self.layers) if layer.ple is not None),
+            default=-1,
+        )
+        self.prefetcher = Prefetcher(place)
+        for layer in self.layers[self.split :]:
+            layer.plan(self.prefetcher)
         self.final_hyper = ops.upload_hyper(weights, PREFIX + "hyper_connection_mixer.")
         self.drafter = Drafter(loader, weights, cfg, ops) if mtp else None
 
@@ -469,15 +486,28 @@ class Qwen4TT:
         self.load_tokens(step, tokens, target)
 
     def forward(self, step: Step, logits: bool = False):
-        """The target's device graph of a step. Returns (the residual streams before the final mix,
-        the logits buffer or the best (value, token) pairs)."""
-        hyper = self.ops.hyper
+        """The target's device graph of a step, eager and without the prefetcher. Returns (the
+        residual streams before the final mix, the logits buffer or the best (value, token) pairs)."""
+        return self.forward_tail(step, *self.forward_head(step), logits, prefetch=False)
+
+    def forward_head(self, step: Step):
+        """The layers before `split`, on the whole grid: returns the next (x, y, w)."""
         # the layers free their inputs; the step's input stays for the next run of a trace
         x = ttnn.clone(step.x, memory_config=ttnn.L1_MEMORY_CONFIG)
         y = w = None
-        for layer, state in zip(self.layers, self.states):
+        for layer, state in zip(self.layers[: self.split], self.states):
             x, y, w = layer.decode(x, y, w, step, state)
-        mixed, streams, _ = hyper(x, self.final_hyper, y, w)
+        return x, y, w
+
+    def forward_tail(self, step: Step, x, y, w, logits=False, prefetch=True):
+        """The other layers and the head; with `prefetch` the grid must be split."""
+        if prefetch:
+            self.prefetcher.start()
+        tail = zip(self.layers[self.split :], self.states[self.split :])
+        for layer, state in tail:
+            x, y, w = layer.decode(x, y, w, step, state)
+        self.prefetcher.stop()
+        mixed, streams, _ = self.ops.hyper(x, self.final_hyper, y, w)
         _free(x, y, w)
         return streams, self._head(mixed, step.rows, logits)
 
@@ -554,27 +584,46 @@ class Qwen4TT:
                     layer.ple._taps(r)  # noqa: SLF001 - its constant inputs
 
         def capture(key, run):
-            first = run()  # compiles the programs
-            _free(*(first if isinstance(first, tuple) else (first,)))
             trace = ttnn.begin_trace_capture(mesh, cq_id=0)
             out = run()
             ttnn.end_trace_capture(mesh, trace, cq_id=0)
             self.traces[key] = (trace, out)
             return out
 
-        streams = {
-            r: capture(("target", r), partial(self.forward, self.steps[r]))[0]
-            for r in target
-        }
+        place = self.place
+        streams = {}
+        for r in target:
+            step = self.steps[r]
+            head = self.forward_head(step)  # compiles the programs
+            place.split_grid(True)
+            _free(*self.forward_tail(step, *head))
+            place.split_grid(False)
+            # The tail frees the head's outputs, whose addresses later graphs may take. Only the
+            # tail reads them, right after the head.
+            head = capture(("head", r), partial(self.forward_head, step))
+            place.split_grid(True)
+            tail = capture(("target", r), partial(self.forward_tail, step, *head))
+            place.split_grid(False)
+            streams[r] = tail[0]
         for r, k in drafts:
             run = partial(self.draft_graph, streams[r], self.draft_steps[r, k])
+            first = run()  # compiles the programs
+            first.deallocate(True)
             capture(("draft", r, k), run)
         self.reset()
 
-    def launch(self, key) -> ttnn.Tensor:
+    def launch(self, key):
         """Start the trace of a graph of `prepare`: returns its output."""
         trace, out = self.traces[key]
         ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
+        return out
+
+    def launch_target(self, rows: int):
+        """Start a target step of `rows` rows: returns its (streams, best pairs)."""
+        self.launch(("head", rows))
+        self.place.split_grid(True)
+        out = self.launch(("target", rows))
+        self.place.split_grid(False)
         return out
 
     # -- generation ----------------------------------------------------------
@@ -602,7 +651,7 @@ class Qwen4TT:
             size = next(r for r in STEP_ROWS[::-1] if r <= len(prompt) - start)
             chunk = prompt[start : start + size]
             self.load_step(self.steps[size], chunk, start)
-            _, best = self.launch(("target", size))
+            _, best = self.launch_target(size)
             last = self.greedy(best, size)[-1]
             self.accept(chunk, size)
             if mtp:
@@ -625,7 +674,7 @@ class Qwen4TT:
         while len(out) < count:
             first = self.position
             self.load_tokens(step, rows, ple=ple)
-            _, best = self.launch(("target", len(rows)))
+            _, best = self.launch_target(len(rows))
             steps += 1
             if mtp:
                 for k in range(1, len(rows) + 1):

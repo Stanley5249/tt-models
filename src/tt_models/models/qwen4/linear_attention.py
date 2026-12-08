@@ -11,10 +11,18 @@ import ttnn
 from tt_models.models.gemma4.common import TILE, WeightLoader
 from tt_models.models.gemma4.ops.dram_linear import DramLinear, linear_blocks
 from tt_models.models.gemma4.ops.placement import Placement
+from tt_models.models.gemma4.ops.prefetch import Item, Prefetcher
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.ops.gdn import DIM, GatedDeltaNet, GdnCache
 
 STEP_ROWS = (1, 2, 4, 8)  # step sizes with convolution weights on the device
+
+
+def fetched(prefetcher: Prefetcher | None, item: Item | None) -> dict:
+    """The arguments of a `DramLinear` call whose weights the running prefetcher streams, if any."""
+    if prefetcher is None or item is None or prefetcher.active(item) is None:
+        return {}
+    return {"item": item, "prefetcher": prefetcher}
 
 
 class LinearAttentionOps:
@@ -46,6 +54,8 @@ class LinearAttention:
         ops: LinearAttentionOps,
     ):
         self.ops = ops
+        self.prefetcher: Prefetcher | None = None
+        self.in_item = self.out_item = None
         gdn = ops.gdn
         p = layer + "linear_attn."
         chips = loader.tp
@@ -101,15 +111,21 @@ class LinearAttention:
             rows=STEP_ROWS,
         )
 
+    def plan(self, prefetcher: Prefetcher):
+        """Add the prefetched weights to the plan, in the order of their use."""
+        self.prefetcher = prefetcher
+        self.in_item = self.ops.in_proj.prefetch(self.in_proj, prefetcher)
+        self.out_item = self.ops.out_proj.prefetch(self.out_proj, prefetcher)
+
     def cache(self) -> GdnCache:
         return self.ops.gdn.cache()
 
     def decode(self, x: ttnn.Tensor, cache: GdnCache, meta: ttnn.Tensor) -> ttnn.Tensor:
         """x: the mixed block input as `row_tiles` -> the block output as `row_tiles`, on both chips."""
         ops = self.ops
-        proj = ops.in_proj(x, self.in_proj)
+        proj = ops.in_proj(x, self.in_proj, **fetched(self.prefetcher, self.in_item))
         heads = ops.gdn(proj, self.core, cache, meta)
         proj.deallocate(True)  # pyrefly: ignore [missing-attribute] - one tensor without a tail
-        out = ops.out_proj(heads, self.out_proj)
+        out = ops.out_proj(heads, self.out_proj, **fetched(self.prefetcher, self.out_item))
         heads.deallocate(True)
         return out

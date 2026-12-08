@@ -77,7 +77,8 @@ class DramLinear:
     def prefetch(self, weight, prefetcher):
         """Plan the weight for a prefetched call."""
         assert SLOT % self.cols == 0
-        assert self.blocks <= self.place.stride
+        # A worker's blocks start on slots of their own, so it may stream more than one.
+        assert not self.exchange or self.blocks <= self.place.stride
         return prefetcher.add(weight, self.block_tiles, self.blocks)
 
     def __call__(

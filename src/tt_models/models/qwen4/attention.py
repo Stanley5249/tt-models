@@ -20,8 +20,10 @@ from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
 from tt_models.models.gemma4.ops.dram_linear import DramLinear, linear_blocks
 from tt_models.models.gemma4.ops.heads import concat_heads, qkv_heads
 from tt_models.models.gemma4.ops.placement import Placement
+from tt_models.models.gemma4.ops.prefetch import Prefetcher
 from tt_models.models.gemma4.ops.program import tile_rows
 from tt_models.models.qwen4.checkpoint import Weights
+from tt_models.models.qwen4.linear_attention import fetched
 from tt_models.models.qwen4.ops.gate import gate
 
 DENSE_TOKENS = 2051  # the indexer keeps every token up to here
@@ -94,6 +96,8 @@ class Attention:
         ops: AttentionOps,
     ):
         self.ops = ops
+        self.prefetcher: Prefetcher | None = None
+        self.qkv_item = self.wo_item = None
         p = layer + "self_attn."
         chips = loader.tp
         H, dim = cfg.hidden_size, cfg.head_dim
@@ -151,6 +155,12 @@ class Attention:
 
         self.gamma_q, self.gamma_k = gamma("q_norm"), gamma("k_norm")
 
+    def plan(self, prefetcher: Prefetcher):
+        """Add the prefetched weights to the plan, in the order of their use."""
+        self.prefetcher = prefetcher
+        self.qkv_item = self.ops.qkv.prefetch(self.qkv, prefetcher)
+        self.wo_item = self.ops.wo.prefetch(self.wo, prefetcher)
+
     def decode(
         self, x, rope, k_cache, v_cache, page_table, cur_pos, update_pos=None
     ) -> ttnn.Tensor:
@@ -165,7 +175,7 @@ class Attention:
         ops = self.ops
         place = ops.place
         rows = tile_rows(x)
-        xqkv = ops.qkv(x, self.qkv)
+        xqkv = ops.qkv(x, self.qkv, **fetched(self.prefetcher, self.qkv_item))
         q, k, v = qkv_heads(
             place,
             xqkv,
@@ -202,6 +212,6 @@ class Attention:
         gated = gate(place, heads, xqkv, ops.gate_first)
         heads.deallocate(True)
         xqkv.deallocate(True)  # pyrefly: ignore [missing-attribute] - one tensor without a tail
-        out = ops.wo(gated, self.wo)
+        out = ops.wo(gated, self.wo, **fetched(self.prefetcher, self.wo_item))
         gated.deallocate(True)
         return out
