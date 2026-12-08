@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -38,6 +39,12 @@ class HostPLE:
         self.width = config["ple_embed_dim"] // self.moduli.size
         self.parts: list[np.ndarray] = []
         self.compact: np.ndarray | None = None
+        # The BF16 rows do not fit in memory. A row from the disk takes a read of its own, so the
+        # rows of a lookup are announced first, and the disk reads them in parallel.
+        self.files: dict[Path, int] = {}
+        self.starts: list[
+            tuple[int, int]
+        ] = []  # (file descriptor, byte offset) of every part
 
         source_files = set()
         signature = hashlib.sha256(b"qwen4-ple-row-int4-v1")
@@ -60,6 +67,12 @@ class HostPLE:
                     f"Expected BF16 PLE rows of width {self.width} in {name}"
                 )
             self.parts.append(tensor.view(torch.uint16).numpy())
+            if path not in self.files:
+                self.files[path] = os.open(path, os.O_RDONLY)
+            base, header = weights.headers[path]
+            self.starts.append(
+                (self.files[path], base + header[name]["data_offsets"][0])
+            )
         self.ends = np.cumsum([len(part) for part in self.parts])
         if (
             np.any(self.offsets < 0)
@@ -165,8 +178,13 @@ class HostPLE:
             return torch.from_numpy(values).to(torch.bfloat16)
         rows = np.empty((*ids.shape, self.width), dtype=np.uint16)
         part_numbers = np.searchsorted(self.ends, ids, side="right")
+        firsts = np.concatenate([[0], self.ends[:-1]])
+        size = 2 * self.width
+        for part, row in zip(part_numbers.flat, ids.flat):
+            fd, start = self.starts[part]
+            offset = start + int(row - firsts[part]) * size
+            os.posix_fadvise(fd, offset, size, os.POSIX_FADV_WILLNEED)
         for part in np.unique(part_numbers):
             selected = part_numbers == part
-            base = self.ends[part - 1] if part else 0
-            rows[selected] = self.parts[part][ids[selected] - base]
+            rows[selected] = self.parts[part][ids[selected] - firsts[part]]
         return torch.from_numpy(rows).view(torch.bfloat16)

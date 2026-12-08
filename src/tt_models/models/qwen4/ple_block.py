@@ -104,16 +104,19 @@ class PleBlock:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def _matrices(self, kind: str, n: int) -> list[ttnn.Tensor]:
-        if (kind, n) not in self.shifts:
-            m = tap_matrices(n) if kind == "tap" else keep_matrix(n)[None]
-            m = m[:, None].expand(-1, self.streams, -1, -1)  # [count, S, 32, 64]
-            self.shifts[kind, n] = [self._put(t[None].contiguous()) for t in m]
-        return self.shifts[kind, n]
+    def keep_host(self, keep: int) -> torch.Tensor:
+        """The host value of the `keep` input of a step: see `keep_matrix`."""
+        return keep_matrix(keep).expand(1, self.streams, -1, -1).contiguous()
 
-    def __call__(self, x, e, state, keep: int) -> ttnn.Tensor:
+    def _taps(self, rows: int) -> list[ttnn.Tensor]:
+        if rows not in self.shifts:
+            m = tap_matrices(rows)[:, None].expand(-1, self.streams, -1, -1)
+            self.shifts[rows] = [self._put(t[None].contiguous()) for t in m]
+        return self.shifts[rows]
+
+    def __call__(self, x, e, state, keep) -> ttnn.Tensor:
         """x: the residual as `row_tiles` [S * H_T] of R rows; e: [1, 1, 32, E] embedding rows.
-        state: see `history`; `keep` rows of its last step continue the sequence.
+        state: see `history`; keep: `keep_host` of the rows of its last step that continue.
 
         Returns the new residual as `row_tiles`, and updates the state in place.
         """
@@ -138,11 +141,10 @@ class PleBlock:
             ttnn.repeat(value, ttnn.Shape([1, S, 1, 1])), ttnn.sigmoid(gate)
         )
         normed = ttnn.multiply(ttnn.rms_norm(gated, epsilon=self.eps), self.g_conv)
-        (shift,) = self._matrices("keep", keep)
-        history = ttnn.matmul(shift, state, compute_kernel_config=HIFI3)
+        history = ttnn.matmul(keep, state, compute_kernel_config=HIFI3)
         seq = ttnn.concat([history, normed], dim=2)
         conv = None
-        for tap_matrix, tap in zip(self._matrices("tap", rows), self.taps):
+        for tap_matrix, tap in zip(self._taps(rows), self.taps):
             t = ttnn.multiply(
                 ttnn.matmul(tap_matrix, seq, compute_kernel_config=HIFI3), tap
             )
