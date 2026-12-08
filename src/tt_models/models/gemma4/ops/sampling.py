@@ -33,8 +33,11 @@ PARAMS = 8  # words per user of the sampling parameters
 class SampleHead(DramLinear):
     CB_SLOTS, CB_MAX = 2, 3
 
-    def __init__(self, place, hidden: int, vocab_local: int, dtype):
+    def __init__(
+        self, place, hidden: int, vocab_local: int, dtype, memory=ttnn.L1_MEMORY_CONFIG
+    ):
         super().__init__(place, hidden, vocab_local, 4, dtype, out_dtype=ttnn.float32)
+        self.memory = memory
 
     def __call__(self, x, weight):
         """x: `row_tiles` tensor of B users. Returns [1, 1, 1, B * MAX_TOP_K * 2] uint32: every user's
@@ -45,7 +48,7 @@ class SampleHead(DramLinear):
             ttnn.uint32,
             ttnn.ROW_MAJOR_LAYOUT,
             mesh,
-            ttnn.L1_MEMORY_CONFIG,
+            self.memory,
         )
         io = [x, weight, lists]
         self.place.run(

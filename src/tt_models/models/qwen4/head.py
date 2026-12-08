@@ -24,8 +24,13 @@ class Head:
         self.mesh = loader.mesh
         self.program = LmHead(place, hidden, vocab // loader.tp, dtype)
         # the same weight layout as `program`: both stream it as a DramLinear of 4 columns
+        # in DRAM: every captured graph keeps its lists, and in L1 they would reach the kernels' buffers
         self.top = (
-            SampleHead(place, hidden, vocab // loader.tp, dtype) if lists else None
+            SampleHead(
+                place, hidden, vocab // loader.tp, dtype, ttnn.DRAM_MEMORY_CONFIG
+            )
+            if lists
+            else None
         )
         self.weight = loader.put(
             name,
