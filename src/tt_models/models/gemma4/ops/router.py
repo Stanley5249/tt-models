@@ -38,17 +38,20 @@ def route(
     top_k: int,
     compact: bool = False,
     memory_config=ttnn.L1_MEMORY_CONFIG,
+    ranked: int | None = None,
+    gate: bool = False,
 ):
     """logits [1, 1, T, E] fp32 TILE, scale [1, 1, 1, E] bf16 ROW_MAJOR -> [1, 1, T, E] bf16 ROW_MAJOR.
 
     compact: instead one page per 32 tokens, holding for every token the k expert ids in ascending
-    order (uint16) and their bf16 weights.
+    order (uint16) and their bf16 weights. ranked, gate: see `DecodeRouter`; with `gate`, a compact
+    route lists the shared expert last, so it has k + 1 entries per token.
     """
     device = logits.device()
     experts, tokens = scale.shape[3], logits.shape[2]
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape(
-            [1, 1, tokens // TILE, TILE * 2 * top_k]
+            [1, 1, tokens // TILE, TILE * 2 * (top_k + gate)]
             if compact
             else [1, 1, tokens, experts]
         ),
@@ -58,17 +61,21 @@ def route(
         memory_config,
     )
     all_cores = grid_cores(device)
-    n = min(tokens, len(all_cores))
+    # a compact route is written a page of 32 tokens at a time, so a core takes whole pages
+    unit = TILE if compact else 1
+    n = min(tokens // unit, len(all_cores))
     cores = all_cores[:n]
     where = core_set(cores)
     cols = experts // TILE
+    out_bytes = TILE * 4 * (top_k + gate) if compact else 2 * experts
     cbs = [
         cb(0, cols, ttnn.float32, where),
-        cb(1, 3, ttnn.bfloat16, where, 2 * experts),
+        cb(1, 1, ttnn.bfloat16, where, 4 * experts + out_bytes),
     ]
     ct = [0, 1, cols, experts, top_k, 0, 0]
     ct += accessor_args(logits, scale, out, scale)
-    per = [tokens // n + (1 if i < tokens % n else 0) for i in range(n)]
+    pages = tokens // unit
+    per = [unit * (pages // n + (1 if i < pages % n else 0)) for i in range(n)]
     rt = {
         c: [
             logits.buffer_address(),
@@ -87,7 +94,9 @@ def route(
             ttnn.ReaderConfigDescriptor(),
             ct,
             rt,
-            [("COMPACT", "1")] if compact else [],
+            ([("COMPACT", "1")] if compact else [])
+            + ([] if ranked is None else [("RANKED", str(ranked))])
+            + ([("GATE", "1")] if gate else []),
         )
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)

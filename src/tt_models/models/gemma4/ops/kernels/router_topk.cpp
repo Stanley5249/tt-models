@@ -3,8 +3,8 @@
 // per-expert scale, and writes a dense bf16 row with zeros for the other experts, or with COMPACT the
 // k expert ids in ascending order (uint16) followed by their bf16 weights. With IN_PROGRAM the logits
 // of the single tile row come from the router matmul cores of the same program. With RANKED only the
-// first RANKED logits compete, and with GATE (dense output only) column RANKED of the output is the
-// sigmoid of its logit: the weight of an always-selected shared expert.
+// first RANKED logits compete, and with GATE column RANKED of the output is the sigmoid of its logit:
+// the weight of an always-selected shared expert, which COMPACT lists after the k others.
 #include "api/dataflow/dataflow_api.h"
 #include "exp_neg.hpp"
 #include "rows.hpp"
@@ -24,6 +24,18 @@ constexpr uint32_t TB = F32_TILE;
 #ifndef RANKED
 #define RANKED E
 #endif
+#ifdef GATE
+constexpr uint32_t K_OUT = K + 1;  // compact entries per token
+#else
+constexpr uint32_t K_OUT = K;
+#endif
+#ifdef COMPACT
+// A core owns whole pages of 32 tokens and writes each at once: a token's entries need not be a
+// multiple of the DRAM write alignment.
+constexpr uint32_t OUT_BYTES = 32 * 4 * K_OUT;
+#else
+constexpr uint32_t OUT_BYTES = 2 * E;
+#endif
 
 FORCE_INLINE float bf16_to_f32(uint16_t b) {
     FU32 v;
@@ -40,14 +52,19 @@ FORCE_INLINE uint16_t f32_to_bf16(float f) {  // round to nearest even
 // monotone signed key of a float
 FORCE_INLINE int32_t fkey(uint32_t bits) { return (bits & 0x80000000u) ? int32_t(0x80000000u - bits) : int32_t(bits); }
 
+// The bf16 sigmoid of the shared expert's logit (column RANKED) of a token row.
+FORCE_INLINE uint16_t shared_gate(volatile tt_l1_ptr uint32_t* lg, uint32_t row) {
+    constexpr uint32_t c = RANKED & 31;
+    FU32 l;
+    l.u = lg[((RANKED >> 5) * TB + face_row(row, c >> 4, 4)) / 4 + (c & 15)];
+    const float e = exp_neg(l.f < 0.0f ? -l.f : l.f);  // exp(-|l|)
+    return f32_to_bf16(l.f < 0.0f ? e / (1.0f + e) : 1.0f / (1.0f + e));
+}
+
 void kernel_main() {
     const auto s_l = TensorAccessor(l_args, get_arg_val<uint32_t>(0), TB);
     const auto s_s = TensorAccessor(s_args, get_arg_val<uint32_t>(1), 2 * E);
-    #ifdef COMPACT
-    const auto s_o = TensorAccessor(o_args, get_arg_val<uint32_t>(2), 32 * 4 * K);
-#else
-    const auto s_o = TensorAccessor(o_args, get_arg_val<uint32_t>(2), 2 * E);
-#endif
+    const auto s_o = TensorAccessor(o_args, get_arg_val<uint32_t>(2), OUT_BYTES);
     const uint32_t first = get_arg_val<uint32_t>(3);
     const uint32_t count = get_arg_val<uint32_t>(4);
 
@@ -55,7 +72,7 @@ void kernel_main() {
     const uint32_t scale_addr = get_write_ptr(CB_SCRATCH);
     const uint32_t out_addr = scale_addr + 2 * E;
     noc_async_read(s_s.get_noc_addr(0), scale_addr, 2 * E);
-    const uint32_t pos_addr = out_addr + 2 * E;
+    const uint32_t pos_addr = out_addr + OUT_BYTES;
     if constexpr (HAS_POS) {
         const auto s_p = TensorAccessor(p_args, get_arg_val<uint32_t>(5), POS_PAGE);
         noc_async_read(s_p.get_noc_addr(0), pos_addr, POS_PAGE);
@@ -137,11 +154,19 @@ void kernel_main() {
             id[q] = e;
             p[q] = v;
         }
+        volatile tt_l1_ptr uint16_t* entry = out + (t & 31) * 2 * K_OUT;
         for (uint32_t s = 0; s < K; ++s) {
-            out[s] = id[s];
-            out[K + s] = f32_to_bf16(p[s] * norm * bf16_to_f32(scale[id[s]]));
+            entry[s] = id[s];
+            entry[K_OUT + s] = f32_to_bf16(p[s] * norm * bf16_to_f32(scale[id[s]]));
         }
-        noc_async_write(out_addr, s_o.get_noc_addr(t >> 5) + (t & 31) * 4 * K, 4 * K);
+#ifdef GATE
+        entry[K] = RANKED;
+        entry[K_OUT + K] = shared_gate(lg, row);
+#endif
+        if ((t & 31) != 31) {
+            continue;
+        }
+        noc_async_write(out_addr, s_o.get_noc_addr(t >> 5), OUT_BYTES);
 #else
         for (uint32_t j = 0; j < E / 2; ++j) {
             out32[j] = 0;
@@ -150,13 +175,7 @@ void kernel_main() {
             out[id[s]] = f32_to_bf16(p[s] * norm * bf16_to_f32(scale[id[s]]));
         }
 #ifdef GATE
-        {
-            constexpr uint32_t c = RANKED & 31;
-            FU32 l;
-            l.u = lg[((RANKED >> 5) * TB + face_row(row, c >> 4, 4)) / 4 + (c & 15)];
-            const float e = exp_neg(l.f < 0.0f ? -l.f : l.f);  // exp(-|l|)
-            out[RANKED] = f32_to_bf16(l.f < 0.0f ? e / (1.0f + e) : 1.0f / (1.0f + e));
-        }
+        out[RANKED] = shared_gate(lg, row);
 #endif
         noc_async_write(out_addr, s_o.get_noc_addr(t), 2 * E);
 #endif
