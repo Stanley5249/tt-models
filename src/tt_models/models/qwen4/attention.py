@@ -65,18 +65,21 @@ def head_order(dim: int, rotary: int) -> list[int]:
     )
 
 
-def rope_tables(cfg, positions: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """cos and sin [positions, head_dim] in the device head order, for text positions (equal
-    temporal, height and width ids, where the interleaved M-RoPE is a plain RoPE)."""
+def rope_rows(
+    cfg, positions: torch.Tensor, dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """cos and sin [len(positions), dim] in the device head order of `head_order(dim, rotary)`,
+    for text positions (equal temporal, height and width ids, where the interleaved M-RoPE is a
+    plain RoPE). The QSA indexer's heads (dim 128) rotate the same dims as the attention heads."""
     rope = cfg.rope_parameters
-    dim = cfg.head_dim
-    rotary = int(dim * rope["partial_rotary_factor"])
+    rotary = int(cfg.head_dim * rope["partial_rotary_factor"])
     half = rotary // 2
     inv_freq = 1.0 / (
         rope["rope_theta"] ** (torch.arange(0, rotary, 2).float() / rotary)
     )
-    angle = torch.arange(positions).float()[:, None] * inv_freq[None]
-    cos, sin = torch.ones(positions, dim), torch.zeros(positions, dim)
+    angle = positions.float()[:, None] * inv_freq[None]
+    n = len(positions)
+    cos, sin = torch.ones(n, dim), torch.zeros(n, dim)
     for start in (0, dim // 2):
         cos[:, start : start + half] = angle.cos()
         sin[:, start : start + half] = angle.sin()
@@ -93,6 +96,7 @@ class AttentionOps:
         self.n_kv = cfg.num_key_value_heads // tp
         self.dim = cfg.head_dim
         self.eps = cfg.rms_norm_eps
+        self.kv_dtypes = (ttnn.bfloat16, ttnn.bfloat16)  # of the paged k and v caches
         H = cfg.hidden_size
         width = (2 * self.n_q + 2 * self.n_kv) * self.dim  # q, k, v, then the gate
         self.gate_first = (self.n_q + 2 * self.n_kv) * self.dim // TILE
@@ -279,9 +283,7 @@ class Attention:
         _, k, v, gate = self.project(x, rows)
         gate.deallocate(True)
         for t, cache in ((k, k_cache), (v, v_cache)):
-            t = _on_grid(t, rows, cache)
-            ttnn.experimental.paged_fill_cache(cache, t, rows.fill_table, batch_idx=0)
-            t.deallocate(True)
+            _fill(cache, _on_grid(t, rows, cache), rows)
 
     def prefill(self, x, k_cache, v_cache, rows: PrefillRows) -> ttnn.Tensor:
         """x: the mixed block input [1, 1, T, H] -> the block output, on both chips. Writes the K
@@ -294,8 +296,7 @@ class Attention:
         )
         width = q.shape[2]
         for t, cache in ((k, k_cache), (v, v_cache)):
-            ttnn.experimental.paged_fill_cache(cache, t, rows.fill_table, batch_idx=0)
-            t.deallocate(True)
+            _fill(cache, t, rows)
         attn = ttnn.transformer.chunked_scaled_dot_product_attention(
             input_tensor_q=q,
             input_tensor_k=k_cache,
@@ -340,6 +341,8 @@ def _on_grid(t: ttnn.Tensor, rows: PrefillRows, cache) -> ttnn.Tensor:
     elif lead:
         b = rows.block
         cached = ttnn.slice(cache, [b, 0, 0, 0], [b + 1, heads, lead, dim])
+        if cached.dtype != ttnn.bfloat16:
+            cached = ttnn.typecast(cached, ttnn.bfloat16)
         parts.append(ttnn.to_layout(cached, rm))
     parts.append(ttnn.to_layout(t, rm))
     t.deallocate(True)
@@ -347,6 +350,17 @@ def _on_grid(t: ttnn.Tensor, rows: PrefillRows, cache) -> ttnn.Tensor:
         ttnn.concat(parts, dim=2), [(0, 0), (0, 0), (0, end - lead - T), (0, 0)], 0.0
     )
     return ttnn.to_layout(whole, ttnn.TILE_LAYOUT)
+
+
+def _fill(cache, t: ttnn.Tensor, rows: PrefillRows):
+    """Write the [1, heads, T, dim] rows on the grid to the cache from `rows.fill_table`; t is
+    freed."""
+    if t.dtype != cache.dtype:
+        cast = ttnn.typecast(t, cache.dtype)
+        t.deallocate(True)
+        t = cast
+    ttnn.experimental.paged_fill_cache(cache, t, rows.fill_table, batch_idx=0)
+    t.deallocate(True)
 
 
 def _rows(t: ttnn.Tensor, first: int, end: int) -> ttnn.Tensor:

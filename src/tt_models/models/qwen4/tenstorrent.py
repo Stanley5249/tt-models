@@ -80,6 +80,11 @@ class Qwen4Config(BaseModel):
     # per lane at its last block boundary. The model keeps fewer if the DRAM left after the
     # weights, lanes and a minimal KV cache does not hold them.
     snapshots: int = Field(default=2, ge=0)
+    # The paged KV caches' data type: "bf16", "bfp8", "bfp4", or the K and V types as "bfp8/bfp4".
+    # BFP8 matches BF16's accuracy at half the memory; BFP4 V costs about 30% more KL, BFP4 K more.
+    kv_dtype: str = Field(
+        default="bfp8", pattern=r"^(bf16|bfp8|bfp4)(/(bf16|bfp8|bfp4))?$"
+    )
     # Log every step's lanes, tokens and time.
     timing: bool = False
 
@@ -150,6 +155,7 @@ class Qwen4:
             f"Qwen4 N300: loading {snapshot} for max_seq_len={cfg.max_model_len}, "
             f"{lanes} lanes, {depth} drafts"
         )
+        settings = model_settings(vllm_config, Qwen4Config)
         model = Qwen4TT(
             mesh,
             snapshot,
@@ -159,8 +165,8 @@ class Qwen4:
             mtp=depth > 0,
             lanes=lanes,
             kv_blocks=0,
+            kv_dtype=settings.kv_dtype,
         )
-        settings = model_settings(vllm_config, Qwen4Config)
         return cls(model, settings, depth, cfg.max_model_len)
 
     def _layers(self) -> list[str]:
@@ -198,7 +204,10 @@ class Qwen4:
         logger.info(
             f"Qwen4 N300: {len(m.saved)} snapshot buffers, {free / 2**20:.0f} MiB for KV"
         )
-        return max(free, 0)
+        # vLLM sizes blocks by the BF16 spec of `kv_cache_layer_configs`
+        bf16_block = 2 * BLOCK_SIZE * m.ops.attention.n_kv * m.ops.attention.dim * 2
+        bf16_block *= len(self._layers())
+        return max(free, 0) * bf16_block // m.kv_bytes_per_block()
 
     def init_kv_cache(self, config: KVCacheConfig) -> None:
         self.model.allocate_kv(config.num_blocks)

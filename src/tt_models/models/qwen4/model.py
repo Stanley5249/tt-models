@@ -43,7 +43,7 @@ from tt_models.models.qwen4.attention import (
     Attention,
     AttentionOps,
     PrefillRows,
-    rope_tables,
+    rope_rows,
 )
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.head import Head
@@ -82,6 +82,17 @@ MARGIN = GRID + max(PREFILL_ROWS)
 DRAFT_VOCAB = 65536  # drafts from more ids are not accepted more often
 # prefetcher ring slots of steps of more than 8 rows, whose programs need more L1
 WIDE_RING_SLOTS = 10
+# the paged caches' data types, and their bytes per 1024 values (a tile)
+DTYPES = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
+KV_BYTES = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}
+
+
+def kv_dtypes(name: str) -> tuple:
+    """The (k, v) cache dtypes of "bfp8" or "bfp8/bfp4" (k, then v)."""
+    k, _, v = name.partition("/")
+    return DTYPES[k], DTYPES[v or k]
+
+
 TRASH = 0  # the cache block that padding rows write, which no sequence uses
 
 
@@ -228,12 +239,12 @@ class DecoderLayer:
         return tuple(
             ttnn.zeros(
                 shape,
-                dtype=ttnn.bfloat16,
+                dtype=dtype,
                 layout=ttnn.TILE_LAYOUT,
                 device=mesh,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
-            for _ in range(2)
+            for dtype in ops.kv_dtypes
         )
 
     def decode(self, x, y, w, step: Step, states: list, kv):
@@ -452,12 +463,13 @@ class Qwen4TT:
         draft_vocab: int | None = DRAFT_VOCAB,
         lanes: int = 1,
         kv_blocks: int | None = None,
+        kv_dtype: str = "bf16",
     ):
         """draft_vocab: the drafter ranks only the first `draft_vocab` token ids, which byte-level
         BPE orders by merge, so roughly by frequency. lanes: the sequences a step can run.
         kv_blocks: blocks of the paged caches, block 0 being `TRASH`. None gives every lane
         `max_seq_len` positions of its own; 0 leaves them to `allocate_kv` and the lanes' tables to
-        the caller."""
+        the caller. kv_dtype: the paged caches' data type, as `kv_dtypes` reads it."""
         self.mesh = mesh
         raw = json.loads((snapshot / "config.json").read_bytes())["text_config"]
         self.cfg = cfg = Qwen4ExpTextConfig.from_dict(raw)
@@ -470,6 +482,7 @@ class Qwen4TT:
         loader = WeightLoader(mesh, cache_dir)
         self.place = place = Placement(mesh)
         self.ops = ops = Ops(place, cfg)
+        ops.attention.kv_dtypes = kv_dtypes(kv_dtype)
         self.num_layers = num_layers or cfg.num_hidden_layers
         ple = cfg.ple_layer_ids or []
         assert cfg.layer_types is not None
@@ -512,10 +525,6 @@ class Qwen4TT:
         _lock(self.embeddings)
         self.embedding_rows = self.embeddings.view(torch.uint16).numpy()
         positions = max_seq_len + MARGIN
-        self.rope_tables = [
-            self._replicated(t.reshape(1, 1, positions, -1), ttnn.ROW_MAJOR_LAYOUT)
-            for t in rope_tables(cfg, positions)
-        ]
         self.ple_table = HostPLE(snapshot)
         self.logit_buffers = {}  # by rows
         self.traces = {}  # by graph: (trace id, outputs)
@@ -578,7 +587,8 @@ class Qwen4TT:
         ops = self.ops.attention
         layers = sum(layer.self_attn is not None for layer in self.layers)
         layers += self.drafter is not None
-        return layers * 2 * ops.n_kv * self.block_size * ops.dim * 2
+        elements = layers * ops.n_kv * self.block_size * ops.dim
+        return sum(elements * KV_BYTES[d] // 1024 for d in ops.kv_dtypes)
 
     def _recurrent(self, lane: int) -> list[ttnn.Tensor]:
         """A lane's state besides the attention caches: GDN and PLE histories."""
@@ -653,7 +663,15 @@ class Qwen4TT:
             x=zeros((1, 1, S * self.hidden // TILE, TILE * n)),
             embed=zeros((1, 1, TILE, self.hidden), layout=tile),
             cur_pos=zeros((n,), ints),
-            rope=(*self.rope_tables, zeros((1, n), ttnn.uint32)),
+            # the rows' cos and sin rows, which `load_positions` writes, and their table rows
+            rope=(
+                zeros((1, 1, TILE, self.cfg.head_dim)),
+                zeros((1, 1, TILE, self.cfg.head_dim)),
+                self._replicated(
+                    torch.arange(n, dtype=torch.int32).reshape(1, n),
+                    dtype=ttnn.uint32,
+                ),
+            ),
             page_table=zeros((n, self.table_width), ints),
             update_pos=[zeros((n,), ints) for _ in range(rows)] if rows > 1 else None,
             meta=zeros((1, 1, lanes, 8), ttnn.uint32),
@@ -692,6 +710,15 @@ class Qwen4TT:
             self.buffers[key] = torch.zeros(shape, dtype=torch.bfloat16)
         return self.buffers[key]
 
+    def rope_rows(self, positions: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+        """The cos and sin rows of the positions as a step's [1, 1, 32, head_dim] tables."""
+        out = []
+        for t in rope_rows(self.cfg, torch.tensor(positions), self.cfg.head_dim):
+            rows = self._buffer(f"rope{len(out)}", (1, 1, TILE, self.cfg.head_dim))
+            rows[0, 0, : len(positions)] = t
+            out.append(rows)
+        return out[0], out[1]
+
     def _ints(self, t, values, dtype=ttnn.int32):
         value = torch.tensor(values, dtype=torch.int32).reshape(tuple(t.shape))
         self._write(t, value, dtype)
@@ -715,7 +742,8 @@ class Qwen4TT:
                 rope.append(p)
                 pos.append(p if t < active else -1)
         self._ints(step.cur_pos, pos)
-        self._ints(step.rope[2], rope, ttnn.uint32)
+        for t, rows in zip(step.rope[:2], self.rope_rows(rope), strict=True):
+            self._write(t, rows)
         tables = [self._table(b) for b in range(step.lanes)]
         if tables != step.tables:
             self._ints(step.page_table, [t for t in tables for _ in range(T)])
@@ -808,10 +836,8 @@ class Qwen4TT:
         block = (first - lead) // self.block_size
         dim = self.cfg.head_dim
         cos, sin = (
-            ttnn.to_layout(
-                ttnn.slice(t, [0, 0, first, 0], [1, 1, first + T, dim]), tile
-            )
-            for t in self.rope_tables
+            put(t.reshape(1, 1, T, dim))
+            for t in rope_rows(self.cfg, torch.arange(first, first + T), dim)
         )
         table = self._table(lane)
         fill = table[block:]

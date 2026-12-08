@@ -143,7 +143,12 @@ def device(args: argparse.Namespace) -> None:
     results = {}
     with open_n300(trace_region_size=400_000_000) as mesh:
         model = Qwen4TT(
-            mesh, root, cache, max_seq_len=-(-longest // 64) * 64, mtp=False
+            mesh,
+            root,
+            cache,
+            max_seq_len=-(-longest // 64) * 64,
+            mtp=False,
+            kv_dtype=args.kv_dtype,
         )
         model.prepare(target=STEP_ROWS, write_logits=True)
         skip = max(max(stops(p), default=0) for p in args.prefill)
@@ -204,6 +209,7 @@ def main() -> None:
     d.add_argument("--widths", type=int, nargs="+", default=[1, 2, 4, 8])
     d.add_argument("--prefill", nargs="+", default=["0"])
     d.add_argument("--out", type=Path)
+    d.add_argument("--kv-dtype", default="bf16", help="bf16, bfp8, bfp4 or k/v")
     args = p.parse_args()
     torch.set_num_threads(16)
     reference(args) if args.command == "reference" else device(args)
