@@ -25,28 +25,6 @@ class Head:
             memory_config=self.program.memory_config(),
         )
 
-    def _upload(self, hidden: torch.Tensor):
-        rows = hidden.reshape(-1, hidden.shape[-1])
-        return ttnn.from_torch(
-            rows[None, None],
-            device=self.mesh,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-        )
-
-    def logits(self, hidden: torch.Tensor):
-        x = self._upload(hidden)
-        out = self.program.allocate_logits(x.shape[2])
-        self.program(x, self.weight, out)
-        return ttnn.to_torch(
-            out, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=-1)
-        )[0, 0]
-
-    def greedy(self, hidden: torch.Tensor):
-        x = self._upload(hidden)
-        best = self.program(x, self.weight)
-        return self.winners(best, x.shape[2])
-
     def winners(self, best, rows):
         """Merge each chip's local argmax, breaking ties by vocabulary order."""
         pairs = ttnn.to_torch(

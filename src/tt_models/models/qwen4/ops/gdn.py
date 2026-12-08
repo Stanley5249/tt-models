@@ -55,21 +55,10 @@ def tiles_wide(t: torch.Tensor) -> torch.Tensor:
     return t.permute(1, 0, 2).reshape(1, 1, TILE, -1)
 
 
-def from_tiles_wide(t: torch.Tensor) -> torch.Tensor:
-    """Inverse of `tiles_wide`."""
-    return t.reshape(TILE, -1, TILE).permute(1, 0, 2)
-
-
 def state_tiles(state: torch.Tensor) -> torch.Tensor:
     """[..., 128, 128] -> [N, 32, 32] tiles in (i, j) order per matrix."""
     s = state.reshape(-1, D_T, TILE, D_T, TILE).permute(0, 1, 3, 2, 4)
     return s.reshape(-1, TILE, TILE)
-
-
-def state_from_tiles(t: torch.Tensor) -> torch.Tensor:
-    """Inverse of `state_tiles`: [N, 32, 32] -> [N // 16, 128, 128]."""
-    s = t.reshape(-1, D_T, D_T, TILE, TILE).permute(0, 1, 3, 2, 4)
-    return s.reshape(-1, DIM, DIM)
 
 
 @dataclass
@@ -213,10 +202,6 @@ class GatedDeltaNet:
         out[self.head_pages(n).reshape(-1)] = t.reshape(-1, TILE, TILE)
         return out
 
-    def from_heads(self, t: torch.Tensor, n: int) -> torch.Tensor:
-        """Inverse of `to_heads`."""
-        return t[self.head_pages(n).reshape(-1)].reshape(self.hv, n, TILE, TILE)
-
     def cache(self) -> GdnCache:
         chips = self.mesh.get_num_devices()
 
@@ -238,22 +223,6 @@ class GatedDeltaNet:
             zeros(self.head_tiles(D_T), f32),
             zeros(self.head_tiles(1), f32),
         )
-
-    def meta(self, accepted: int, last_rows: int) -> ttnn.Tensor:
-        """The meta tensor: `accepted` of the `last_rows` tokens of the last step continue."""
-        assert 0 <= accepted <= last_rows <= MAX_ROWS
-        words = torch.zeros(1, 1, 1, 8, dtype=torch.int32)
-        words[..., 0], words[..., 1] = accepted, max(last_rows, 1)
-        return ttnn.from_torch(
-            words,
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-
-    # ---- the program
 
     def __call__(
         self,

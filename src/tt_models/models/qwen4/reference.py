@@ -35,7 +35,6 @@ class Reference:
         self,
         snapshot: Path,
         *,
-        ple_cache_dir: Path | None = None,
         attn_implementation: str = "eager",
     ):
         raw = json.loads((snapshot / "config.json").read_bytes())["text_config"]
@@ -50,9 +49,7 @@ class Reference:
             layer = cast("Qwen4ExpTextDecoderLayer", self.model.layers[number - 1])
             assert layer.ple is not None
             embedding = layer.ple.ple_embedding
-            embedding.set_submodule(
-                "ngram_embedding", _Rows(HostPLE(snapshot, cache_dir=ple_cache_dir))
-            )
+            embedding.set_submodule("ngram_embedding", _Rows(HostPLE(snapshot)))
         state = {
             k: self.weights.tensor("model.language_model." + k)
             for k in self.model.state_dict()

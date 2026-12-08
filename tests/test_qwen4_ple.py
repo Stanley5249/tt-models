@@ -1,6 +1,5 @@
 import json
 
-import pytest
 import torch
 from safetensors.torch import save_file
 
@@ -43,11 +42,9 @@ def _snapshot(root):
     return table
 
 
-@pytest.mark.parametrize("quantized", [False, True])
-def test_ple_lookup_chunks_and_rollback(tmp_path, quantized):
+def test_ple_lookup_chunks_and_rollback(tmp_path):
     table = _snapshot(tmp_path)
-    cache = tmp_path / "converted" if quantized else None
-    ple = HostPLE(tmp_path, cache_dir=cache)
+    ple = HostPLE(tmp_path)
     tokens = torch.tensor([[1, 3, 29, 5, 4, 17, 20], [29, 2, 9, 11, 4, 29, 29]])
     expected_ids = []
     for seq in tokens.tolist():
@@ -62,13 +59,6 @@ def test_ple_lookup_chunks_and_rollback(tmp_path, quantized):
     ids = torch.tensor(expected_ids)
     torch.testing.assert_close(torch.from_numpy(ple.row_ids(tokens)), ids)
     expected = table[ids]
-    if quantized:
-        values = expected.float()
-        scale = values.abs().amax(dim=-1, keepdim=True) / 7
-        expected = (
-            torch.round(values / scale.masked_fill(scale == 0, 1)) * scale
-        ).bfloat16()
-        ple = HostPLE(tmp_path, cache_dir=cache)
     out = ple.lookup(tokens)
     torch.testing.assert_close(out, expected.flatten(-2), rtol=0, atol=0)
     # One speculative branch consumed an EOS. Resuming the other branch uses
