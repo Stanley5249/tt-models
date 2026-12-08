@@ -39,20 +39,27 @@ class DeviceGDNCache(LinearAttentionLayer):
 class ResidentGDNBlock(torch.nn.Module):
     """Run host prefill and keep residuals on-device between consecutive GDN blocks."""
 
-    def __init__(self, host, device: DeviceBlock, index: int, *, run_end: bool):
+    def __init__(
+        self, host, device: DeviceBlock, index: int, *, run_end: bool, next_qsa=False
+    ):
         super().__init__()
         self.host = host
         self.accelerator = device
         self.index = index
         self.run_end = run_end
+        self.next_qsa = next_qsa
 
-    def forward(self, x, *args, cache=None, device_decode=False, **kwargs):
+    def forward(
+        self, x, *args, cache=None, device_decode=False, qsa_step=None, **kwargs
+    ):
         state = cache.layers[self.index] if cache is not None else None
         if not isinstance(state, DeviceGDNCache):
             return self.host(x, *args, cache=cache, **kwargs)
 
         if device_decode:
-            return self._decode(x, state)
+            return self._decode(
+                x, state, self.run_end or (self.next_qsa and qsa_step is None)
+            )
 
         if state.device_state is not None:
             history, recurrent = self.accelerator.gdn.export_state(state.device_state)
@@ -63,7 +70,7 @@ class ResidentGDNBlock(torch.nn.Module):
             state.device_state = state.accepted_state = None
         return self.host(x, *args, cache=cache, **kwargs)
 
-    def _decode(self, x, state: DeviceGDNCache):
+    def _decode(self, x, state: DeviceGDNCache, run_end: bool):
         device = self.accelerator
         if state.device_state is None:
             history = state.conv_states[0]
@@ -80,4 +87,4 @@ class ResidentGDNBlock(torch.nn.Module):
             activation, state.device_state
         )
         state.cumulative_length_linear.add_(activation.shape[2])
-        return device.download(output) if self.run_end else output
+        return device.download(output) if run_end else output

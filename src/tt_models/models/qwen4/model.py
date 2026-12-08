@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
+import numpy as np
 import torch
 import ttnn
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
@@ -40,7 +41,12 @@ from tt_models.models.qwen4.linear_attention import (
 )
 from tt_models.models.qwen4.moe import Moe, MoeOps
 from tt_models.models.qwen4.ops.gdn import GdnCache
-from tt_models.models.qwen4.ops.hyper import HyperMix, HyperWeights, to_row_tiles
+from tt_models.models.qwen4.ops.hyper import (
+    HyperMix,
+    HyperWeights,
+    from_row_tiles,
+    to_row_tiles,
+)
 from tt_models.models.qwen4.ple import HostPLE
 from tt_models.models.qwen4.ple_block import PleBlock, from_streams, to_streams
 
@@ -81,6 +87,19 @@ def _lock(t: torch.Tensor):
     size = t.numel() * t.element_size()
     if libc.mlock(ctypes.c_void_p(t.data_ptr()), ctypes.c_size_t(size)) != 0:
         warnings.warn(f"mlock: {os.strerror(ctypes.get_errno())}", stacklevel=2)
+
+
+@dataclass
+class Candidates:
+    """A greedy result to rescore on the host: the coarse head's pairs, with every worker's best
+    token, and the head input."""
+
+    pairs: ttnn.Tensor
+    mixed: ttnn.Tensor
+
+    def deallocate(self, force: bool = True):
+        self.pairs.deallocate(force)
+        self.mixed.deallocate(force)
 
 
 def _free(*tensors):
@@ -365,9 +384,9 @@ class Qwen4TT:
         self.final_hyper = ops.upload_hyper(weights, PREFIX + "hyper_connection_mixer.")
         self.drafter = Drafter(loader, weights, cfg, ops) if mtp else None
 
-        def head(dtype, name, vocab=self.vocab):
+        def head(dtype, name, vocab=self.vocab, candidates=False):
             assert vocab % (self.tp * TILE) == 0
-            program = LmHead(place, H, vocab // self.tp, dtype)
+            program = LmHead(place, H, vocab // self.tp, dtype, candidates)
             weight = loader.put(
                 name,
                 lambda: linear_blocks(
@@ -384,6 +403,14 @@ class Qwen4TT:
             return program, weight
 
         self.lm_head, self.lm_head_weight = head(ttnn.bfloat8_b, "lm_head")
+        # Greedy steps: a BFP4 head names the best token of every worker's part of the vocabulary,
+        # and the host scores them exactly with the BF16 head.
+        self.coarse_head, self.coarse_head_weight = head(
+            ttnn.bfloat4_b, "lm_head_bfp4", candidates=True
+        )
+        self.head_table = weights.tensor("lm_head.weight").clone()
+        _lock(self.head_table)
+        self.head_rows = self.head_table.view(torch.uint16).numpy()
         # Drafts need not be exact, only likely: the drafter's copy of the head reads half the bytes.
         self.draft_head, self.draft_head_weight = None, None
         if mtp:
@@ -599,8 +626,10 @@ class Qwen4TT:
         _free(x, y, w)
         return streams, self._head(mixed, step.rows, logits)
 
-    def _head(self, mixed, rows: int, logits: bool) -> ttnn.Tensor:
-        """The best pairs, or with `logits` the logits buffer."""
+    def _head(self, mixed, rows: int, logits: bool):
+        """The `Candidates`, or with `logits` the logits buffer."""
+        if not logits:
+            return Candidates(self.coarse_head(mixed, self.coarse_head_weight), mixed)
         buffer = None
         if logits:
             if rows not in self.logits:
@@ -614,7 +643,10 @@ class Qwen4TT:
         return buffer
 
     def greedy(self, best, rows: int) -> list[int]:
-        """The most likely token of every row from the best pairs of both chips."""
+        """The most likely token of every row from the best pairs of both chips, or from the
+        exact scores of the `Candidates`."""
+        if isinstance(best, Candidates):
+            return self.rescore(best, rows)
         pairs = ttnn.to_torch(
             best, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)
         )
@@ -622,6 +654,17 @@ class Qwen4TT:
         scores = cells[..., 0].contiguous().view(torch.float32)
         winners = cells[..., 1].long()
         return winners.gather(0, scores.argmax(0, keepdim=True))[0].tolist()
+
+    def rescore(self, best: Candidates, rows: int) -> list[int]:
+        """The argmax of the BF16 head over the workers' tokens; ties go to the lowest id."""
+        composer = ttnn.ConcatMeshToTensor(self.mesh, dim=0)
+        pairs = ttnn.to_torch(best.pairs, mesh_composer=composer)
+        tokens = pairs.reshape(self.tp, -1, TILE, 2)[:, 1:, :rows, 1]
+        ids = np.sort(tokens.permute(2, 0, 1).reshape(rows, -1).numpy(), axis=1)
+        x = from_row_tiles(ttnn.to_torch(best.mixed, mesh_composer=composer)[0], rows)
+        w = (self.head_rows[ids].astype(np.uint32) << 16).view(np.float32)
+        scores = np.einsum("rch,rh->rc", w, x.float().numpy())
+        return ids[np.arange(rows), scores.argmax(1)].tolist()
 
     def host_logits(self, buffer, rows: int) -> torch.Tensor:
         out = ttnn.to_torch(

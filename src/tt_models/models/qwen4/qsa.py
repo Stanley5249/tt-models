@@ -1,7 +1,7 @@
 """Reuse complete QSA groups across decoder steps and verify rows."""
 
 from types import MethodType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from transformers.cache_utils import (
@@ -16,6 +16,9 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
+
+if TYPE_CHECKING:
+    from tt_models.models.qwen4.device_qsa import DeviceQSA, QSAPages
 
 
 def _append_rows(
@@ -91,11 +94,57 @@ class _GroupedKeys(DynamicIndexedLayer):
             ]
 
 
-def new_cache(config) -> DynamicCache:
+class DeviceQSACache(_GroupedKeys):
+    """Keep host prefill and append device-written rows when returning to it."""
+
+    def __init__(self):
+        super().__init__()
+        self.pages: QSAPages | None = None
+
+    def get_seq_length(self) -> int:
+        return self.pages.length if self.pages is not None else super().get_seq_length()
+
+    def crop(self, tokens_to_remove: int) -> None:
+        if self.pages is None:
+            super().crop(tokens_to_remove)
+        elif tokens_to_remove < 0:
+            if self.pages.length + tokens_to_remove < super().get_seq_length():
+                raise ValueError("QSA cannot reject its host prefill")
+            self.pages.length += tokens_to_remove
+            if self.indexer_position_ids is not None:
+                self.indexer_position_ids = self.indexer_position_ids[
+                    ..., :tokens_to_remove
+                ]
+        elif tokens_to_remove != 0:
+            raise ValueError("QSA rollback requires a nonpositive token count")
+
+    def reset(self) -> None:
+        self.pages = None
+        super().reset()
+
+    def restore_host(self, device: "DeviceQSA") -> None:
+        """Download only committed rows from the decode run."""
+        assert self.pages is not None
+        start = super().get_seq_length()
+        tail = (
+            device.download_tail(self.pages, start)
+            if self.pages.length > start
+            else None
+        )
+        self.pages = None
+        if tail is not None:
+            keys, values, raw = tail
+            self.update(keys, values)
+            self.update_indexer(raw)
+
+
+def new_cache(config, device_qsa_layers=()) -> DynamicCache:
     cache = DynamicCache(config=config)
     for idx, layer in enumerate(cache.layers):
         if isinstance(layer, DynamicIndexedLayer):
-            cache.layers[idx] = _GroupedKeys()
+            cache.layers[idx] = (
+                DeviceQSACache() if idx in device_qsa_layers else _GroupedKeys()
+            )
         elif isinstance(layer, LinearAttentionLayer) and idx + 1 not in (
             config.ple_layer_ids or []
         ):

@@ -8,7 +8,8 @@ updates the decode inputs for the next step.
 
 A greedy step needs no logits: without a logits buffer the workers only keep the
 maxima, and every tie goes to the lowest token id, so the token is the exact argmax
-of the full head.
+of the full head. With `candidates` the result also holds every worker's pair, the
+best token of its part of the vocabulary, for an exact rescoring of a coarse head.
 """
 
 import ttnn
@@ -33,8 +34,11 @@ BEST_WORDS = 2 * TILE  # (value bits, token id) per user
 class LmHead(DramLinear):
     CB_BEST, CB_ROWS, CB_MAX = 2, 3, 5
 
-    def __init__(self, place, hidden: int, vocab_local: int, dtype):
+    def __init__(
+        self, place, hidden: int, vocab_local: int, dtype, candidates: bool = False
+    ):
         super().__init__(place, hidden, vocab_local, 4, dtype, out_dtype=ttnn.float32)
+        self.candidates = candidates
 
     def allocate_logits(self, batch: int):
         """One row-major DRAM page of this chip's logits per user."""
@@ -48,10 +52,12 @@ class LmHead(DramLinear):
 
     def __call__(self, x, weight, logits=None):
         """x: `row_tiles` tensor of B users, or [1, 1, B, H] TILE. Writes the logits, if a buffer is given;
-        returns [1, 1, 1, 64] uint32 (value bits, token) pairs."""
+        returns [1, 1, 1, 64] uint32 (value bits, token) pairs; with `candidates` [1, 1, 1,
+        64 * (1 + workers)]: the best pairs, then every worker's."""
         mesh = self.place.mesh
+        slots = 1 + self.place.stride if self.candidates else 1
         best = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, 1, BEST_WORDS]),
+            ttnn.Shape([1, 1, 1, BEST_WORDS * slots]),
             ttnn.uint32,
             ttnn.ROW_MAJOR_LAYOUT,
             mesh,
@@ -121,6 +127,8 @@ class LmHead(DramLinear):
         ] + on_hub(x)
         if logits is None:
             defines += [("NO_LOGITS", "1"), ("BLOCK_MAX", str(self.CB_MAX))]
+        if self.candidates:
+            defines.append(("ALL_BEST", "1"))
         kernels = place.stream_kernels(
             workers,
             "linear_reader.cpp",

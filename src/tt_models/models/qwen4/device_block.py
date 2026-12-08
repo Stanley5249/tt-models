@@ -1,4 +1,4 @@
-"""Wormhole GDN decoder block with resident residuals and experts."""
+"""Wormhole decoder blocks with resident residuals and experts."""
 
 import torch
 import ttnn
@@ -10,8 +10,8 @@ from tt_models.models.qwen4.device_gdn import DeviceGDN, GDNState
 from tt_models.models.qwen4.residual import GatedResidual
 
 
-class DeviceBlock:
-    """Execute a complete GDN layer in tiled BF16 residual layout."""
+class ResidentBlock:
+    """Shared gated residual and MoE operations in tiled BF16 layout."""
 
     def __init__(
         self, loader: WeightLoader, weights: Weights, index: int, config, layer
@@ -20,9 +20,6 @@ class DeviceBlock:
         self.experts = layer.get_submodule("mlp.experts")
         self.op = self.experts.op
         prefix = f"model.language_model.layers.{index}"
-        self.gdn = DeviceGDN(
-            loader, weights, prefix + ".linear_attn", config, self.op.place
-        )
         self.attn_mix = GatedResidual(
             self.mesh, layer.get_submodule("attn_hyper_connection")
         )
@@ -68,14 +65,6 @@ class DeviceBlock:
             hidden, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)
         )[0]
 
-    def attention(self, hidden, state: GDNState):
-        """Return attention output, accepted-prefix state, and final state."""
-        if hidden.shape[2] == 2:
-            output, (accepted, complete) = self.gdn.verify(hidden, state)
-            return output, accepted, complete
-        output, complete = self.gdn(hidden, state)
-        return output, None, complete
-
     def moe(self, hidden):
         """Run top-k routing, tensor-parallel routed experts and the shared expert."""
 
@@ -95,9 +84,30 @@ class DeviceBlock:
         )
         return routed + shared * ttnn.sigmoid(coefficient)
 
+    def finish(self, attention, injection):
+        """Inject the attention result and run the second half of the block."""
+        residual = self.attn_mix.inject(attention, injection)
+        mixed, injection = self.moe_mix.mix(residual)
+        return self.moe_mix.inject(self.moe(mixed), injection)
+
+
+class DeviceBlock(ResidentBlock):
+    """Execute a complete GDN layer in tiled BF16 residual layout."""
+
+    def __init__(self, loader, weights, index, config, layer):
+        super().__init__(loader, weights, index, config, layer)
+        prefix = f"model.language_model.layers.{index}.linear_attn"
+        self.gdn = DeviceGDN(loader, weights, prefix, config, self.op.place)
+
+    def attention(self, hidden, state: GDNState):
+        """Return attention output, accepted-prefix state, and final state."""
+        if hidden.shape[2] == 2:
+            output, (accepted, complete) = self.gdn.verify(hidden, state)
+            return output, accepted, complete
+        output, complete = self.gdn(hidden, state)
+        return output, None, complete
+
     def __call__(self, hidden, state: GDNState):
         mixed, injection = self.attn_mix.mix(hidden)
         attention, accepted, complete = self.attention(mixed, state)
-        residual = self.attn_mix.inject(attention, injection)
-        mixed, injection = self.moe_mix.mix(residual)
-        return self.moe_mix.inject(self.moe(mixed), injection), accepted, complete
+        return self.finish(attention, injection), accepted, complete

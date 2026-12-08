@@ -18,7 +18,12 @@ constexpr uint32_t SLOT = 256;
 FORCE_INLINE int32_t fkey(uint32_t bits) { return (bits & 0x80000000u) ? int32_t(0x80000000u - bits) : int32_t(bits); }
 
 void kernel_main() {
-    const auto s_b = TensorAccessor(b_args, get_arg_val<uint32_t>(1), SLOT);
+#ifdef ALL_BEST  // the result holds the workers' pairs after the best ones
+    constexpr uint32_t PAGE = (1 + STRIDE) * SLOT;
+#else
+    constexpr uint32_t PAGE = SLOT;
+#endif
+    const auto s_b = TensorAccessor(b_args, get_arg_val<uint32_t>(1), PAGE);
     const uint32_t x = get_write_ptr(CB_X);
     const uint32_t src = local_input<BF16_TILE>(x_args, get_arg_val<uint32_t>(0), x, K_T);
     noc_async_write_multicast(src, get_noc_multicast_addr(X0, Y0, X1, Y1, x), K_T * BF16_TILE, DESTS);
@@ -47,6 +52,6 @@ void kernel_main() {
         out[2 * b] = out[(1 + top) * (SLOT / 4) + 2 * b];
         out[2 * b + 1] = out[(1 + top) * (SLOT / 4) + 2 * b + 1];
     }
-    noc_async_write(base, s_b.get_noc_addr(0), SLOT);
+    noc_async_write(base, s_b.get_noc_addr(0), PAGE);
     noc_async_write_barrier();
 }
