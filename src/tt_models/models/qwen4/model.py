@@ -280,17 +280,28 @@ class Qwen4TT:
         ]
         self.final_hyper = ops.upload_hyper(weights, PREFIX + "hyper_connection_mixer.")
         self.drafter = Drafter(loader, weights, cfg, ops) if mtp else None
-        self.lm_head = LmHead(place, H, self.vocab // self.tp, ttnn.bfloat8_b)
-        self.lm_head_weight = loader.put(
-            "lm_head",
-            lambda: linear_blocks(
-                list(weights.tensor("lm_head.weight").T.chunk(self.tp, dim=-1)),
-                self.lm_head.cols,
-            ),
-            ttnn.bfloat8_b,
-            shard_dim=0,
-            memory_config=self.lm_head.memory_config(),
-        )
+
+        def head(dtype, name):
+            program = LmHead(place, H, self.vocab // self.tp, dtype)
+            weight = loader.put(
+                name,
+                lambda: linear_blocks(
+                    list(weights.tensor("lm_head.weight").T.chunk(self.tp, dim=-1)),
+                    program.cols,
+                ),
+                dtype,
+                shard_dim=0,
+                memory_config=program.memory_config(),
+            )
+            return program, weight
+
+        self.lm_head, self.lm_head_weight = head(ttnn.bfloat8_b, "lm_head")
+        # Drafts need not be exact, only likely: the drafter's copy of the head reads half the bytes.
+        self.draft_head, self.draft_head_weight = None, None
+        if mtp:
+            self.draft_head, self.draft_head_weight = head(
+                ttnn.bfloat4_b, "lm_head_bfp4"
+            )
         self.embeddings = weights.tensor(PREFIX + "embed_tokens.weight")  # host, mapped
         self.rope_tables = [
             self._replicated(t.reshape(1, 1, max_seq_len, -1), ttnn.ROW_MAJOR_LAYOUT)
@@ -490,8 +501,11 @@ class Qwen4TT:
     def draft_graph(self, streams, step: Step):
         """The drafter's device graph on the first `step.rows` rows of the target streams."""
         assert self.drafter is not None
+        assert self.draft_head is not None
         mixed = self.drafter.forward(streams, step, self.draft_state, step.rows)
-        return self._head(mixed, step.rows, False)
+        best = self.draft_head(mixed, self.draft_head_weight)
+        mixed.deallocate(True)
+        return best
 
     # -- traces --------------------------------------------------------------
 
