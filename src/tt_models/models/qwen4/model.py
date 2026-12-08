@@ -12,8 +12,11 @@ next token. A target step verifies the last token and a draft as two rows; the n
 draft's row of the recurrent states only if the draft was right (see `Step.keep`).
 """
 
+import ctypes
 import json
+import os
 import time
+import warnings
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -55,6 +58,15 @@ class Step:
     ple_keep: ttnn.Tensor  # PLE: the rows of the last step that continue (`keep_host`)
     rows: int
     loaded: bool = False  # whether the page table holds the sequence's pages
+
+
+def _lock(t: torch.Tensor):
+    """Keep a host tensor in RAM: the decode loop reads it on the critical path, and a page that the
+    kernel swapped out costs a disk read."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    size = t.numel() * t.element_size()
+    if libc.mlock(ctypes.c_void_p(t.data_ptr()), ctypes.c_size_t(size)) != 0:
+        warnings.warn(f"mlock: {os.strerror(ctypes.get_errno())}", stacklevel=2)
 
 
 def _free(*tensors):
@@ -288,10 +300,9 @@ class Qwen4TT:
         ]
         # The layers up to the PLE layer use TTNN ops on the whole grid; the others run next to the
         # prefetcher, which streams their static weights on cores of its own.
-        self.split = 1 + max(
-            (i for i, layer in enumerate(self.layers) if layer.ple is not None),
-            default=-1,
-        )
+        ple_layers = [i for i, layer in enumerate(self.layers) if layer.ple is not None]
+        self.ple_at = min(ple_layers, default=0)  # the host writes the n-gram rows before it
+        self.split = 1 + max(ple_layers, default=-1)
         self.prefetcher = Prefetcher(place)
         for layer in self.layers[self.split :]:
             layer.plan(self.prefetcher)
@@ -321,6 +332,8 @@ class Qwen4TT:
             )
         # host RAM: a mapped table would fault on the first use of a token
         self.embeddings = weights.tensor(PREFIX + "embed_tokens.weight").clone()
+        _lock(self.embeddings)
+        self.embedding_rows = self.embeddings.view(torch.uint16).numpy()
         self.rope_tables = [
             self._replicated(t.reshape(1, 1, max_seq_len, -1), ttnn.ROW_MAJOR_LAYOUT)
             for t in rope_tables(cfg, max_seq_len)
@@ -459,21 +472,27 @@ class Qwen4TT:
         step: Step,
         tokens: list[int],
         target: bool = True,
-        ple: torch.Tensor | None = None,
+        ple: bool = True,
     ):
-        """Write the inputs of `tokens` into `step`: a target step, or a drafter step.
-        ple: the n-gram rows, if known already."""
+        """Write the inputs of `tokens` into `step`: a target step, or a drafter step. Without
+        `ple`, the n-gram rows of a target step come later, with `load_ple`."""
         rows = step.rows
         assert len(tokens) == rows
-        emb = self.embeddings[torch.tensor(tokens)]  # [R, H]
+        # numpy: a torch gather wakes its thread pool, which costs more than the gather
+        emb = torch.from_numpy(self.embedding_rows[tokens]).view(torch.bfloat16)  # [R, H]
         if not target:
             embed = self._buffer("embed", (1, 1, TILE, self.hidden))
             embed[0, 0, :rows] = emb
             self._write(step.embed, embed, layout=ttnn.TILE_LAYOUT)
             return
         self._write(step.x, to_row_tiles(emb.repeat(1, self.streams)))
-        e = self._buffer(f"ple{rows}", (1, 1, TILE, self.cfg.ple_embed_dim or 0))
-        e[0, 0, :rows] = self.ple_rows(tokens) if ple is None else ple
+        if ple:
+            self.load_ple(step, self.ple_rows(tokens))
+
+    def load_ple(self, step: Step, ple: torch.Tensor):
+        """Write the n-gram rows [R, E] of a target step."""
+        e = self._buffer(f"ple{step.rows}", (1, 1, TILE, self.cfg.ple_embed_dim or 0))
+        e[0, 0, : step.rows] = ple
         self._write(step.ple, e, layout=ttnn.TILE_LAYOUT)
 
     def load_step(
@@ -488,24 +507,29 @@ class Qwen4TT:
     def forward(self, step: Step, logits: bool = False):
         """The target's device graph of a step, eager and without the prefetcher. Returns (the
         residual streams before the final mix, the logits buffer or the best (value, token) pairs)."""
-        return self.forward_tail(step, *self.forward_head(step), logits, prefetch=False)
+        head = self.forward_head(step, *self.forward_embed(step))
+        return self.forward_tail(step, *head, logits, prefetch=False)
 
-    def forward_head(self, step: Step):
-        """The layers before `split`, on the whole grid: returns the next (x, y, w)."""
+    def _layers(self, first: int, end: int, step: Step, x, y=None, w=None):
+        for i in range(first, end):
+            x, y, w = self.layers[i].decode(x, y, w, step, self.states[i])
+        return x, y, w
+
+    def forward_embed(self, step: Step):
+        """The layers before the PLE layer, on the whole grid: returns the next (x, y, w)."""
         # the layers free their inputs; the step's input stays for the next run of a trace
         x = ttnn.clone(step.x, memory_config=ttnn.L1_MEMORY_CONFIG)
-        y = w = None
-        for layer, state in zip(self.layers[: self.split], self.states):
-            x, y, w = layer.decode(x, y, w, step, state)
-        return x, y, w
+        return self._layers(0, self.ple_at, step, x)
+
+    def forward_head(self, step: Step, x, y, w):
+        """The layers from the PLE layer to `split`, on the whole grid."""
+        return self._layers(self.ple_at, self.split, step, x, y, w)
 
     def forward_tail(self, step: Step, x, y, w, logits=False, prefetch=True):
         """The other layers and the head; with `prefetch` the grid must be split."""
         if prefetch:
             self.prefetcher.start()
-        tail = zip(self.layers[self.split :], self.states[self.split :])
-        for layer, state in tail:
-            x, y, w = layer.decode(x, y, w, step, state)
+        x, y, w = self._layers(self.split, len(self.layers), step, x, y, w)
         self.prefetcher.stop()
         mixed, streams, _ = self.ops.hyper(x, self.final_hyper, y, w)
         _free(x, y, w)
@@ -594,13 +618,14 @@ class Qwen4TT:
         streams = {}
         for r in target:
             step = self.steps[r]
-            head = self.forward_head(step)  # compiles the programs
+            head = self.forward_head(step, *self.forward_embed(step))  # compiles
             place.split_grid(True)
             _free(*self.forward_tail(step, *head))
             place.split_grid(False)
-            # The tail frees the head's outputs, whose addresses later graphs may take. Only the
-            # tail reads them, right after the head.
-            head = capture(("head", r), partial(self.forward_head, step))
+            # A graph frees the outputs of the one before, whose addresses later graphs may take.
+            # Only the next graph reads them, right after.
+            embed = capture(("embed", r), partial(self.forward_embed, step))
+            head = capture(("head", r), partial(self.forward_head, step, *embed))
             place.split_grid(True)
             tail = capture(("target", r), partial(self.forward_tail, step, *head))
             place.split_grid(False)
@@ -618,8 +643,12 @@ class Qwen4TT:
         ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
         return out
 
-    def launch_target(self, rows: int):
-        """Start a target step of `rows` rows: returns its (streams, best pairs)."""
+    def launch_target(self, rows: int, ple=None):
+        """Start a target step of `rows` rows: returns its (streams, best pairs). ple: a function
+        that writes the n-gram rows, which runs while the layers before the PLE layer run."""
+        self.launch(("embed", rows))
+        if ple is not None:
+            ple()
         self.launch(("head", rows))
         self.place.split_grid(True)
         out = self.launch(("target", rows))
@@ -668,13 +697,21 @@ class Qwen4TT:
         step = self.steps[len(rows)]
         self.load_positions(step, self.position)
         self.load_state(step)
-        ple = None
+        head = None
         t0 = time.perf_counter()
         # The host writes every input that does not wait for a token while the graph before runs.
         while len(out) < count:
             first = self.position
-            self.load_tokens(step, rows, ple=ple)
-            _, best = self.launch_target(len(rows))
+            self.load_tokens(step, rows, ple=False)
+
+            def ple(step=step, rows=rows, head=head):
+                if head is None:
+                    self.load_ple(step, self.ple_rows(rows))
+                else:  # the draft's rows, while the first layers run
+                    tail = self.ple_rows(rows[1:], tuple(rows[:1]))
+                    self.load_ple(step, torch.cat([head, tail]))
+
+            _, best = self.launch_target(len(rows), ple)
             steps += 1
             if mtp:
                 for k in range(1, len(rows) + 1):
@@ -684,7 +721,7 @@ class Qwen4TT:
             self.accept(rows, keep)
             out += got[:keep]  # with a right draft, got[0] is the draft
             token = out[-1]
-            ple = None
+            head = None
             if mtp:
                 key = (len(rows), keep)
                 self.load_tokens(
@@ -699,5 +736,4 @@ class Qwen4TT:
                 head = self.ple_rows([token])  # while the drafter runs
                 draft = self.greedy(best, keep)[-1]
                 rows = [token, draft]
-                ple = torch.cat([head, self.ple_rows([draft], (token,))])
         return out[:count], steps, time.perf_counter() - t0
