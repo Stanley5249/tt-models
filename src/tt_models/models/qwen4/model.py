@@ -41,6 +41,7 @@ from tt_models.models.qwen4.ple_block import PleBlock, from_streams, to_streams
 
 PREFIX = "model.language_model."
 STEP_ROWS = (1, 2, 4, 8)  # tokens per step: the tile heights
+DRAFT_VOCAB = 65536  # drafts from more ids are not accepted more often
 
 
 @dataclass
@@ -268,7 +269,10 @@ class Qwen4TT:
         block_size: int = 64,
         num_layers: int | None = None,
         mtp: bool = True,
+        draft_vocab: int | None = DRAFT_VOCAB,
     ):
+        """draft_vocab: the drafter ranks only the first `draft_vocab` token ids, which byte-level
+        BPE orders by merge, so roughly by frequency."""
         self.mesh = mesh
         raw = json.loads((snapshot / "config.json").read_bytes())["text_config"]
         self.cfg = cfg = Qwen4ExpTextConfig.from_dict(raw)
@@ -309,12 +313,16 @@ class Qwen4TT:
         self.final_hyper = ops.upload_hyper(weights, PREFIX + "hyper_connection_mixer.")
         self.drafter = Drafter(loader, weights, cfg, ops) if mtp else None
 
-        def head(dtype, name):
-            program = LmHead(place, H, self.vocab // self.tp, dtype)
+        def head(dtype, name, vocab=self.vocab):
+            assert vocab % (self.tp * TILE) == 0
+            program = LmHead(place, H, vocab // self.tp, dtype)
             weight = loader.put(
                 name,
                 lambda: linear_blocks(
-                    list(weights.tensor("lm_head.weight").T.chunk(self.tp, dim=-1)),
+                    list(
+                        weights.tensor("lm_head.weight")[:vocab]
+                        .T.chunk(self.tp, dim=-1)
+                    ),
                     program.cols,
                 ),
                 dtype,
@@ -327,9 +335,9 @@ class Qwen4TT:
         # Drafts need not be exact, only likely: the drafter's copy of the head reads half the bytes.
         self.draft_head, self.draft_head_weight = None, None
         if mtp:
-            self.draft_head, self.draft_head_weight = head(
-                ttnn.bfloat4_b, "lm_head_bfp4"
-            )
+            vocab = draft_vocab or self.vocab
+            name = "lm_head_bfp4" + ("" if vocab == self.vocab else f"_{vocab}")
+            self.draft_head, self.draft_head_weight = head(ttnn.bfloat4_b, name, vocab)
         # host RAM: a mapped table would fault on the first use of a token
         self.embeddings = weights.tensor(PREFIX + "embed_tokens.weight").clone()
         _lock(self.embeddings)
