@@ -1,0 +1,41 @@
+[
+  {
+    "prompt": "Write a short Python function that checks whether a number is prime.",
+    "first_diff": [
+      128,
+      19,
+      128
+    ],
+    "rates": [
+      60.6889996032675,
+      101.05780892850285,
+      147.19936432118217
+    ]
+  },
+  {
+    "prompt": "The history of the printing press begins in",
+    "first_diff": [
+      128,
+      3,
+      3
+    ],
+    "rates": [
+      61.87271637527685,
+      95.14516627282168,
+      125.36313344122443
+    ]
+  },
+  {
+    "prompt": "What is the capital of France? Answer in three words.",
+    "first_diff": [
+      128,
+      31,
+      90
+    ],
+    "rates": [
+      62.10440268749186,
+      95.2697624500126,
+      107.70982929532092
+    ]
+  }
+]

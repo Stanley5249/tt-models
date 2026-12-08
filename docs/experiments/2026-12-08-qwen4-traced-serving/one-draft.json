@@ -1,0 +1,52 @@
+{
+  "date": "20261208-121010",
+  "endpoint_type": "openai-chat",
+  "backend": "openai-chat",
+  "label": null,
+  "model_id": "qwen4",
+  "num_prompts": 2,
+  "request_rate": "inf",
+  "burstiness": 1.0,
+  "max_concurrency": 1,
+  "duration": 3.646313666999049,
+  "completed": 2,
+  "failed": 0,
+  "total_input_tokens": 300,
+  "total_output_tokens": 256,
+  "request_throughput": 0.5484991645400652,
+  "request_goodput": null,
+  "output_throughput": 70.20789306112835,
+  "total_token_throughput": 152.48276774213812,
+  "latencies": [
+    1.8086422299966216,
+    1.8371891589995357
+  ],
+  "queue_times": [
+    6.0897000366821885e-05,
+    1.808885733000352
+  ],
+  "max_output_tokens_per_s": 81.2972972972972,
+  "max_concurrent_requests": 2,
+  "rtfx": 0.0,
+  "spec_decode_acceptance_rate": 71.62162162162163,
+  "spec_decode_acceptance_length": 1.7162162162162162,
+  "spec_decode_num_drafts": 148,
+  "spec_decode_draft_tokens": 148,
+  "spec_decode_accepted_tokens": 106,
+  "spec_decode_verified_tokens": 148,
+  "spec_decode_per_position_acceptance_rates": [
+    0.7162162162162162
+  ],
+  "mean_ttft_ms": 537.9621774991392,
+  "median_ttft_ms": 537.9621774991392,
+  "std_ttft_ms": 1.782819497748278,
+  "p99_ttft_ms": 539.7093406069325,
+  "mean_tpot_ms": 10.117744228338108,
+  "median_tpot_ms": 10.117744228338108,
+  "std_tpot_ms": 0.1264274330646095,
+  "p99_tpot_ms": 10.241643112741423,
+  "mean_itl_ms": 17.364236716201884,
+  "median_itl_ms": 17.315143002633704,
+  "std_itl_ms": 0.6874817899987146,
+  "p99_itl_ms": 19.138500053450116
+}

@@ -25,3 +25,17 @@ pixi run python ../vllm-tenstorrent/scripts/bench_agentic.py --label qwen4 \
 ```
 
 See the [bring-up measurements](experiments/2026-12-08-qwen4-n300d.md) for measured throughput, accuracy and context.
+
+## Single-request traced serving
+
+For a single request within the dense causal attention window, use the same checkpoint and Rust frontend with the target-only device decoder. The server returns target logits to the backend sampler, including for constrained decoding and logprobs.
+
+```sh
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 VLLM_USE_RUST_FRONTEND=1 pixi run vllm serve "$snapshot" \
+    --host 127.0.0.1 --served-model-name qwen4 --language-model-only --trust-remote-code \
+    --max-model-len 2048 --max-num-seqs 1 --max-num-batched-tokens 256 \
+    --no-enable-prefix-caching --no-async-scheduling \
+    --additional-config '{"tenstorrent":{"model":"tt_models.models.qwen4.traced:TracedQwen4"}}'
+```
+
+Packed trace weights live under `cache/qwen4-decode/`. See the [serving benchmark and verification-width experiment](experiments/2026-12-08-qwen4-traced-serving.md).
