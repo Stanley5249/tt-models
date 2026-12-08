@@ -222,7 +222,7 @@ def gather_kv(
     pos_bytes = pos.shape[-1] * 4
     io = [k_cache, v_cache, sel, table, pos, kc, vc, cpos]
     ct = [page, row, exp, select_cores, seg, per_row, s_tiles, table_bytes, pos_bytes]
-    ct += [rows, chunk // TILE] + accessor_args(*io)
+    ct += [rows, chunk // TILE]
     addr = [t.buffer_address() for t in io]
     rt = {
         cores[r * per_row + j]: addr + [r, j]
@@ -233,11 +233,14 @@ def gather_kv(
     def up(x):
         return -(-x // 32) * 32
 
-    size = 2 * up(pos_bytes) + up(select_cores * seg * 4) + up(table_bytes)
-    size += 2 * 8 * page + 2 * 8 * 8 * 64 + 32 * select_cores
+    head = up(pos_bytes) + 32 * select_cores + 64 + up(table_bytes)  # per cache
+    size = 2 * head + 2 * 8 * page + 2 * 8 * 8 * 64 + 32 * select_cores + up(pos_bytes)
+    # K on one data movement RISC, V on the other
+    configs = (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())
     program = ttnn.ProgramDescriptor(
         kernels=[
-            _kernel("qsa_gather.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)
+            _kernel("qsa_gather.cpp", where, config, ct + [i] + accessor_args(*io), rt)
+            for i, config in enumerate(configs)
         ],
         semaphores=[],
         cbs=[cb(0, 1, ttnn.uint32, where, page_size=size)],

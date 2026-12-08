@@ -7,8 +7,10 @@
 // BFP4 tiles start with the 64 shared exponents (one per face row) and then the face rows of 16 / 8 bytes.
 //
 // The CG cores of a row split its compact tile rows (8 slots each), up to the end of the SDPA chunk of the last
-// slot: the SDPA reads whole chunks, and the zeros keep the NaN of stale DRAM out. Core 0 of row 0 writes cpos.
-// compile-time args: [PAGE, ROW, EXP, C, SEG, CG, S_TILES, TABLE_BYTES, POS_BYTES, ROWS, CHUNK_TILES]
+// slot: the SDPA reads whole chunks, and the zeros keep the NaN of stale DRAM out. Core 0 of row 0 writes cpos. A
+// core reads the segment counts of its row, then per tile row only the ids of its 8 slots. The two data movement
+// RISCs of a core run this kernel, one per cache (CACHE 0: K, 1: V), each with its own NoC.
+// compile-time args: [PAGE, ROW, EXP, C, SEG, CG, S_TILES, TABLE_BYTES, POS_BYTES, ROWS, CHUNK_TILES, CACHE]
 //                    + accessors (k_cache, v_cache, sel, table, pos, kc, vc, cpos)
 // runtime args: [k_cache, v_cache, sel, table, pos, kc, vc, cpos, row, j]
 #include "api/dataflow/dataflow_api.h"
@@ -24,7 +26,8 @@ constexpr uint32_t TABLE_BYTES = get_compile_time_arg_val(7);
 constexpr uint32_t POS_BYTES = get_compile_time_arg_val(8);
 constexpr uint32_t ROWS = get_compile_time_arg_val(9);  // query rows
 constexpr uint32_t CHUNK_TILES = get_compile_time_arg_val(10);  // tile rows per SDPA key chunk
-constexpr auto k_args = TensorAccessorArgs<11>();
+constexpr uint32_t CACHE = get_compile_time_arg_val(11);
+constexpr auto k_args = TensorAccessorArgs<12>();
 constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
 constexpr auto sel_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
 constexpr auto table_args = TensorAccessorArgs<sel_args.next_compile_time_args_offset()>();
@@ -39,25 +42,41 @@ constexpr uint32_t FACE = EXP ? 16 * ROW : 512;  // bytes of a face's values
 constexpr uint32_t SEL_BYTES = C * SEG * 4;
 constexpr uint32_t BLOCK = 64;
 
-FORCE_INLINE uint32_t up32(uint32_t x) { return (x + 31) & ~31u; }
+constexpr uint32_t up32(uint32_t x) { return (x + 31) & ~31u; }
 
+constexpr uint32_t WINDOW = 16;  // ids a window read brings: 8 from any 32-byte boundary
+
+// The groups of a row's compact slots: its select segments' counts, and a window of ids read from DRAM.
 struct Rows {
-    volatile tt_l1_ptr int32_t* sel;
+    uint64_t sel;  // the row's sel page
+    volatile tt_l1_ptr int32_t* counts;  // the count of segment s at int 8 s
+    volatile tt_l1_ptr int32_t* window;
+    uint32_t window_l1;
     uint32_t vis, n, tail;
+    uint32_t first = ~0u;  // the sel int of window[0]
 
-    // the group of compact slot k, or -1
-    int32_t group(uint32_t k) const {
-        if (k >= n) {
-            return k == n && tail ? int32_t(vis) : -1;
-        }
-        for (uint32_t s = 0; s < C; ++s) {
-            const uint32_t count = sel[s * SEG];
-            if (k < count) {
-                return sel[s * SEG + 1 + k];
+    // the groups of compact slots k0 .. k0 + 7 into g
+    void groups(uint32_t k0, int32_t* g) {
+        uint32_t s = 0, before = 0;  // the segment of slot k0 + i and the slots of the segments before it
+        for (uint32_t i = 0; i < SLOTS_PER_TILE; ++i) {
+            const uint32_t k = k0 + i;
+            if (k >= n) {
+                g[i] = k == n && tail ? int32_t(vis) : -1;
+                continue;
             }
-            k -= count;
+            while (k - before >= uint32_t(counts[8 * s])) {
+                before += counts[8 * s];
+                ++s;
+            }
+            const uint32_t at = s * SEG + 1 + (k - before);
+            if (at < first || at >= first + WINDOW) {
+                first = at & ~7u;
+                const uint32_t bytes = SEL_BYTES - first * 4 < WINDOW * 4 ? SEL_BYTES - first * 4 : WINDOW * 4;
+                noc_async_read(sel + first * 4, window_l1, bytes);
+                noc_async_read_barrier();
+            }
+            g[i] = window[at - first];
         }
-        return -1;
     }
 };
 
@@ -81,20 +100,25 @@ void kernel_main() {
     const auto vc = TensorAccessor(vc_args, vc_addr, PAGE);
     const auto cpos = TensorAccessor(cpos_args, cpos_addr, POS_BYTES);
 
-    // L1: positions, the row's sel row, its table row, then per cache 8 tiles and the exponents of the sources
-    const uint32_t base = get_write_ptr(CB);
-    const uint32_t sel_l1 = base + up32(POS_BYTES);
-    const uint32_t table_l1 = sel_l1 + up32(SEL_BYTES);
-    const uint32_t tiles = table_l1 + up32(TABLE_BYTES);
+    // L1: per cache the positions, the row's segment counts (32 bytes each) and id window and its table row; then
+    // per cache 8 tiles and the exponents of the sources
+    constexpr uint32_t HEAD = up32(POS_BYTES) + 32 * C + WINDOW * 4 + up32(TABLE_BYTES);
+    const uint32_t base = get_write_ptr(CB) + CACHE * HEAD;
+    const uint32_t counts_l1 = base + up32(POS_BYTES);
+    const uint32_t window_l1 = counts_l1 + 32 * C;
+    const uint32_t table_l1 = window_l1 + WINDOW * 4;
+    const uint32_t tiles = get_write_ptr(CB) + 2 * HEAD;
     const uint32_t exps = tiles + 2 * COLS * PAGE;  // [cache][slot][col] 64 bytes
     noc_async_read(pos.get_noc_addr(0), base, POS_BYTES);
-    noc_async_read(sel.get_noc_addr(row), sel_l1, SEL_BYTES);
+    for (uint32_t s = 0; s < C; ++s) {
+        noc_async_read(sel.get_noc_addr(row) + s * SEG * 4, counts_l1 + 32 * s, 32);
+    }
     noc_async_read(table.get_noc_addr(row), table_l1, TABLE_BYTES);
     noc_async_read_barrier();
     volatile tt_l1_ptr int32_t* p = reinterpret_cast<volatile tt_l1_ptr int32_t*>(base);
     volatile tt_l1_ptr uint32_t* blocks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(table_l1);
 
-    if (row == 0 && j == 0) {  // every row's last compact position
+    if (CACHE == 0 && row == 0 && j == 0) {  // every row's last compact position
         const uint32_t counts = exps + 2 * SLOTS_PER_TILE * COLS * 64;
         volatile tt_l1_ptr int32_t* out = reinterpret_cast<volatile tt_l1_ptr int32_t*>(counts + 32 * C);
         for (uint32_t r = 0; r < ROWS; ++r) {
@@ -118,21 +142,30 @@ void kernel_main() {
         noc_async_write_barrier();
         return;
     }
-    Rows rows{reinterpret_cast<volatile tt_l1_ptr int32_t*>(sel_l1), uint32_t(q + 1) / 4, 0, 0};
+    Rows rows{
+        sel.get_noc_addr(row),
+        reinterpret_cast<volatile tt_l1_ptr int32_t*>(counts_l1),
+        reinterpret_cast<volatile tt_l1_ptr int32_t*>(window_l1),
+        window_l1,
+        uint32_t(q + 1) / 4,
+        0,
+        0};
     for (uint32_t s = 0; s < C; ++s) {
-        rows.n += rows.sel[s * SEG];
+        rows.n += rows.counts[8 * s];
     }
     rows.tail = uint32_t(q + 1) - 4 * rows.vis;
     const uint32_t slots = rows.n + (rows.tail ? 1 : 0);
     const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
     const uint32_t used = (slots + SLOTS_PER_TILE - 1) / SLOTS_PER_TILE;
     const uint32_t end = (used + CHUNK_TILES - 1) / CHUNK_TILES * CHUNK_TILES;
+    int32_t gs[SLOTS_PER_TILE];
     for (uint32_t tr = j; tr < end && tr < S_TILES; tr += CG) {
+        rows.groups(tr * SLOTS_PER_TILE, gs);
         for (uint32_t s = 0; s < SLOTS_PER_TILE; ++s) {
-            const int32_t g = rows.group(tr * SLOTS_PER_TILE + s);
+            const int32_t g = gs[s];
             const uint32_t dh = s >> 2, dr = (4 * s) & 15;
             if (g < 0) {  // zeros: L1 garbage could be NaN, which the SDPA mask would not hide
-                for (uint32_t t = 0; t < 2 * COLS; ++t) {
+                for (uint32_t t = CACHE * COLS; t < CACHE * COLS + COLS; ++t) {
                     for (uint32_t f = 0; f < 2; ++f) {
                         noc_async_read(zeros, tiles + t * PAGE + EXP + (dh * 2 + f) * FACE + dr * ROW, 4 * ROW);
                     }
@@ -143,7 +176,8 @@ void kernel_main() {
             const uint32_t blk = blocks[token / BLOCK];
             const uint32_t src_tile = blk * 2 * COLS + ((token % BLOCK) / 32) * COLS;
             const uint32_t sh = (token & 31) >> 4, sr = token & 15;  // face half and row of the source
-            for (uint32_t cache = 0; cache < 2; ++cache) {
+            {
+                constexpr uint32_t cache = CACHE;
                 const auto& src = cache ? vcache : kcache;
                 for (uint32_t c = 0; c < COLS; ++c) {
                     const uint64_t from = src.get_noc_addr(src_tile + c);
@@ -161,11 +195,12 @@ void kernel_main() {
         noc_async_read_barrier();
         if (EXP) {
             for (uint32_t s = 0; s < SLOTS_PER_TILE; ++s) {
-                const int32_t g = rows.group(tr * SLOTS_PER_TILE + s);
+                const int32_t g = gs[s];
                 const uint32_t token = g < 0 ? 0 : 4 * uint32_t(g);
                 const uint32_t sh = (token & 31) >> 4, sr = token & 15;
                 const uint32_t dh = s >> 2, dr = (4 * s) & 15;
-                for (uint32_t cache = 0; cache < 2; ++cache) {
+                {
+                    constexpr uint32_t cache = CACHE;
                     for (uint32_t c = 0; c < COLS; ++c) {
                         volatile tt_l1_ptr uint8_t* from = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(
                             exps + ((cache * SLOTS_PER_TILE + s) * COLS + c) * 64);
@@ -182,8 +217,8 @@ void kernel_main() {
         }
         const uint32_t first = (row * S_TILES + tr) * COLS;
         for (uint32_t c = 0; c < COLS; ++c) {
-            noc_async_write(tiles + c * PAGE, kc.get_noc_addr(first + c), PAGE);
-            noc_async_write(tiles + (COLS + c) * PAGE, vc.get_noc_addr(first + c), PAGE);
+            const auto& dst = CACHE ? vc : kc;
+            noc_async_write(tiles + (CACHE * COLS + c) * PAGE, dst.get_noc_addr(first + c), PAGE);
         }
         noc_async_write_barrier();
     }
