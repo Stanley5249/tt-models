@@ -802,9 +802,12 @@ class Qwen4TT:
         first wrong draft when the rows after the first are drafts (`verify`).
 
         Returns (the target's next token after each kept row, or with `write_logits` nothing: see
-        `logits`; the drafts of the tokens after the kept rows). With `depth`, the drafter reads the kept rows
-        and the token after each: the next row, then `next_token` (a known prompt token) or the
-        target's own token. It chains drafts up to `depth`."""
+        `logits`; the drafts of the tokens after the kept rows). With `depth`, the drafter reads the
+        kept rows and the token after each: the next row, then `next_token` (a known prompt token)
+        or the target's own token. It chains drafts up to `depth`.
+
+        With `next_token`, the step's tokens are known already, so it returns nothing and reads
+        nothing back: the host goes on to the next step while the device runs this one."""
         active = len(rows)
         size = step_rows(active)
         rows = rows + rows[-1:] * (size - active)  # inactive rows
@@ -823,6 +826,12 @@ class Qwen4TT:
             self.accept(rows, active)
             self.pending = (out, active)
             return [], []
+        if next_token is not None:
+            assert not verify
+            self.accept(rows, active)
+            if depth:  # only for the drafter's KV cache
+                self._draft(size, active, rows[1:active] + [next_token], first)
+            return [], []
         got = self.greedy(out, size)
         keep = active
         if verify:
@@ -830,16 +839,20 @@ class Qwen4TT:
         self.accept(rows, keep)
         drafts = []
         if depth:
-            key = (size, keep)
-            draft = self.draft_steps[key]
-            last = got[keep - 1] if next_token is None else next_token
-            tokens = rows[1:keep] + [last] * (draft.rows - keep + 1)
-            self.load_positions(draft, first, keep)
-            self.load_tokens(draft, tokens, target=False)
-            best = self.launch(("draft", *key))
+            best = self._draft(size, keep, rows[1:keep] + [got[keep - 1]], first)
             room = self.max_seq_len - self.position
             drafts = self.chain([self.greedy(best, keep)[-1]], min(depth, room))
         return got[:keep], drafts
+
+    def _draft(self, size: int, keep: int, tokens: list[int], first: int):
+        """Launch the drafter on the first `keep` rows of the last target step of `size` rows, with
+        `tokens`, the token after each. Returns its best pairs."""
+        key = (size, keep)
+        draft = self.draft_steps[key]
+        tokens += tokens[-1:] * (draft.rows - keep)  # inactive rows
+        self.load_positions(draft, first, keep)
+        self.load_tokens(draft, tokens, target=False)
+        return self.launch(("draft", *key))
 
     def prefill(self, tokens: list[int], stop: int, depth: int = 0):
         """Commit the known `tokens` from `position` to `stop` in the largest steps. With `depth`,
