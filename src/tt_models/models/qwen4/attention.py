@@ -1,4 +1,4 @@
-"""Qwen4 QSA attention block in decode.
+"""Qwen4 QSA attention block.
 
 Each chip owns half of the query heads and one KV head. The QKV projection gives every chip the q, k
 and v of its heads and the output gate of its query heads; the output projection adds the other
@@ -11,12 +11,19 @@ need the indexer, which is not implemented yet.
 Qwen4 rotates the pairs (i, i + 32) of the first 64 head dims, and the decode heads program rotates
 the pairs (j, j + 128). The q and k weights and norms take their head dims in the order of
 `head_order`, which leaves the scores unchanged, and the RoPE tables rotate pairs (j, j + 128), j < 32.
+
+Prefill attends with ttnn's chunked SDPA, whose chunks start on the 64-token grid. A pass that
+starts inside a block puts the block's earlier rows before its own, with their K and V from the
+cache, and drops their outputs.
 """
+
+from dataclasses import dataclass
 
 import torch
 import ttnn
 
-from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
+from tt_models.models.gemma4.attention import apply_rope
+from tt_models.models.gemma4.common import HIFI2, HIFI3, TILE, WeightLoader, all_reduce
 from tt_models.models.gemma4.ops.dram_linear import DramLinear, linear_blocks
 from tt_models.models.gemma4.ops.heads import concat_heads, qkv_heads
 from tt_models.models.gemma4.ops.placement import Placement
@@ -24,9 +31,26 @@ from tt_models.models.gemma4.ops.prefetch import Prefetcher
 from tt_models.models.gemma4.ops.program import tile_rows
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.linear_attention import fetched
+from tt_models.models.qwen4.ops.pages import PageGather, plain_linear
 
 DENSE_TOKENS = 2051  # the indexer keeps every token up to here
 K_CHUNK = 64  # keys per SDPA chunk
+GRID = 64  # prefill chunks start on this grid of positions: chunked SDPA's key chunk
+
+
+@dataclass
+class PrefillRows:
+    """The positions of a prefill pass: T rows from `first`, padded at the end, of which the
+    attention sees them after `lead` rows that start a block (`first - lead` is on `GRID`)."""
+
+    first: int
+    lead: int
+    cos: ttnn.Tensor  # [1, 1, T, dim] TILE, the rows' RoPE tables
+    sin: ttnn.Tensor
+    page_table: ttnn.Tensor  # int32 [1, width], the sequence's blocks
+    fill_table: ttnn.Tensor  # int32 [1, n], its blocks from the one of `first - lead`
+    start: ttnn.Tensor  # int32 [1]: first - lead
+    block: int  # the cache block of first - lead
 
 
 def head_order(dim: int, rotary: int) -> list[int]:
@@ -74,6 +98,19 @@ class AttentionOps:
         self.gate_first = (self.n_q + 2 * self.n_kv) * self.dim // TILE
         self.qkv = DramLinear(place, H, width, 8, dtype)
         self.wo = DramLinear(place, self.n_q * self.dim, H, 3, dtype, exchange=True)
+
+        def plain(op):
+            pages = plain_linear(op.k_t * TILE, op.n, op.cols)
+            shape = [1, 1, op.k_t * TILE, pages.shape[1] * TILE]
+            return PageGather(place.mesh, pages, shape=shape)
+
+        self.plain_qkv, self.plain_wo = plain(self.qkv), plain(self.wo)
+        self.prefill_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=place.grid,
+            q_chunk_size=TILE,
+            k_chunk_size=GRID,
+            exp_approx_mode=False,
+        )
         grid = place.grid
         self.sdpa_config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=grid,
@@ -212,3 +249,109 @@ class Attention:
         out = ops.wo(gated, self.wo, **fetched(self.prefetcher, self.wo_item))
         gated.deallocate(True)
         return out
+
+    def project(self, x: ttnn.Tensor, rows: PrefillRows):
+        """q [1, n_q, T, dim], k and v [1, n_kv, T, dim] of the mixed block input [1, 1, T, H]
+        (normed and rotated), and the output gates [1, 1, T, n_q * dim]."""
+        ops = self.ops
+        n_q, n_kv, dim = ops.n_q, ops.n_kv, ops.dim
+        T = x.shape[2]
+        w = ops.plain_qkv(self.qkv)
+        xqkv = ttnn.linear(x, w, compute_kernel_config=HIFI2)
+        w.deallocate(True)
+        heads = (n_q + 2 * n_kv) * dim
+        qkv = ttnn.slice(xqkv, [0, 0, 0, 0], [1, 1, T, heads])
+        gate = ttnn.slice(xqkv, [0, 0, 0, heads], [1, 1, T, heads + n_q * dim])
+        xqkv.deallocate(True)
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+            qkv, num_heads=n_q, num_kv_heads=n_kv, transpose_k_heads=False
+        )
+        qkv.deallocate(True)
+
+        def norm_rope(t, gamma):
+            normed = ttnn.multiply(ttnn.rms_norm(t, epsilon=ops.eps), gamma)
+            return apply_rope(normed, rows.cos, rows.sin)
+
+        return norm_rope(q, self.gamma_q), norm_rope(k, self.gamma_k), v, gate
+
+    def fill(self, x, k_cache, v_cache, rows: PrefillRows):
+        """Only write the K and V of the rows of x [1, 1, T, H] to the caches."""
+        _, k, v, gate = self.project(x, rows)
+        gate.deallocate(True)
+        for t, cache in ((k, k_cache), (v, v_cache)):
+            t = _on_grid(t, rows, cache)
+            ttnn.experimental.paged_fill_cache(cache, t, rows.fill_table, batch_idx=0)
+            t.deallocate(True)
+
+    def prefill(self, x, k_cache, v_cache, rows: PrefillRows) -> ttnn.Tensor:
+        """x: the mixed block input [1, 1, T, H] -> the block output, on both chips. Writes the K
+        and V of the rows to the caches."""
+        ops = self.ops
+        T, lead = x.shape[2], rows.lead
+        q, k, v, gate = self.project(x, rows)
+        q, k, v = (
+            _on_grid(t, rows, c) for t, c in ((q, None), (k, k_cache), (v, v_cache))
+        )
+        width = q.shape[2]
+        for t, cache in ((k, k_cache), (v, v_cache)):
+            ttnn.experimental.paged_fill_cache(cache, t, rows.fill_table, batch_idx=0)
+            t.deallocate(True)
+        attn = ttnn.transformer.chunked_scaled_dot_product_attention(
+            input_tensor_q=q,
+            input_tensor_k=k_cache,
+            input_tensor_v=v_cache,
+            page_table_tensor=rows.page_table,
+            chunk_start_idx_tensor=rows.start,
+            scale=ops.dim**-0.5,
+            program_config=ops.prefill_config,
+            compute_kernel_config=HIFI3,
+        )
+        q.deallocate(True)
+        if lead or width != T:
+            attn = _rows(attn, lead, lead + T)
+        out = ttnn.experimental.nlp_concat_heads(attn)
+        attn.deallocate(True)
+        gated = ttnn.multiply(out, ttnn.sigmoid(gate))
+        out.deallocate(True)
+        gate.deallocate(True)
+        w = ops.plain_wo(self.wo)
+        out = ttnn.linear(gated, w, compute_kernel_config=HIFI2)
+        w.deallocate(True)
+        out = ttnn.slice(out, [0, 0, 0, 0], [1, 1, T, ops.wo.n])
+        return all_reduce(ops.place, out)
+
+
+def _on_grid(t: ttnn.Tensor, rows: PrefillRows, cache) -> ttnn.Tensor:
+    """The [1, heads, T, dim] rows of q (cache None), k or v behind the `lead` rows that start
+    their block, zeros in q and the cached ones in k and v, padded to whole tiles; t is freed."""
+    lead, T = rows.lead, t.shape[2]
+    end = -(-(lead + T) // TILE) * TILE
+    if lead == 0 and end == T:
+        return t
+    heads, dim = t.shape[1], t.shape[3]
+    rm = ttnn.ROW_MAJOR_LAYOUT
+    parts = []
+    if lead and cache is None:
+        parts.append(
+            ttnn.zeros(
+                [1, heads, lead, dim], dtype=t.dtype, layout=rm, device=t.device()
+            )
+        )
+    elif lead:
+        b = rows.block
+        cached = ttnn.slice(cache, [b, 0, 0, 0], [b + 1, heads, lead, dim])
+        parts.append(ttnn.to_layout(cached, rm))
+    parts.append(ttnn.to_layout(t, rm))
+    t.deallocate(True)
+    whole = ttnn.pad(
+        ttnn.concat(parts, dim=2), [(0, 0), (0, 0), (0, end - lead - T), (0, 0)], 0.0
+    )
+    return ttnn.to_layout(whole, ttnn.TILE_LAYOUT)
+
+
+def _rows(t: ttnn.Tensor, first: int, end: int) -> ttnn.Tensor:
+    """Rows [first, end) of a [1, heads, rows, dim] TILE tensor, which is freed."""
+    rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+    t.deallocate(True)
+    part = ttnn.slice(rm, [0, 0, first, 0], [1, rm.shape[1], end, rm.shape[3]])
+    return ttnn.to_layout(part, ttnn.TILE_LAYOUT)

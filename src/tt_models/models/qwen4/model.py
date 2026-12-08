@@ -33,7 +33,13 @@ from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextCo
 from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
 from tt_models.models.gemma4.ops.placement import Placement
 from tt_models.models.gemma4.ops.prefetch import Item, Prefetcher
-from tt_models.models.qwen4.attention import Attention, AttentionOps, rope_tables
+from tt_models.models.qwen4.attention import (
+    GRID,
+    Attention,
+    AttentionOps,
+    PrefillRows,
+    rope_tables,
+)
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.head import Head
 from tt_models.models.qwen4.linear_attention import (
@@ -61,6 +67,11 @@ def step_rows(tokens: int) -> int:
 
 # DRAM per chip that snapshot buffers leave for the step inputs and the graphs' intermediates
 SPARE_DRAM = 200 * 2**20
+# the rows of a prefill pass, padded to the next of these
+PREFILL_ROWS = (128, 256, 512, 1024)
+PREFILL_MIN = 32  # rows below which decode steps beat a prefill pass
+# positions past the sequence that a pass's padding may write
+MARGIN = GRID + max(PREFILL_ROWS)
 DRAFT_VOCAB = 65536  # drafts from more ids are not accepted more often
 
 
@@ -89,6 +100,19 @@ class Snapshot:
     tokens: list[int]
     keep: int
     last_rows: int
+
+
+@dataclass
+class Prefill:
+    """The device inputs of a prefill pass of T rows, the tokens from a position on."""
+
+    active: int  # rows that hold tokens; the others pad T to a bucket
+    mask: ttnn.Tensor  # [1, 1, T, 1]: 1 on the active rows
+    tail: (
+        ttnn.Tensor
+    )  # [1, 1, 32, T]: row i < 3 picks the i-th of the last three active rows
+    ple: ttnn.Tensor  # [1, 1, T, E] n-gram rows
+    rows: PrefillRows
 
 
 def _lock(t: torch.Tensor):
@@ -202,6 +226,32 @@ class DecoderLayer:
         mixed, x3, w2 = hyper(x2, self.mlp_hyper, out, w1, **fetch)
         _free(x2, out, w1)
         y = self.moe.decode(mixed, step.cur_pos)
+        mixed.deallocate(True)
+        return x3, y, w2
+
+    def prefill(self, x, y, w, batch: Prefill, state):
+        """`decode` of a prefill pass: x [1, S, T, H], y [1, 1, T, H], w [1, S, T, 1]."""
+        hyper = self.ops.hyper
+        if self.ple is not None:
+            if y is not None:  # inject y first: the PLE gates on the whole residual
+                mixed, x, _ = hyper.prefill(x, self.attn_hyper, y, w)
+                _free(mixed, y, w)
+                y = w = None
+            x2 = self.ple.prefill(x, batch.ple, state[-1], batch.active)
+            x.deallocate(True)
+            x = x2
+        mixed, x2, w1 = hyper.prefill(x, self.attn_hyper, y, w)
+        _free(y, w)
+        if self.linear_attn is not None:
+            out = self.linear_attn.prefill(mixed, state[0], batch.mask, batch.tail)
+        else:
+            assert self.self_attn is not None
+            k_cache, v_cache = state[0]
+            out = self.self_attn.prefill(mixed, k_cache, v_cache, batch.rows)
+        mixed.deallocate(True)
+        mixed, x3, w2 = hyper.prefill(x2, self.mlp_hyper, out, w1)
+        _free(out, w1)
+        y = self.moe.prefill(mixed)
         mixed.deallocate(True)
         return x3, y, w2
 
@@ -327,6 +377,32 @@ class Drafter:
         hs.deallocate(True)
         return mixed
 
+    def prefill(self, streams, embed, batch: Prefill, state):
+        """Write the KV cache of the rows of a prefill pass: streams, the target's residual
+        [1, S, T, H] after the final mix; embed [1, 1, T, H], the embeddings of the next tokens.
+        The drafts of these rows are not needed, so the layer stops at its attention's K and V."""
+        S, H = self.streams, self.hidden
+        sq = ttnn.sum(ttnn.multiply(streams, streams), dim=-1, keepdim=True)
+        inv = ttnn.rsqrt(
+            ttnn.add(
+                ttnn.multiply(ttnn.sum(sq, dim=1, keepdim=True), 1 / (S * H)), self.eps
+            )
+        )
+        hn = ttnn.multiply(ttnn.multiply(streams, inv), self.g_hidden)
+        branch = ttnn.matmul(hn, self.fc_hidden, compute_kernel_config=HIFI3)
+        hn.deallocate(True)
+        en = ttnn.multiply(ttnn.rms_norm(embed, epsilon=self.eps), self.g_embedding)
+        emb = ttnn.matmul(en, self.fc_embedding, compute_kernel_config=HIFI3)
+        x = ttnn.add(branch, emb)
+        _free(branch, emb, en)
+        layer = self.layer
+        mixed, _, w = self.ops.hyper.prefill(x, layer.attn_hyper)
+        _free(x, w)
+        assert layer.self_attn is not None
+        k_cache, v_cache = state[0]
+        layer.self_attn.fill(mixed, k_cache, v_cache, batch.rows)
+        mixed.deallocate(True)
+
 
 class Qwen4TT:
     def __init__(
@@ -394,9 +470,10 @@ class Qwen4TT:
         self.embeddings = weights.tensor(PREFIX + "embed_tokens.weight").clone()
         _lock(self.embeddings)
         self.embedding_rows = self.embeddings.view(torch.uint16).numpy()
+        positions = max_seq_len + MARGIN
         self.rope_tables = [
-            self._replicated(t.reshape(1, 1, max_seq_len, -1), ttnn.ROW_MAJOR_LAYOUT)
-            for t in rope_tables(cfg, max_seq_len)
+            self._replicated(t.reshape(1, 1, positions, -1), ttnn.ROW_MAJOR_LAYOUT)
+            for t in rope_tables(cfg, positions)
         ]
         self.ple_table = HostPLE(snapshot)
         self.logit_buffers = {}  # by rows
@@ -405,8 +482,13 @@ class Qwen4TT:
         self.buffers = {}  # see `_buffer`
         self.steps: dict[int, Step] = {}
         self.draft_steps: dict[tuple, Step] = {}
-        blocks = -(-max_seq_len // block_size)
+        blocks = -(-positions // block_size)
         self.table_width = blocks
+        # Chunked SDPA reads table rows of a multiple of 32 bytes.
+        self.table = list(range(blocks)) + [0] * (-blocks % 8)
+        self.page_table = self._replicated(
+            torch.tensor([self.table], dtype=torch.int32), dtype=ttnn.int32
+        )
         self.states = [
             layer.new_state(mesh, blocks, block_size) for layer in self.layers
         ]
@@ -595,6 +677,91 @@ class Qwen4TT:
         if target:
             self.load_state(step)
         self.load_tokens(step, tokens, target)
+
+    # -- prefill -------------------------------------------------------------
+
+    def rewind(self):
+        """Uncommit the last target step's tokens: its GDN and PLE states are not folded in yet, so
+        a prefill pass can run them again from the state before the step."""
+        self.position -= self.keep
+        del self.tokens[self.position :]
+        self.keep = self.last_rows = 0
+
+    def prefill_pass(self, rows: list[int], after: list[int] | None = None):
+        """Commit `rows`, the tokens from `position` on, in one pass of TTNN ops on [*, T, *]
+        rows; needs `keep` 0 (see `rewind`). With `after`, the token after each row, the drafter's
+        KV cache covers the rows too."""
+        assert self.keep == 0
+        first, n = self.position, len(rows)
+        T = next((t for t in PREFILL_ROWS if t >= n), -(-n // TILE) * TILE)
+        assert first + T <= self.max_seq_len + MARGIN - GRID
+        S, H = self.streams, self.hidden
+        tile = ttnn.TILE_LAYOUT
+
+        def put(t, dtype=ttnn.bfloat16, layout=tile):
+            return self._replicated(t, layout, dtype)
+
+        def embeddings(tokens: list[int]) -> torch.Tensor:
+            out = torch.zeros(1, 1, T, H, dtype=torch.bfloat16)
+            out[0, 0, : len(tokens)] = torch.from_numpy(
+                self.embedding_rows[tokens]
+            ).view(torch.bfloat16)
+            return out
+
+        x = put(embeddings(rows).expand(1, S, T, H).contiguous())
+        e = torch.zeros(1, 1, T, self.cfg.ple_embed_dim or 0)
+        e[0, 0, :n] = self.ple_rows(rows)
+        mask = torch.zeros(1, 1, T, 1)
+        mask[0, 0, :n] = 1.0
+        lead = first % GRID
+        block = (first - lead) // self.block_size
+        dim = self.cfg.head_dim
+        cos, sin = (
+            ttnn.to_layout(
+                ttnn.slice(t, [0, 0, first, 0], [1, 1, first + T, dim]), tile
+            )
+            for t in self.rope_tables
+        )
+        fill = self.table[block:]
+        fill += [0] * (-len(fill) % 8)
+        attention = PrefillRows(
+            first=first,
+            lead=lead,
+            cos=cos,
+            sin=sin,
+            page_table=self.page_table,
+            fill_table=put(
+                torch.tensor([fill], dtype=torch.int32),
+                ttnn.int32,
+                ttnn.ROW_MAJOR_LAYOUT,
+            ),
+            start=put(
+                torch.tensor([first - lead], dtype=torch.int32),
+                ttnn.int32,
+                ttnn.ROW_MAJOR_LAYOUT,
+            ),
+            block=self.table[block],
+        )
+        tail = torch.zeros(1, 1, TILE, T)
+        for i in range(3):
+            tail[0, 0, i, n - 3 + i] = 1.0
+        batch = Prefill(n, put(mask), put(tail), put(e), attention)
+        self.place.split_grid(False)
+        y = w = None
+        for layer, state in zip(self.layers, self.states, strict=True):
+            x, y, w = layer.prefill(x, y, w, batch, state)
+        if after is not None and self.drafter is not None:
+            assert len(after) == n
+            yw = ttnn.multiply(y, w)
+            streams = ttnn.add(x, yw)
+            yw.deallocate(True)
+            embed = put(embeddings(after))
+            self.drafter.prefill(streams, embed, batch, self.draft_state)
+            _free(streams, embed)
+        _free(x, y, w)
+        self.written[first : first + n] = rows
+        self.tokens += rows
+        self.position += n
 
     def _layers(self, first: int, end: int, step: Step, x, y=None, w=None):
         for i in range(first, end):
@@ -855,10 +1022,18 @@ class Qwen4TT:
         return self.launch(("draft", *key))
 
     def prefill(self, tokens: list[int], stop: int, depth: int = 0):
-        """Commit the known `tokens` from `position` to `stop` in the largest steps. With `depth`,
+        """Commit the known `tokens` from `position` to `stop`: prefill passes for all but the last
+        token of a long span, then the largest steps. With `depth`,
         the drafter reads them too, and drafts `depth` tokens after `stop` if it is the end of
         `tokens`. Returns the last `advance` result."""
         assert stop <= len(tokens)
+        if stop - self.position > PREFILL_MIN:
+            self.rewind()  # the pass runs the last step's rows again
+        while stop - 1 - self.position >= PREFILL_MIN:
+            first = self.position
+            end = min(stop - 1, first + PREFILL_ROWS[-1])
+            after = tokens[first + 1 : end + 1] if depth else None
+            self.prefill_pass(tokens[first:end], after)
         out = None
         while self.position < stop:
             first = self.position

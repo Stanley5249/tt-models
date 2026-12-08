@@ -10,7 +10,10 @@ last T positions of a long text, and `--attention dense` replaces QSA by dense a
 
 `device` runs the reference ids through the decoder in steps of each `--widths` rows and prints
 the mean KL(reference || device) in nats, in FP64 over the whole vocabulary, and the top-1
-agreement.
+agreement. With `--prefill N`, `Qwen4TT.prefill` commits the first N tokens of every text first
+(prefill passes and a last step), and the comparison starts after them; `--prefill 0 N` compares
+both on the same positions, and `--prefill 70,150` prefills to 70, then on to 150 (a rewind and a
+pass that starts within an attention grid row).
 
     pixi run python scripts/accuracy/qwen4_kl.py device artifacts/qwen4-kl/short.pt
 """
@@ -143,12 +146,18 @@ def device(args: argparse.Namespace) -> None:
             mesh, root, cache, max_seq_len=-(-longest // 64) * 64, mtp=False
         )
         model.prepare(target=STEP_ROWS, write_logits=True)
-        for width in args.widths:
+        skip = max(max(stops(p), default=0) for p in args.prefill)
+        for width, prefill in ((w, p) for p in args.prefill for w in args.widths):
             kls, tops = [], []
             for e in entries:
                 ids = e["ids"].tolist()
-                first = len(ids) - len(e["logits"])  # the first compared position
+                base = len(ids) - len(
+                    e["logits"]
+                )  # the position of the first reference row
+                first = max(base, skip)  # the first compared position
                 model.reset()
+                for stop in stops(prefill):
+                    model.prefill(ids, stop)
                 rows = []
                 while model.position < len(ids) - 1:
                     p = model.position
@@ -158,19 +167,27 @@ def device(args: argparse.Namespace) -> None:
                     if p + n > first:
                         rows.append(model.logits()[max(first - p, 0) :])
                 dev = torch.cat(rows)
-                k, t = kl(e["logits"][: len(dev)], dev)
+                k, t = kl(e["logits"][first - base :][: len(dev)], dev)
                 kls.append(k)
                 tops.append(t)
             k, t = torch.cat(kls), torch.cat(tops)
-            results[width] = {
+            key = f"{width}" if args.prefill == ["0"] else f"{width}/{prefill}"
+            results[key] = {
                 "positions": len(k),
                 "kl": k.mean().item(),
                 "kl_p99": k.quantile(0.99).item(),
                 "top1": t.float().mean().item(),
             }
-            print(json.dumps({"width": width, **results[width]}), flush=True)
+            print(
+                json.dumps({"width": width, "prefill": prefill, **results[key]}),
+                flush=True,
+            )
     if args.out:
         args.out.write_text(json.dumps(results, indent=1) + "\n")
+
+
+def stops(spec: str) -> list[int]:
+    return [int(s) for s in spec.split(",") if int(s)]
 
 
 def main() -> None:
@@ -185,6 +202,7 @@ def main() -> None:
     d = sub.add_parser("device")
     d.add_argument("path", type=Path)
     d.add_argument("--widths", type=int, nargs="+", default=[1, 2, 4, 8])
+    d.add_argument("--prefill", nargs="+", default=["0"])
     d.add_argument("--out", type=Path)
     args = p.parse_args()
     torch.set_num_threads(16)

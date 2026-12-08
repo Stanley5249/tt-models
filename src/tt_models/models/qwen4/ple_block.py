@@ -1,4 +1,4 @@
-"""Qwen4's PLE block in decode: hashed n-gram features added to every residual stream.
+"""Qwen4's PLE block: hashed n-gram features added to every residual stream.
 
 The host hashes the tokens and gathers their n-gram embedding rows (see `HostPLE`); this block takes
 them as a [1, 1, 32, E] tile tensor. Both chips compute the whole block on replicated weights, so the
@@ -12,8 +12,8 @@ The convolution has 4 taps at a dilation of 3, so it keeps the last 9 inputs. It
 of its history are 0/1 matmuls over [history; this step], in tiles of 32 rows. The state keeps the
 inputs of the last step as well, so that the next step can drop its rejected draft rows.
 
-This first version uses TTNN ops on [1, S, 32, H] tiles (streams in dim 1, tokens in the rows) and
-converts the residual from and to `row_tiles`.
+Decode uses TTNN ops on [1, S, 32, H] tiles (streams in dim 1, tokens in the rows) and converts the
+residual from and to `row_tiles`; prefill takes [1, S, T, H] rows.
 """
 
 import torch
@@ -152,6 +152,61 @@ class PleBlock:
         ttnn.copy(seq, state)
         out = ttnn.add(xs, ttnn.add(gated, ttnn.silu(conv)))
         return from_streams(out, S, H, rows)
+
+    def prefill(self, x, e, state, active: int) -> ttnn.Tensor:
+        """x: the residual [1, S, T, H] of T rows, of which the first `active` continue the sequence
+        after the state's history (rows 0..8, see `history`); e: their n-gram rows [1, 1, T, E].
+
+        Returns the new residual, and leaves the history after the active rows in the state.
+        """
+        S, H = self.streams, self.hidden
+        T = x.shape[2]
+        rm, tile = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
+        kv = ttnn.linear(e, self.kv, compute_kernel_config=HIFI3)
+        keys = ttnn.to_layout(ttnn.slice(kv, [0, 0, 0, 0], [1, 1, T, S * H]), rm)
+        keys = ttnn.to_layout(
+            ttnn.permute(ttnn.reshape(keys, [1, T, S, H]), [0, 2, 1, 3]), tile
+        )
+        value = ttnn.slice(kv, [0, 0, 0, S * H], [1, 1, T, S * H + H])
+        kv.deallocate(True)
+        key = ttnn.multiply(ttnn.rms_norm(keys, epsilon=self.eps), self.g_key)
+        keys.deallocate(True)
+        query = ttnn.multiply(ttnn.rms_norm(x, epsilon=self.eps), self.g_query)
+        dot = ttnn.sum(ttnn.multiply(key, query), dim=-1, keepdim=True)
+        key.deallocate(True)
+        query.deallocate(True)
+        dot = ttnn.multiply(dot, H**-0.5)
+        gate = ttnn.multiply(
+            ttnn.sign(dot), ttnn.sqrt(ttnn.maximum(ttnn.abs(dot), 1e-6))
+        )
+        gated = ttnn.multiply(value, ttnn.sigmoid(gate))  # [1, S, T, H]
+        value.deallocate(True)
+        normed = ttnn.multiply(ttnn.rms_norm(gated, epsilon=self.eps), self.g_conv)
+        history = ttnn.to_layout(
+            ttnn.slice(state, [0, 0, 0, 0], [1, S, HISTORY, H]), rm
+        )
+        seq = ttnn.concat(
+            [history, ttnn.to_layout(normed, rm)], dim=2
+        )  # [1, S, 9 + T, H]
+        normed.deallocate(True)
+        conv = None
+        for j, tap in enumerate(self.taps):
+            first = DILATION * j
+            window = ttnn.to_layout(
+                ttnn.slice(seq, [0, 0, first, 0], [1, S, first + T, H]), tile
+            )
+            term = ttnn.multiply(window, tap)
+            window.deallocate(True)
+            conv = term if conv is None else ttnn.add(conv, term)
+        last = ttnn.slice(seq, [0, 0, active, 0], [1, S, active + HISTORY, H])
+        seq.deallocate(True)
+        last = ttnn.pad(last, [(0, 0), (0, 0), (0, 2 * TILE - HISTORY), (0, 0)], 0.0)
+        ttnn.copy(ttnn.to_layout(last, tile), state)
+        assert conv is not None
+        out = ttnn.add(x, ttnn.add(gated, ttnn.silu(conv)))
+        gated.deallocate(True)
+        conv.deallocate(True)
+        return out
 
 
 def to_streams(x, streams: int, hidden: int, rows: int) -> ttnn.Tensor:

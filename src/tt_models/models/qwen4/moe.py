@@ -9,7 +9,7 @@ chip's partial output, so the output is the whole block output on both chips.
 import torch
 import ttnn
 
-from tt_models.models.gemma4.common import TILE, WeightLoader
+from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader, all_reduce
 from tt_models.models.gemma4.ops.feed_forward import (
     FeedForwardOp,
     down_blocks,
@@ -17,8 +17,10 @@ from tt_models.models.gemma4.ops.feed_forward import (
 )
 from tt_models.models.gemma4.ops.placement import Placement
 from tt_models.models.gemma4.ops.prefetch import Prefetcher
-from tt_models.models.gemma4.ops.router import PARTS, DecodeRouter, router_shards
+from tt_models.models.gemma4.ops.routed_experts import routed_experts
+from tt_models.models.gemma4.ops.router import PARTS, DecodeRouter, route, router_shards
 from tt_models.models.qwen4.checkpoint import Weights
+from tt_models.models.qwen4.ops.pages import PageGather, plain_router
 
 ROUTER_COLS = 288  # router columns: the routed experts, the shared gate, zeros
 
@@ -57,6 +59,10 @@ class MoeOps:
             device=place.mesh,
             mesh_mapper=ttnn.ReplicateTensorToMesh(place.mesh),
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        H = cfg.hidden_size
+        self.plain_router = PageGather(
+            place.mesh, plain_router(H, ROUTER_COLS), shape=[1, 1, H, ROUTER_COLS]
         )
 
 
@@ -144,3 +150,25 @@ class Moe:
         )
         router.out.deallocate(True)
         return out
+
+    def prefill(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """x: the mixed block input [1, 1, T, H] -> the block output, the same on both chips."""
+        ops = self.ops
+        router = ops.plain_router(self.router)
+        logits = ttnn.linear(x, router, compute_kernel_config=HIFI3, dtype=ttnn.float32)
+        router.deallocate(True)
+        routes = route(
+            logits,
+            ops.scale,
+            ops.top_k,
+            compact=True,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            ranked=ops.routed,
+            gate=True,
+        )
+        logits.deallocate(True)
+        out = routed_experts(
+            ops.experts, x, routes, 0, self.gate_up, self.down, ops.top_k + 1
+        )
+        routes.deallocate(True)
+        return all_reduce(ops.place, out)

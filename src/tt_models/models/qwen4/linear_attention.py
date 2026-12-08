@@ -1,19 +1,24 @@
-"""Qwen4 Gated DeltaNet block in decode: input projection, GDN core, output projection.
+"""Qwen4 Gated DeltaNet block: input projection, GDN core, output projection.
 
 Each chip owns half of the key and value heads. The input projection gives every chip the q, k, v,
 z, a and b columns of its heads (the layout of `GatedDeltaNet`), and the output projection adds the
 other chip's partial sum, so the block output is whole on both chips.
+
+Prefill runs TTNN ops on [1, 1, T, *] rows and ttnn's chunked gated delta rule, and reads and writes
+the decode program's cache (`GdnCache`) through page gathers.
 """
 
 import torch
 import ttnn
 
-from tt_models.models.gemma4.common import TILE, WeightLoader
+from tt_models.models.gemma4.common import HIFI2, HIFI3, TILE, WeightLoader, all_reduce
 from tt_models.models.gemma4.ops.dram_linear import DramLinear, linear_blocks
 from tt_models.models.gemma4.ops.placement import Placement
 from tt_models.models.gemma4.ops.prefetch import Item, Prefetcher
 from tt_models.models.qwen4.checkpoint import Weights
-from tt_models.models.qwen4.ops.gdn import DIM, GatedDeltaNet, GdnCache
+from tt_models.models.qwen4.ops.conv import causal_conv, shift_tiles, tap_tiles
+from tt_models.models.qwen4.ops.gdn import CH, DIM, S_T, GatedDeltaNet, GdnCache
+from tt_models.models.qwen4.ops.pages import PageGather, plain_linear
 
 STEP_ROWS = (1, 2, 4, 8)  # step sizes with convolution weights on the device
 
@@ -42,6 +47,55 @@ class LinearAttentionOps:
         self.in_proj = DramLinear(place, H, self.gdn.proj_tiles * TILE, 8, dtype)
         value_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim
         self.out_proj = DramLinear(place, value_dim // tp, H, 3, dtype, exchange=True)
+        self.prefill = GdnPrefill(place.mesh, self.gdn, self.in_proj, self.out_proj)
+
+
+class GdnPrefill:
+    """The page gathers of prefill: plain projections, and the cache's conv history and states."""
+
+    def __init__(
+        self, mesh, gdn: GatedDeltaNet, in_proj: DramLinear, out_proj: DramLinear
+    ):
+        def linear(op):
+            pages = plain_linear(op.k_t * TILE, op.n, op.cols)
+            return PageGather(
+                mesh, pages, shape=[1, 1, op.k_t * TILE, pages.shape[1] * TILE]
+            )
+
+        self.in_proj, self.out_proj = linear(in_proj), linear(out_proj)
+        self.out_cols = out_proj.n
+        # The conv channels of the plain rows: q and k of the chip's key heads, then its v heads.
+        # Head h reads q and k of key head h // group, then its own v (`proj_page` of the kernel).
+        kh, hv, group = gdn.kh, gdn.hv, gdn.group
+        d_t = DIM // TILE
+        heads = gdn.head_pages(CH)  # [hv, CH]
+        plain = [int(heads[h * group, c]) for h in range(kh) for c in range(d_t)]
+        plain += [int(heads[h * group, d_t + c]) for h in range(kh) for c in range(d_t)]
+        plain += [int(heads[h, 2 * d_t + c]) for h in range(hv) for c in range(d_t)]
+        self.channels = len(plain) * TILE
+        self.read_hist = PageGather(
+            mesh, torch.tensor(plain), shape=[1, 1, TILE, self.channels]
+        )
+        dst = heads.reshape(-1)
+        src = []
+        for h in range(hv):
+            k = h // group
+            for c in range(CH):
+                if c < 2 * d_t:
+                    src.append(c // d_t * kh * d_t + k * d_t + c % d_t)
+                else:
+                    src.append(2 * kh * d_t + h * d_t + c - 2 * d_t)
+        self.write_hist = PageGather(mesh, torch.tensor(src), dst)
+        states = gdn.head_pages(S_T).reshape(-1)
+        self.read_state = PageGather(mesh, states, shape=[1, hv, DIM, DIM])
+        self.write_state = PageGather(mesh, torch.arange(states.numel()), states)
+        self.shifts = ttnn.from_torch(
+            shift_tiles(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
 
 
 class LinearAttention:
@@ -111,6 +165,38 @@ class LinearAttention:
             rows=STEP_ROWS,
         )
 
+        # Prefill: the conv taps of the plain channels (`tap_tiles`), the gate constants of the
+        # chip's heads in the columns of a (dt_bias, -exp(A_log)), and the norm weight.
+        def per_chip(build):
+            return torch.stack([build(c) for c in range(chips)])[:, None]
+
+        def taps(c):
+            w = get("conv1d.weight")[:, 0, :].float()  # [channels, taps]
+            key_dim = gdn.kh * chips * DIM
+            q = slice(c * gdn.kh * DIM, (c + 1) * gdn.kh * DIM)
+            v = slice(c * gdn.hv * DIM, (c + 1) * gdn.hv * DIM)
+            return tap_tiles(torch.cat([w[q], w[key_dim:][q], w[2 * key_dim :][v]]).T)
+
+        def gates(c):
+            heads = slice(c * gdn.hv, (c + 1) * gdn.hv)
+            rows = torch.zeros(2, TILE)
+            rows[0, : gdn.hv] = get("dt_bias")[heads].float()
+            rows[1, : gdn.hv] = -get("A_log")[heads].float().exp()
+            return rows
+
+        def put_rows(name, build, dtype):
+            return loader.put(
+                f"{key}.{name}", lambda: per_chip(build), dtype, shard_dim=0
+            )
+
+        self.taps = put_rows("gdn_conv_taps", taps, ttnn.bfloat16)
+        self.gates = put_rows("gdn_gates", gates, ttnn.float32)
+        self.norm = loader.put(
+            f"{key}.gdn_norm",
+            lambda: get("norm.weight").float().reshape(1, 1, 1, -1),
+            ttnn.float32,
+        )
+
     def plan(self, prefetcher: Prefetcher):
         """Add the prefetched weights to the plan, in the order of their use."""
         self.prefetcher = prefetcher
@@ -131,3 +217,88 @@ class LinearAttention:
         )
         heads.deallocate(True)
         return out
+
+    def prefill(
+        self, x: ttnn.Tensor, cache: GdnCache, mask: ttnn.Tensor, tail: ttnn.Tensor
+    ) -> ttnn.Tensor:
+        """x: the mixed block input [1, 1, T, H] of the rows from the sequence's position; mask:
+        [1, 1, T, 1], 1 on the active rows; tail [1, 1, 32, T]: row i < 3 picks the i-th of the last
+        three active rows. The padding rows after them leave the state alone.
+
+        Continues the cache's state, which must hold no step to fold (see `GdnCache`), leaves it
+        with none, and returns the block output [1, 1, T, H] on both chips.
+        """
+        ops = self.ops
+        gdn, pre = ops.gdn, ops.prefill
+        T, C = x.shape[2], pre.channels
+        rm, tile = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
+        w = pre.in_proj(self.in_proj)
+        proj = ttnn.linear(x, w, compute_kernel_config=HIFI2)
+        w.deallocate(True)
+
+        def cols(t, first: int, end: int):
+            return ttnn.slice(t, [0, 0, 0, first], [1, 1, T, end])
+
+        z = cols(proj, gdn.z0 * TILE, (gdn.z0 + gdn.out_tiles) * TILE)
+        ab = cols(proj, gdn.ab * TILE, (gdn.ab + 1) * TILE)
+        # the causal conv over the history and the rows, then the history of the next pass
+        hist = pre.read_hist(cache.hist)
+        conv = causal_conv(proj, hist, self.taps, pre.shifts, C)
+        hist.deallocate(True)
+        last = ttnn.matmul(
+            tail, proj, compute_kernel_config=HIFI3
+        )  # one 1 per row: exact
+        proj.deallocate(True)
+        pre.write_hist(
+            last, cache.hist
+        )  # the history pages are the first tiles of a row
+        last.deallocate(True)
+        qk = gdn.kh * DIM
+        q, k, v = (
+            ttnn.reshape(cols(conv, a, b), [1, T, b - a])
+            for a, b in ((0, qk), (qk, 2 * qk), (2 * qk, C))
+        )
+        conv.deallocate(True)
+        dt = ttnn.slice(self.gates, [0, 0, 0, 0], [1, 1, 1, TILE])
+        neg_a = ttnn.slice(self.gates, [0, 0, 1, 0], [1, 1, 2, TILE])
+        ab = ttnn.typecast(ab, ttnn.float32)
+        g = ttnn.multiply(ttnn.softplus(ttnn.add(ab, dt)), neg_a)
+        g = ttnn.multiply(ttnn.maximum(g, -10.0), mask)  # the decode program's clamp
+        beta = ttnn.multiply(ttnn.sigmoid(ab), mask)
+        hv = gdn.hv
+        g = ttnn.reshape(ttnn.slice(g, [0, 0, 0, 0], [1, 1, T, hv]), [1, T, hv])
+        beta = ttnn.reshape(
+            ttnn.slice(beta, [0, 0, 0, hv], [1, 1, T, 2 * hv]), [1, T, hv]
+        )
+        state = pre.read_state(cache.state)
+        o, state2 = ttnn.transformer.chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=state,
+            output_final_state=True,
+            chunk_size=32,
+            num_key_heads=gdn.kh,
+            scale=DIM**-0.5,
+        )
+        state.deallocate(True)
+        pre.write_state(state2, cache.state)
+        state2.deallocate(True)
+        # the gated RMS norm of every head
+        o = ttnn.to_layout(ttnn.reshape(o, [1, 1, T * hv, DIM]), tile)
+        o = ttnn.multiply(ttnn.rms_norm(o, epsilon=gdn.eps), self.norm)
+        o = ttnn.to_layout(
+            ttnn.reshape(ttnn.to_layout(o, rm), [1, 1, T, hv * DIM]), tile
+        )
+        # Qwen4's output gate is a sigmoid (`output_gate_type`)
+        heads = ttnn.typecast(
+            ttnn.multiply(o, ttnn.typecast(ttnn.sigmoid(z), ttnn.float32)),
+            ttnn.bfloat16,
+        )
+        w = pre.out_proj(self.out_proj)
+        out = ttnn.linear(heads, w, compute_kernel_config=HIFI2)
+        w.deallocate(True)
+        out = cols(out, 0, pre.out_cols)
+        return all_reduce(ops.place, out)
