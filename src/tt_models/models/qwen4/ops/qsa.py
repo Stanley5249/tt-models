@@ -1,0 +1,357 @@
+"""Device programs of Qwen4's QSA (query-sparse attention).
+
+The indexer of an attention layer keeps one key per group of four tokens: the mean of the group's raw keys,
+normalized and rotated at the group's first position. A query scores every complete group before it and attends
+to the tokens of the `TOPK` best groups and of its own, incomplete group.
+
+The keys live in a paged cache next to the KV cache, with the same page tables: block i of a sequence (positions
+64 i .. 64 i + 63) holds the keys of its 16 groups in rows 0-15 of a [32, 128] tile row, and the raw keys of its
+positions p in rows 16 + p % 16, a ring that holds the raw keys of an incomplete group until it completes.
+"""
+
+from pathlib import Path
+
+import ttnn
+
+from tt_models.models.gemma4.ops.program import (
+    TILE_BYTES,
+    accessor_args,
+    cb,
+    core_set,
+    kernel,
+)
+
+KERNELS = Path(__file__).with_name("kernels")
+TILE = 32
+GROUP = 4  # tokens per indexer key
+TOPK = 512  # groups a query attends to
+SLOTS = 16  # groups per cache block of 64 positions
+KEY_DIM = 128
+
+
+def _kernel(name: str, *args, **kwargs):
+    return kernel(str(KERNELS / name), *args, **kwargs)
+
+
+def seg_ints(topk: int = TOPK) -> int:
+    """Ints per core segment of a `select` row: its count, then its group ids, to 32 bytes."""
+    return -(-(topk + 1) // 8) * 8
+
+
+def gather_pages(
+    cores,
+    src: ttnn.Tensor,
+    table: ttnn.Tensor,
+    pos: ttnn.Tensor,
+    out: ttnn.Tensor,
+    tiles_per_block: int,
+    lanes: int,
+    rows_per_lane: int,
+    blocks: int,
+    block: int = 64,
+):
+    """Copy the blocks of every lane's table (row `lane * rows_per_lane` of `table`) up to the lane's
+    last position in `pos` (int32 [rows]) from the paged `src` into `out`: lane b's block i to tiles
+    (b * blocks + i) * tiles_per_block on. The cores split each lane's blocks."""
+    page = TILE_BYTES[src.dtype]
+    per_lane = max(1, len(cores) // lanes)
+    split = -(-blocks // per_lane)
+    where = core_set(cores[: per_lane * lanes])
+    table_bytes = table.shape[-1] * 4
+    pos_bytes = pos.shape[-1] * 4
+    ct = [tiles_per_block, page, table_bytes, pos_bytes, rows_per_lane, block, blocks]
+    ct += accessor_args(src, table, pos, out)
+    addr = [t.buffer_address() for t in (src, table, pos, out)]
+    rt = {}
+    for b in range(lanes):
+        for k in range(per_lane):
+            rt[cores[b * per_lane + k]] = addr + [b, k * split, split]
+    stage = 2 * 32 + -(-table_bytes // 32) * 32 + -(-pos_bytes // 32) * 32 + 8 * page
+    program = ttnn.ProgramDescriptor(
+        kernels=[
+            _kernel("qsa_pages.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)
+        ],
+        semaphores=[],
+        cbs=[cb(0, 1, ttnn.uint32, where, page_size=stage)],
+    )
+    return ttnn.generic_op([src, table, pos, out], program)
+
+
+def select(
+    mesh,
+    cores,
+    scores: ttnn.Tensor,
+    pos: ttnn.Tensor,
+    sel: ttnn.Tensor,
+    rows: int,
+    rows_per_lane: int,
+    blocks: int,
+    topk: int = TOPK,
+):
+    """Per row r < `rows` of `scores` (see qsa_select.cpp), the `topk` best visible groups into row r of
+    `sel` (int32 [rows, C * seg_ints]), from the scores of the lane of r (`r // rows_per_lane`), whose
+    blocks are tile columns `lane * blocks` on. Every row gets C = len(cores) // rows cores."""
+    per_row = len(cores) // rows
+    assert per_row >= 1
+    assert sel.shape[-1] == per_row * seg_ints(topk)
+    s_cols = scores.shape[-1] // TILE
+    keys = -(-blocks // per_row) * SLOTS
+    pos_bytes = pos.shape[-1] * 4
+    where = core_set(cores[: per_row * rows])
+    ct = [topk, per_row, seg_ints(topk), s_cols, blocks, SLOTS, pos_bytes, keys]
+    ct += accessor_args(scores, pos, sel)
+    addr = [t.buffer_address() for t in (scores, pos, sel)]
+    rt = {}
+    for r in range(rows):
+        group = cores[r * per_row : (r + 1) * per_row]
+        lead = mesh.worker_core_from_logical_core(group[0])
+        others = []
+        for c in group[1:]:
+            n = mesh.worker_core_from_logical_core(c)
+            others += [n.x, n.y]
+        for j, c in enumerate(group):
+            rt[c] = addr + [r, r // rows_per_lane, j, lead.x, lead.y]
+            rt[c] += others if j == 0 else []
+    work = -(-pos_bytes // 32) * 32 + 64 * 64 + keys * 4 + seg_ints(topk) * 4
+    comm = per_row * 1024 + 32 + 16 * per_row
+    program = ttnn.ProgramDescriptor(
+        kernels=[
+            _kernel("qsa_select.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)
+        ],
+        semaphores=[
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, where, 0) for i in (0, 1)
+        ],
+        cbs=[
+            cb(0, 1, ttnn.uint32, where, page_size=work),
+            cb(1, 1, ttnn.uint32, where, page_size=comm),
+        ],
+    )
+    return ttnn.generic_op([scores, pos, sel], program)
+
+
+FACE_ROWS = {ttnn.bfloat16: (32, 0), ttnn.bfloat8_b: (16, 64), ttnn.bfloat4_b: (8, 64)}
+
+
+def gather_kv(
+    cores,
+    k_cache: ttnn.Tensor,
+    v_cache: ttnn.Tensor,
+    sel: ttnn.Tensor,
+    table: ttnn.Tensor,
+    pos: ttnn.Tensor,
+    kc: ttnn.Tensor,
+    vc: ttnn.Tensor,
+    cpos: ttnn.Tensor,
+    rows: int,
+    topk: int = TOPK,
+    chunk: int = 64,
+):
+    """The K and V of every row's selected groups and own group into the compact caches kc, vc
+    [rows, 1, S, 256] (see qsa_gather.cpp), and their last positions into cpos (int32 [rows]).
+    chunk: the keys per chunk of the SDPA that reads them."""
+    assert k_cache.dtype == v_cache.dtype == kc.dtype == vc.dtype
+    page = TILE_BYTES[k_cache.dtype]
+    row, exp = FACE_ROWS[k_cache.dtype]
+    seg = seg_ints(topk)
+    select_cores = sel.shape[-1] // seg
+    per_row = len(cores) // rows
+    assert per_row >= 1
+    where = core_set(cores[: per_row * rows])
+    s_tiles = kc.shape[2] // TILE
+    table_bytes = table.shape[-1] * 4
+    pos_bytes = pos.shape[-1] * 4
+    io = [k_cache, v_cache, sel, table, pos, kc, vc, cpos]
+    ct = [page, row, exp, select_cores, seg, per_row, s_tiles, table_bytes, pos_bytes]
+    ct += [rows, chunk // TILE] + accessor_args(*io)
+    addr = [t.buffer_address() for t in io]
+    rt = {
+        cores[r * per_row + j]: addr + [r, j]
+        for r in range(rows)
+        for j in range(per_row)
+    }
+
+    def up(x):
+        return -(-x // 32) * 32
+
+    size = 2 * up(pos_bytes) + up(select_cores * seg * 4) + up(table_bytes)
+    size += 2 * 8 * page + 2 * 8 * 8 * 64 + 32 * select_cores
+    program = ttnn.ProgramDescriptor(
+        kernels=[
+            _kernel("qsa_gather.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)
+        ],
+        semaphores=[],
+        cbs=[cb(0, 1, ttnn.uint32, where, page_size=size)],
+    )
+    return ttnn.generic_op(io, program)
+
+
+GEMMA_KERNELS = KERNELS.parents[2] / "gemma4" / "ops" / "kernels"
+
+
+def _norm_constants(eps: float, dim: int) -> list[int]:
+    from tt_models.models.gemma4.ops.norm import f32_bits
+
+    return [f32_bits(eps), f32_bits(1.0 / dim)]
+
+
+def indexer_heads(
+    place,
+    x: ttnn.Tensor,
+    col_base: int,
+    gamma: ttnn.Tensor,
+    rope: tuple[ttnn.Tensor, ttnn.Tensor],
+    pos: ttnn.Tensor,
+    table: ttnn.Tensor,
+    cache: ttnn.Tensor,
+    q: ttnn.Tensor,
+    heads: int,
+    eps: float,
+):
+    """From the `row_tiles` projection x of B rows, whose indexer columns start at column tile
+    `col_base` (heads query heads, then the raw key, KEY_DIM each): the normalized, rotated query
+    heads into rows 4 b + h of q [rows, KEY_DIM] (bf16 TILE), and the raw keys into the indexer
+    cache's ring (see the module docstring). rope: the step's cos / sin rows [1, 1, 32, KEY_DIM]."""
+    from tt_models.models.gemma4.ops.program import compute_config, tile_rows
+
+    batch = tile_rows(x)
+    cols = KEY_DIM // TILE
+    cores = place.cores(2 * batch)
+    where = core_set(cores)
+    bf16, f32 = ttnn.bfloat16, ttnn.float32
+    cbs = [cb(i, cols, bf16, where) for i in (0, 16, 3, 5, 6, 10)]
+    cbs += [cb(7, 4, bf16, where), cb(8, cols, f32, where), cb(9, 1, f32, where)]
+    cbs.append(cb(17, 1, ttnn.uint32, where, page_size=64 + 64 + pos.shape[-1] * 4))
+    cos, sin = rope
+    reader_ct = [0, 3, 5, 6, 7, cols, heads, col_base]
+    reader_ct += accessor_args(x, gamma, cos, sin)
+    pos_bytes, table_bytes = pos.shape[-1] * 4, table.shape[-1] * 4
+    writer_ct = [16, cols, heads, pos_bytes, table_bytes]
+    writer_ct += accessor_args(q, pos, table, cache)
+    compute_ct = [0, 16, 3, 5, 6, 7, 8, 9, cols, cols // 2]
+    compute_ct += _norm_constants(eps, KEY_DIM) + [10]
+    raddr = [t.buffer_address() for t in (x, gamma, cos, sin)]
+    waddr = [t.buffer_address() for t in (q, pos, table, cache)]
+    reader_rt, writer_rt, compute_rt = {}, {}, {}
+    for i, core in enumerate(cores):
+        user, t = i // 2, 2 * (i % 2)
+        reader_rt[core] = raddr + [user, t, 1]
+        writer_rt[core] = waddr + [user, t]
+        compute_rt[core] = [t, 1]
+    kernels = [
+        _kernel(
+            "qsa_heads_reader.cpp",
+            where,
+            ttnn.ReaderConfigDescriptor(),
+            reader_ct,
+            reader_rt,
+            [("TILE_H", str(batch))],
+        ),
+        _kernel(
+            "qsa_heads_writer.cpp",
+            where,
+            ttnn.WriterConfigDescriptor(),
+            writer_ct,
+            writer_rt,
+        ),
+        kernel(
+            str(GEMMA_KERNELS / "compute_qkv_heads_norm_rope.cpp"),
+            where,
+            compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
+            compute_ct,
+            compute_rt,
+            [("RAW_V", "1")],
+        ),
+    ]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    return ttnn.generic_op([x, gamma, cos, sin, q, pos, table, cache], program)
+
+
+def indexer_compress(
+    place,
+    rows: int,
+    gamma: ttnn.Tensor,
+    rope: tuple[ttnn.Tensor, ttnn.Tensor],
+    pos: ttnn.Tensor,
+    table: ttnn.Tensor,
+    cache: ttnn.Tensor,
+    eps: float,
+):
+    """The key of the group that each of the `rows` rows completes (pos % 4 == 3) from the raw keys
+    of the cache's ring, into the cache. rope: per row the cos / sin row of position pos - 3."""
+    from tt_models.models.gemma4.ops.program import compute_config
+
+    cols = KEY_DIM // TILE
+    cores = place.cores(rows)
+    where = core_set(cores)
+    bf16, f32 = ttnn.bfloat16, ttnn.float32
+    pos_bytes, table_bytes = pos.shape[-1] * 4, table.shape[-1] * 4
+    # raw 0, avg 1, x 2, out 16, gamma 3, cos 5, sin 6, scaler 7, sq 8, inv 9, n 10
+    cbs = [cb(i, cols, bf16, where) for i in (0, 2, 16, 3, 5, 6, 10)]
+    cbs += [cb(1, 1, bf16, where), cb(7, 1, bf16, where)]
+    cbs += [cb(8, cols, f32, where), cb(9, 1, f32, where)]
+    stage = 64 + -(-pos_bytes // 32) * 32 + 2 * KEY_DIM * 2
+    cbs += [cb(i, 1, ttnn.uint32, where, page_size=stage) for i in (17, 18)]
+    cos, sin = rope
+    io_r = [gamma, cos, sin, pos, table, cache]
+    reader_ct = [0, 1, 3, 5, 6, 7, cols, pos_bytes, table_bytes] + accessor_args(*io_r)
+    writer_ct = [16, cols, pos_bytes, table_bytes] + accessor_args(pos, table, cache)
+    compute_ct = [0, 1, 2, 16, 3, 5, 6, 7, 8, 9, 10, cols, cols // 2]
+    compute_ct += _norm_constants(eps, KEY_DIM)
+    raddr = [t.buffer_address() for t in io_r]
+    waddr = [t.buffer_address() for t in (pos, table, cache)]
+    kernels = [
+        _kernel(
+            "qsa_compress_reader.cpp",
+            where,
+            ttnn.ReaderConfigDescriptor(),
+            reader_ct,
+            {c: raddr + [u] for u, c in enumerate(cores)},
+        ),
+        _kernel(
+            "qsa_compress_writer.cpp",
+            where,
+            ttnn.WriterConfigDescriptor(),
+            writer_ct,
+            {c: waddr + [u] for u, c in enumerate(cores)},
+        ),
+        _kernel(
+            "qsa_compress_compute.cpp",
+            where,
+            compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
+            compute_ct,
+            {c: [] for c in cores},
+        ),
+    ]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    return ttnn.generic_op(io_r, program)
+
+
+def write_rows(mesh, src: ttnn.Tensor, rows: list[int], cache: ttnn.Tensor):
+    """Row i of src [N, KEY_DIM] (bf16 TILE) to the indexer cache row `rows[i]` (block * 32 + row,
+    -1 skips it), on one core (see qsa_rows.cpp)."""
+    import torch
+
+    n = len(rows)
+    assert src.shape[-2] >= n
+    assert src.shape[-1] == KEY_DIM
+    target = ttnn.from_torch(
+        torch.tensor(rows, dtype=torch.int32),
+        dtype=ttnn.int32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    map_bytes = n * 4
+    where = core_set([ttnn.CoreCoord(0, 0)])
+    io = [src, target, cache]
+    ct = accessor_args(*io)
+    rt = {ttnn.CoreCoord(0, 0): [t.buffer_address() for t in io] + [n]}
+    stage = -(-map_bytes // 32) * 32 + KEY_DIM // TILE * TILE_BYTES[ttnn.bfloat16]
+    program = ttnn.ProgramDescriptor(
+        kernels=[_kernel("qsa_rows.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)],
+        semaphores=[],
+        cbs=[cb(0, 1, ttnn.uint32, where, page_size=stage)],
+    )
+    ttnn.generic_op(io, program)
+    target.deallocate(True)

@@ -4,9 +4,12 @@ Each chip owns half of the query heads and one KV head. The QKV projection gives
 and v of its heads and the output gate of its query heads; the output projection adds the other
 chip's partial sum, so the block output is whole on both chips.
 
-The QSA indexer keeps the top 2048 tokens of a context in blocks of four, plus the tokens of the last,
-partial block, so up to 2051 tokens it keeps all of them and the attention is dense. Longer contexts
-need the indexer, which is not implemented yet.
+The QSA indexer keeps the top 2048 tokens of a context in groups of four, plus the tokens of the
+last, partial group, so up to 2051 tokens it keeps all of them and the attention is dense. Its
+projection shares the QKV program (both chips compute all of it), and its keys live in a paged cache
+next to the KV cache (`ops/qsa.py`). Every step updates that cache; a step whose rows reach past
+`DENSE_TOKENS` positions (`AttentionOps.sparse`) scores the groups, gathers the K and V of the
+selected ones into compact caches and attends to those.
 
 Qwen4 rotates the pairs (i, i + 32) of the first 64 head dims, and the decode heads program rotates
 the pairs (j, j + 128). The q and k weights and norms take their head dims in the order of
@@ -14,7 +17,9 @@ the pairs (j, j + 128). The q and k weights and norms take their head dims in th
 
 Prefill attends with ttnn's chunked SDPA, whose chunks start on the 64-token grid. A pass that
 starts inside a block puts the block's earlier rows before its own, with their K and V from the
-cache, and drops their outputs.
+cache, and drops their outputs. A pass also writes the indexer keys of the groups it completes and
+the raw keys of its last, incomplete group; a pass that reaches past `DENSE_TOKENS` attends like the
+decode steps instead, `PREFILL_SPARSE_ROWS` rows at a time.
 """
 
 from dataclasses import dataclass
@@ -31,10 +36,15 @@ from tt_models.models.gemma4.ops.prefetch import Prefetcher
 from tt_models.models.gemma4.ops.program import tile_rows
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.linear_attention import fetched
+from tt_models.models.qwen4.ops import qsa
 from tt_models.models.qwen4.ops.pages import PageGather, plain_linear
 
 DENSE_TOKENS = 2051  # the indexer keeps every token up to here
+HIFI4 = ttnn.WormholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False
+)
 K_CHUNK = 64  # keys per SDPA chunk
+PREFILL_SPARSE_ROWS = 32  # the rows of a sparse prefill chunk
 GRID = 64  # prefill chunks start on this grid of positions: chunked SDPA's key chunk
 
 
@@ -51,6 +61,8 @@ class PrefillRows:
     fill_table: ttnn.Tensor  # int32 [1, n], its blocks from the one of `first - lead`
     start: ttnn.Tensor  # int32 [1]: first - lead
     block: int  # the cache block of first - lead
+    count: int  # the rows that hold tokens
+    blocks: list[int]  # the sequence's blocks, as page_table
 
 
 def head_order(dim: int, rotary: int) -> list[int]:
@@ -98,9 +110,21 @@ class AttentionOps:
         self.eps = cfg.rms_norm_eps
         self.kv_dtypes = (ttnn.bfloat16, ttnn.bfloat16)  # of the paged k and v caches
         H = cfg.hidden_size
-        width = (2 * self.n_q + 2 * self.n_kv) * self.dim  # q, k, v, then the gate
+        self.idx_heads = cfg.indexer_n_heads
+        self.idx_dim = cfg.indexer_head_dim
+        assert self.idx_dim == qsa.KEY_DIM
+        assert cfg.indexer_kv_heads == 1
+        assert cfg.indexer_compress_ratio == qsa.GROUP
+        self.topk = cfg.indexer_budget // qsa.GROUP
+        heads = (2 * self.n_q + 2 * self.n_kv) * self.dim  # q, k, v, then the gate
         self.gate_first = (self.n_q + 2 * self.n_kv) * self.dim // TILE
+        self.idx_first = heads // TILE  # then the indexer's query heads and raw key
+        width = heads + (self.idx_heads + 1) * self.idx_dim
         self.qkv = DramLinear(place, H, width, 8, dtype)
+        # Graphs built while set select the tokens of long contexts (see the module docstring).
+        self.sparse = False
+        self.sums = {}  # by rows: the 0/1 matrix that sums the indexer heads of each row
+        self.queries = {}  # by rows: the indexer queries, see `index_queries`
         self.wo = DramLinear(place, self.n_q * self.dim, H, 3, dtype, exchange=True)
 
         def plain(op):
@@ -124,6 +148,41 @@ class AttentionOps:
             max_cores_per_head_batch=grid.x * grid.y // (4 * self.n_kv),
         )
 
+    def index_queries(self, rows: int) -> ttnn.Tensor:
+        """The indexer queries of `rows` decode rows [1, 1, 4 rows (to a tile), 128], rows 4 r + h.
+        The padding rows stay zero, because the head sums multiply them by zero and a NaN of
+        uninitialized memory would spread. The layers share it, and steps allocate it before any
+        capture."""
+        if rows not in self.queries:
+            q_rows = -(-self.idx_heads * rows // TILE) * TILE
+            self.queries[rows] = ttnn.from_torch(
+                torch.zeros(1, 1, q_rows, self.idx_dim),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.place.mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.place.mesh),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        return self.queries[rows]
+
+    def head_sums(self, rows: int) -> ttnn.Tensor:
+        """[32, 4 rows (to a tile)] with ones at (r, 4 r + h): the sum of a row's head scores. Steps
+        allocate it before any capture."""
+        if rows not in self.sums:
+            q_rows = -(-self.idx_heads * rows // TILE) * TILE
+            m = torch.zeros(1, 1, TILE, q_rows)
+            for r in range(rows):
+                m[0, 0, r, self.idx_heads * r : self.idx_heads * (r + 1)] = 1.0
+            self.sums[rows] = ttnn.from_torch(
+                m,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.place.mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.place.mesh),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        return self.sums[rows]
+
 
 class Attention:
     def __init__(
@@ -136,6 +195,7 @@ class Attention:
         ops: AttentionOps,
     ):
         self.ops = ops
+        self.cfg = cfg
         self.prefetcher: Prefetcher | None = None
         self.qkv_item = self.wo_item = None
         p = layer + "self_attn."
@@ -148,15 +208,20 @@ class Attention:
         def get(name):
             return weights.tensor(p + name)
 
+        idx_order = head_order(ops.idx_dim, rotary)
+
         def qkv():
             q = get("q_proj.weight").view(-1, 2, dim, H)  # per head: q, then its gate
             query, gates = q[:, 0][:, order], q[:, 1]
             k = get("k_proj.weight").view(-1, dim, H)[:, order]
             v = get("v_proj.weight").view(-1, dim, H)
+            # the indexer's query heads and raw key, on both chips
+            index = get("indexer.index_qk_proj.weight").view(-1, ops.idx_dim, H)
+            index = index[:, idx_order]
             per_chip = []
             for c in range(chips):
                 qs, ks = slice(c * n_q, (c + 1) * n_q), slice(c * n_kv, (c + 1) * n_kv)
-                rows = [query[qs], k[ks], v[ks], gates[qs]]
+                rows = [query[qs], k[ks], v[ks], gates[qs], index]
                 per_chip.append(
                     torch.cat([r.reshape(-1, H) for r in rows]).T.contiguous()
                 )
@@ -179,10 +244,10 @@ class Attention:
                 memory_config=op.memory_config(),
             )
 
-        self.qkv = put("attn_qkv", qkv, ops.qkv)
+        self.qkv = put("attn_qkvi", qkv, ops.qkv)
         self.wo = put("attn_wo", wo, ops.wo)
 
-        def gamma(name):
+        def gamma(name, order=order):
             g = 1.0 + get(name + ".weight").float()[order]
             return ttnn.from_torch(
                 g.reshape(1, 1, 1, -1),
@@ -194,6 +259,8 @@ class Attention:
             )
 
         self.gamma_q, self.gamma_k = gamma("q_norm"), gamma("k_norm")
+        self.idx_gq = gamma("indexer.q_layernorm", idx_order)
+        self.idx_gk = gamma("indexer.k_layernorm", idx_order)
 
     def plan(self, prefetcher: Prefetcher):
         """Add the prefetched weights to the plan, in the order of their use."""
@@ -201,20 +268,21 @@ class Attention:
         self.qkv_item = self.ops.qkv.prefetch(self.qkv, prefetcher)
         self.wo_item = self.ops.wo.prefetch(self.wo, prefetcher)
 
-    def decode(
-        self, x, rope, k_cache, v_cache, page_table, cur_pos, update_pos=None
-    ) -> ttnn.Tensor:
+    def decode(self, x, step, kv) -> ttnn.Tensor:
         """x: the mixed block input as `row_tiles` of B rows -> the block output as `row_tiles`.
 
-        rope: (cos table, sin table, table rows of the users), see `qkv_heads`. k_cache, v_cache:
-        paged [blocks, KV heads per chip, block size, head dim]. page_table: int32 [B, width].
-        cur_pos: int32 [B] positions, -1 for inactive rows. update_pos: the positions of the cache
-        updates, one tensor per update: the cache update writes a row's whole tile, so rows of one
-        sequence (the tokens of a draft) need updates of their own. By default `[cur_pos]`.
+        step: the step's inputs (`model.Step`): the RoPE rows, the int32 positions `cur_pos` (-1 for
+        inactive rows), the page table [B, width] of every row's lane and the cache update positions
+        `update_pos`, one tensor per row of a lane: the cache update writes a row's whole tile, so
+        rows of one sequence (the tokens of a draft) need updates of their own (by default
+        `[cur_pos]`). kv: the paged (k, v, indexer) caches, k and v [blocks, KV heads per chip,
+        block size, head dim].
         """
         ops = self.ops
         place = ops.place
+        k_cache, v_cache, idx_cache = kv
         rows = tile_rows(x)
+        cur_pos, page_table = step.cur_pos, step.page_table
         xqkv = ops.qkv(x, self.qkv, **fetched(self.prefetcher, self.qkv_item))
         q, k, v = qkv_heads(
             place,
@@ -224,28 +292,55 @@ class Attention:
             ops.dim,
             self.gamma_q,
             self.gamma_k,
-            rope,
+            step.rope,
             ops.eps,
             raw_v=True,
         )
-        for pos in update_pos or [cur_pos]:
+        iq = ops.index_queries(rows)
+        qsa.indexer_heads(
+            place,
+            xqkv,
+            ops.idx_first,
+            self.idx_gq,
+            step.idx_rope,
+            cur_pos,
+            page_table,
+            idx_cache,
+            iq,
+            ops.idx_heads,
+            ops.eps,
+        )
+        for pos in step.update_pos or [cur_pos]:
             for t, cache in ((k, k_cache), (v, v_cache)):
                 ttnn.experimental.paged_update_cache(
                     cache, t, update_idxs_tensor=pos, page_table=page_table
                 )
         k.deallocate(True)
         v.deallocate(True)
-        attn = ttnn.transformer.paged_scaled_dot_product_attention_decode(
-            q,
-            k_cache,
-            v_cache,
-            cur_pos_tensor=cur_pos,
-            page_table_tensor=page_table,
-            scale=ops.dim**-0.5,
-            program_config=ops.sdpa_config,
-            compute_kernel_config=HIFI3,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+        qsa.indexer_compress(
+            place,
+            rows,
+            self.idx_gk,
+            step.group_rope,
+            cur_pos,
+            page_table,
+            idx_cache,
+            ops.eps,
         )
+        if ops.sparse:
+            attn = self._sparse(q, iq, kv, step, rows)
+        else:
+            attn = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+                q,
+                k_cache,
+                v_cache,
+                cur_pos_tensor=cur_pos,
+                page_table_tensor=page_table,
+                scale=ops.dim**-0.5,
+                program_config=ops.sdpa_config,
+                compute_kernel_config=HIFI3,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
         q.deallocate(True)
         gated = concat_heads(place, attn, ops.n_q, rows, xqkv, ops.gate_first)
         attn.deallocate(True)
@@ -254,9 +349,110 @@ class Attention:
         gated.deallocate(True)
         return out
 
+    def _sparse(self, q, iq, kv, step, rows: int) -> ttnn.Tensor:
+        """The attention of the decode rows to the tokens the indexer selects (`qsa`): the scores of
+        every lane's groups, the top groups of every row, their K and V in compact caches."""
+        ops = self.ops
+        place = ops.place
+        mesh = place.mesh
+        k_cache, v_cache, idx_cache = kv
+        lanes, per_lane = step.lanes, step.rows
+        blocks = step.blocks
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        cores = place.cores(place.grid.x * place.grid.y)
+
+        def alloc(shape, dtype, layout=ttnn.TILE_LAYOUT):
+            return ttnn.allocate_tensor_on_device(
+                ttnn.Shape(shape), dtype, layout, mesh, dram
+            )
+
+        keys = alloc([1, 1, lanes * blocks * TILE, ops.idx_dim], ttnn.bfloat16)
+        qsa.gather_pages(
+            cores,
+            idx_cache,
+            step.page_table,
+            step.cur_pos,
+            keys,
+            ops.idx_dim // TILE,
+            lanes,
+            per_lane,
+            blocks,
+        )
+        # the decode cores only: the grid may be split with the prefetcher
+        grid = ttnn.CoreGrid(y=place.grid.y, x=place.grid.x)
+        scores = ttnn.matmul(
+            iq,
+            keys,
+            transpose_b=True,
+            dtype=ttnn.float32,
+            activation="relu",
+            compute_kernel_config=HIFI4,
+            memory_config=dram,
+            core_grid=grid,
+        )
+        keys.deallocate(True)
+        sums = ttnn.matmul(
+            ops.head_sums(rows),
+            scores,
+            dtype=ttnn.float32,
+            compute_kernel_config=HIFI4,
+            memory_config=dram,
+            core_grid=grid,
+        )
+        scores.deallocate(True)
+        per_row = len(cores) // rows
+        sel = alloc(
+            [rows, per_row * qsa.seg_ints(ops.topk)], ttnn.int32, ttnn.ROW_MAJOR_LAYOUT
+        )
+        qsa.select(
+            mesh,
+            cores[: per_row * rows],
+            sums,
+            step.cur_pos,
+            sel,
+            rows,
+            per_lane,
+            blocks,
+            ops.topk,
+        )
+        sums.deallocate(True)
+        compact = -(-(qsa.GROUP * (ops.topk + 1)) // K_CHUNK) * K_CHUNK
+        kc = alloc([rows, ops.n_kv, compact, ops.dim], k_cache.dtype)
+        vc = alloc([rows, ops.n_kv, compact, ops.dim], v_cache.dtype)
+        cpos = alloc([rows], ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
+        qsa.gather_kv(
+            cores[: (len(cores) // rows) * rows],
+            k_cache,
+            v_cache,
+            sel,
+            step.page_table,
+            step.cur_pos,
+            kc,
+            vc,
+            cpos,
+            rows,
+            ops.topk,
+            K_CHUNK,
+        )
+        sel.deallocate(True)
+        attn = ttnn.transformer.scaled_dot_product_attention_decode(
+            q,
+            kc,
+            vc,
+            cur_pos_tensor=cpos,
+            scale=ops.dim**-0.5,
+            program_config=ops.sdpa_config,
+            compute_kernel_config=HIFI3,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        for t in (kc, vc, cpos):
+            t.deallocate(True)
+        return attn
+
     def project(self, x: ttnn.Tensor, rows: PrefillRows):
         """q [1, n_q, T, dim], k and v [1, n_kv, T, dim] of the mixed block input [1, 1, T, H]
-        (normed and rotated), and the output gates [1, 1, T, n_q * dim]."""
+        (normed and rotated), the output gates [1, 1, T, n_q * dim] and the indexer's columns
+        [1, 1, T, (heads + 1) * 128]: its query heads, then its raw key."""
         ops = self.ops
         n_q, n_kv, dim = ops.n_q, ops.n_kv, ops.dim
         T = x.shape[2]
@@ -266,6 +462,10 @@ class Attention:
         heads = (n_q + 2 * n_kv) * dim
         qkv = ttnn.slice(xqkv, [0, 0, 0, 0], [1, 1, T, heads])
         gate = ttnn.slice(xqkv, [0, 0, 0, heads], [1, 1, T, heads + n_q * dim])
+        first = ops.idx_first * TILE
+        idx = ttnn.slice(
+            xqkv, [0, 0, 0, first], [1, 1, T, first + (ops.idx_heads + 1) * ops.idx_dim]
+        )
         xqkv.deallocate(True)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv, num_heads=n_q, num_kv_heads=n_kv, transpose_k_heads=False
@@ -276,27 +476,282 @@ class Attention:
             normed = ttnn.multiply(ttnn.rms_norm(t, epsilon=ops.eps), gamma)
             return apply_rope(normed, rows.cos, rows.sin)
 
-        return norm_rope(q, self.gamma_q), norm_rope(k, self.gamma_k), v, gate
+        return norm_rope(q, self.gamma_q), norm_rope(k, self.gamma_k), v, gate, idx
 
-    def fill(self, x, k_cache, v_cache, rows: PrefillRows):
+    def _index_fill(self, idx: ttnn.Tensor, cache: ttnn.Tensor, rows: PrefillRows):
+        """Write the keys of the groups the pass completes and the raw keys of its last,
+        incomplete group to the indexer cache (see `qsa`). A group that starts before the pass
+        takes its first raw keys from the cache's ring. idx: `project`'s indexer columns."""
+        ops = self.ops
+        mesh = ops.place.mesh
+        D, group = ops.idx_dim, qsa.GROUP
+        T = idx.shape[2]
+        first, end = rows.first, rows.first + rows.count
+        raw = ttnn.slice(
+            idx, [0, 0, 0, ops.idx_heads * D], [1, 1, T, (ops.idx_heads + 1) * D]
+        )
+        start, stop = first // group, end // group  # the groups the pass completes
+
+        def put(t):
+            return ttnn.from_torch(
+                t,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+        def slot(p: int, ring: bool) -> int:  # the cache row of group p (or raw key p)
+            if ring:
+                return rows.blocks[p // 64] * TILE + qsa.SLOTS + p % qsa.SLOTS
+            return rows.blocks[p // qsa.SLOTS] * TILE + p % qsa.SLOTS
+
+        if stop > start:
+            n = stop - start
+            padded = -(-n // TILE) * TILE
+            before = first - group * start  # raw keys of the first group in the ring
+            pool = torch.zeros(1, 1, padded, TILE * bool(before) + T)
+            for i in range(n):
+                for t in range(group * (start + i), group * (start + i + 1)):
+                    col = (
+                        t - first + TILE * bool(before)
+                        if t >= first
+                        else qsa.SLOTS + t % qsa.SLOTS
+                    )
+                    pool[0, 0, i, col] = 1.0 / group
+            src = raw
+            if before:
+                b = rows.blocks[group * start // 64]
+                ring = ttnn.slice(cache, [b, 0, 0, 0], [b + 1, 1, TILE, D])
+                ring = ttnn.reshape(ring, [1, 1, TILE, D])
+                src = ttnn.concat([ring, raw], dim=2)
+                ring.deallocate(True)
+            weights = put(pool)
+            pooled = ttnn.matmul(
+                weights, src, dtype=ttnn.bfloat16, compute_kernel_config=HIFI4
+            )
+            weights.deallocate(True)
+            if before:
+                src.deallocate(True)
+            normed = ttnn.multiply(ttnn.rms_norm(pooled, epsilon=ops.eps), self.idx_gk)
+            pooled.deallocate(True)
+            cos, sin = (
+                put(t.reshape(1, 1, padded, D))
+                for t in rope_rows(
+                    self.cfg, group * torch.arange(start, start + padded), D
+                )
+            )
+            keys = apply_rope(normed, cos, sin)
+            for t in (normed, cos, sin):
+                t.deallocate(True)
+            qsa.write_rows(
+                mesh, keys, [slot(g, False) for g in range(start, stop)], cache
+            )
+            keys.deallocate(True)
+        tail = range(max(group * stop, first), end)
+        if tail:
+            targets = [-1] * (tail[-1] - first + 1)
+            for p in tail:
+                targets[p - first] = slot(p, True)
+            qsa.write_rows(mesh, raw, targets, cache)
+        raw.deallocate(True)
+
+    def _index_queries(self, idx: ttnn.Tensor, rows: PrefillRows) -> ttnn.Tensor:
+        """The normed, rotated indexer queries of a pass [1, 1, heads * T, 128], rows heads t + h."""
+        ops = self.ops
+        mesh = ops.place.mesh
+        T, D, heads = idx.shape[2], ops.idx_dim, ops.idx_heads
+        q = ttnn.slice(idx, [0, 0, 0, 0], [1, 1, T, heads * D])
+        q = ttnn.reshape(ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT), [1, 1, heads * T, D])
+        q = ttnn.to_layout(q, ttnn.TILE_LAYOUT)
+        normed = ttnn.multiply(ttnn.rms_norm(q, epsilon=ops.eps), self.idx_gq)
+        q.deallocate(True)
+        positions = torch.arange(rows.first, rows.first + T).repeat_interleave(heads)
+        cos, sin = (
+            ttnn.from_torch(
+                t.reshape(1, 1, heads * T, D),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for t in rope_rows(self.cfg, positions, D)
+        )
+        out = apply_rope(normed, cos, sin)
+        for t in (normed, cos, sin):
+            t.deallocate(True)
+        return out
+
+    def _sparse_prefill(self, q, iq, kv, rows: PrefillRows) -> ttnn.Tensor:
+        """The attention of the pass's rows q [1, n_q, T, dim] to the tokens the indexer selects,
+        as the decode steps attend, `PREFILL_SPARSE_ROWS` rows at a time -> [1, 1, T, n_q * dim]."""
+        ops = self.ops
+        place = ops.place
+        mesh = place.mesh
+        k_cache, v_cache, idx_cache = kv
+        T, n_q, dim = q.shape[2], ops.n_q, ops.dim
+        first, n = rows.first, rows.count
+        R = PREFILL_SPARSE_ROWS
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        cores = place.cores(place.grid.x * place.grid.y)
+        per_row = len(cores) // R
+        blocks = -(-(first + n) // 64)
+
+        def alloc(shape, dtype, layout=ttnn.TILE_LAYOUT):
+            return ttnn.allocate_tensor_on_device(
+                ttnn.Shape(shape), dtype, layout, mesh, dram
+            )
+
+        def ints(values):
+            return ttnn.from_torch(
+                torch.tensor(values, dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+                memory_config=dram,
+            )
+
+        keys = alloc([1, 1, blocks * TILE, ops.idx_dim], ttnn.bfloat16)
+        last = ints([first + n - 1])
+        qsa.gather_pages(
+            cores,
+            idx_cache,
+            rows.page_table,
+            last,
+            keys,
+            ops.idx_dim // TILE,
+            1,
+            1,
+            blocks,
+        )
+        last.deallocate(True)
+        table = ints([rows.blocks] * R)
+        compact = -(-(qsa.GROUP * (ops.topk + 1)) // K_CHUNK) * K_CHUNK
+        parts = []
+        for c in range(0, n, R):
+            pos = ints([first + c + i if c + i < n else -1 for i in range(R)])
+            heads = ops.idx_heads
+            iq_c = ttnn.slice(
+                iq, [0, 0, heads * c, 0], [1, 1, heads * (c + R), ops.idx_dim]
+            )
+            scores = ttnn.matmul(
+                iq_c,
+                keys,
+                transpose_b=True,
+                dtype=ttnn.float32,
+                activation="relu",
+                compute_kernel_config=HIFI4,
+                memory_config=dram,
+            )
+            iq_c.deallocate(True)
+            sums = ttnn.matmul(
+                ops.head_sums(R),
+                scores,
+                dtype=ttnn.float32,
+                compute_kernel_config=HIFI4,
+                memory_config=dram,
+            )
+            scores.deallocate(True)
+            sel = alloc(
+                [R, per_row * qsa.seg_ints(ops.topk)], ttnn.int32, ttnn.ROW_MAJOR_LAYOUT
+            )
+            qsa.select(
+                mesh, cores[: per_row * R], sums, pos, sel, R, R, blocks, ops.topk
+            )
+            sums.deallocate(True)
+            kc = alloc([R, ops.n_kv, compact, dim], k_cache.dtype)
+            vc = alloc([R, ops.n_kv, compact, dim], v_cache.dtype)
+            cpos = alloc([R], ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
+            qsa.gather_kv(
+                cores[: per_row * R],
+                k_cache,
+                v_cache,
+                sel,
+                table,
+                pos,
+                kc,
+                vc,
+                cpos,
+                R,
+                ops.topk,
+                K_CHUNK,
+            )
+            sel.deallocate(True)
+            q_c = ttnn.permute(
+                ttnn.slice(q, [0, 0, c, 0], [1, n_q, c + R, dim]), (0, 2, 1, 3)
+            )
+            attn = ttnn.transformer.scaled_dot_product_attention_decode(
+                q_c,
+                kc,
+                vc,
+                cur_pos_tensor=cpos,
+                scale=dim**-0.5,
+                program_config=ops.sdpa_config,
+                compute_kernel_config=HIFI3,
+                memory_config=dram,
+            )
+            for t in (q_c, kc, vc, cpos, pos):
+                t.deallocate(True)
+            flat = ttnn.reshape(
+                ttnn.to_layout(attn, ttnn.ROW_MAJOR_LAYOUT), [1, 1, R, n_q * dim]
+            )
+            attn.deallocate(True)
+            parts.append(ttnn.to_layout(flat, ttnn.TILE_LAYOUT))
+            flat.deallocate(True)
+        keys.deallocate(True)
+        table.deallocate(True)
+        done = len(parts) * R
+        if done < T:
+            parts.append(
+                ttnn.zeros(
+                    [1, 1, T - done, n_q * dim],
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh,
+                    memory_config=dram,
+                )
+            )
+        out = ttnn.concat(parts, dim=2) if len(parts) > 1 else parts[0]
+        if len(parts) > 1:
+            for t in parts:
+                t.deallocate(True)
+        return out
+
+    def fill(self, x, kv, rows: PrefillRows):
         """Only write the K and V of the rows of x [1, 1, T, H] to the caches."""
-        _, k, v, gate = self.project(x, rows)
+        k_cache, v_cache, idx_cache = kv
+        q, k, v, gate, idx = self.project(x, rows)
+        q.deallocate(True)
         gate.deallocate(True)
         for t, cache in ((k, k_cache), (v, v_cache)):
             _fill(cache, _on_grid(t, rows, cache), rows)
+        self._index_fill(idx, idx_cache, rows)
+        idx.deallocate(True)
 
-    def prefill(self, x, k_cache, v_cache, rows: PrefillRows) -> ttnn.Tensor:
+    def prefill(self, x, kv, rows: PrefillRows) -> ttnn.Tensor:
         """x: the mixed block input [1, 1, T, H] -> the block output, on both chips. Writes the K
         and V of the rows to the caches."""
+        k_cache, v_cache, idx_cache = kv
         ops = self.ops
         T, lead = x.shape[2], rows.lead
-        q, k, v, gate = self.project(x, rows)
-        q, k, v = (
-            _on_grid(t, rows, c) for t, c in ((q, None), (k, k_cache), (v, v_cache))
-        )
-        width = q.shape[2]
+        q, k, v, gate, idx = self.project(x, rows)
+        k, v = (_on_grid(t, rows, c) for t, c in ((k, k_cache), (v, v_cache)))
         for t, cache in ((k, k_cache), (v, v_cache)):
             _fill(cache, t, rows)
+        self._index_fill(idx, idx_cache, rows)
+        if rows.first + rows.count > DENSE_TOKENS:
+            iq = self._index_queries(idx, rows)
+            idx.deallocate(True)
+            out = self._sparse_prefill(q, iq, kv, rows)
+            iq.deallocate(True)
+            q.deallocate(True)
+            return self._output(out, gate, T)
+        idx.deallocate(True)
+        q = _on_grid(q, rows, None)
+        width = q.shape[2]
         attn = ttnn.transformer.chunked_scaled_dot_product_attention(
             input_tensor_q=q,
             input_tensor_k=k_cache,
@@ -312,13 +767,18 @@ class Attention:
             attn = _rows(attn, lead, lead + T)
         out = ttnn.experimental.nlp_concat_heads(attn)
         attn.deallocate(True)
+        return self._output(out, gate, T)
+
+    def _output(self, out: ttnn.Tensor, gate: ttnn.Tensor, rows: int) -> ttnn.Tensor:
+        """The gated output projection of the attention [1, 1, rows, n_q * dim], on both chips."""
+        ops = self.ops
         gated = ttnn.multiply(out, ttnn.sigmoid(gate))
         out.deallocate(True)
         gate.deallocate(True)
         w = ops.plain_wo(self.wo)
         out = ttnn.linear(gated, w, compute_kernel_config=HIFI2)
         w.deallocate(True)
-        out = ttnn.slice(out, [0, 0, 0, 0], [1, 1, T, ops.wo.n])
+        out = ttnn.slice(out, [0, 0, 0, 0], [1, 1, rows, ops.wo.n])
         return all_reduce(ops.place, out)
 
 

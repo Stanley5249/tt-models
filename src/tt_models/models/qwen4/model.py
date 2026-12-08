@@ -39,7 +39,9 @@ from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
 from tt_models.models.gemma4.ops.placement import Placement
 from tt_models.models.gemma4.ops.prefetch import RING_SLOTS, Item, Prefetcher
 from tt_models.models.qwen4.attention import (
+    DENSE_TOKENS,
     GRID,
+    PREFILL_SPARSE_ROWS,
     Attention,
     AttentionOps,
     PrefillRows,
@@ -55,6 +57,7 @@ from tt_models.models.qwen4.linear_attention import (
 from tt_models.models.qwen4.moe import Moe, MoeOps
 from tt_models.models.qwen4.ops.gdn import GdnCache
 from tt_models.models.qwen4.ops.hyper import HyperMix, HyperWeights, to_row_tiles
+from tt_models.models.qwen4.ops.qsa import GROUP, KEY_DIM
 from tt_models.models.qwen4.ple import HostPLE
 from tt_models.models.qwen4.ple_block import PARKED, PleBlock, from_streams, to_streams
 
@@ -128,6 +131,8 @@ class Step:
     embed: ttnn.Tensor  # the token embeddings as [1, 1, 32, H] tiles (for the drafter)
     cur_pos: ttnn.Tensor  # int32 [L * T], -1 for inactive rows
     rope: tuple  # (cos table, sin table, uint32 [1, L * T] rows)
+    idx_rope: tuple  # the indexer's cos and sin rows of the rows' positions
+    group_rope: tuple  # the indexer's cos and sin rows of the first positions of the rows' groups
     page_table: ttnn.Tensor  # int32 [L * T, width]: the table of each row's lane
     update_pos: (
         list[ttnn.Tensor] | None
@@ -142,6 +147,7 @@ class Step:
     pick: ttnn.Tensor  # drafter: [1, S, 32, 32], row b picks lane b's last kept row
     lanes: int
     rows: int  # per lane
+    blocks: int  # cache blocks of a sequence
     tables: list | None = None  # the host value of `page_table`
 
 
@@ -231,11 +237,13 @@ class DecoderLayer:
         return state
 
     def new_kv(self, mesh, blocks: int, block_size: int):
-        """The paged (k, v) caches of an attention layer, or None."""
+        """The paged (k, v, indexer) caches of an attention layer, or None."""
         if self.self_attn is None:
             return None
         ops = self.ops.attention
-        shape = (blocks, ops.n_kv, block_size, ops.dim)
+        shapes = [(blocks, ops.n_kv, block_size, ops.dim)] * 2
+        shapes.append((blocks, 1, TILE, ops.idx_dim))
+        dtypes = [*ops.kv_dtypes, ttnn.bfloat16]
         return tuple(
             ttnn.zeros(
                 shape,
@@ -244,7 +252,7 @@ class DecoderLayer:
                 device=mesh,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
-            for dtype in ops.kv_dtypes
+            for shape, dtype in zip(shapes, dtypes, strict=True)
         )
 
     def decode(self, x, y, w, step: Step, states: list, kv):
@@ -269,16 +277,7 @@ class DecoderLayer:
             out = self.linear_attn.decode(mixed, [s[0] for s in states], step.meta)
         else:
             assert self.self_attn is not None
-            k_cache, v_cache = kv
-            out = self.self_attn.decode(
-                mixed,
-                step.rope,
-                k_cache,
-                v_cache,
-                step.page_table,
-                step.cur_pos,
-                step.update_pos,
-            )
+            out = self.self_attn.decode(mixed, step, kv)
         mixed.deallocate(True)
         fetch = fetched(self.prefetcher, self.mlp_item)
         mixed, x3, w2 = hyper(x2, self.mlp_hyper, out, w1, **fetch)
@@ -304,8 +303,7 @@ class DecoderLayer:
             out = self.linear_attn.prefill(mixed, state[0], batch.mask, batch.tail)
         else:
             assert self.self_attn is not None
-            k_cache, v_cache = kv
-            out = self.self_attn.prefill(mixed, k_cache, v_cache, batch.rows)
+            out = self.self_attn.prefill(mixed, kv, batch.rows)
         mixed.deallocate(True)
         mixed, x3, w2 = hyper.prefill(x2, self.mlp_hyper, out, w1)
         _free(out, w1)
@@ -445,8 +443,7 @@ class Drafter:
         mixed, _, w = self.ops.hyper.prefill(x, layer.attn_hyper)
         _free(x, w)
         assert layer.self_attn is not None
-        k_cache, v_cache = kv
-        layer.self_attn.fill(mixed, k_cache, v_cache, batch.rows)
+        layer.self_attn.fill(mixed, kv, batch.rows)
         mixed.deallocate(True)
 
 
@@ -551,6 +548,7 @@ class Qwen4TT:
         elif kv_blocks:
             self.allocate_kv(kv_blocks)
         self.write_logits = False
+        self.sparse = False  # the graphs of the last `run`, see `variants`
         self.pending = None  # the logits buffer of the last step and its lanes' rows
         self.saved: list[
             list[ttnn.Tensor]
@@ -588,7 +586,8 @@ class Qwen4TT:
         layers = sum(layer.self_attn is not None for layer in self.layers)
         layers += self.drafter is not None
         elements = layers * ops.n_kv * self.block_size * ops.dim
-        return sum(elements * KV_BYTES[d] // 1024 for d in ops.kv_dtypes)
+        kv = sum(elements * KV_BYTES[d] // 1024 for d in ops.kv_dtypes)
+        return kv + layers * TILE * ops.idx_dim * 2  # the indexer cache, BF16
 
     def _recurrent(self, lane: int) -> list[ttnn.Tensor]:
         """A lane's state besides the attention caches: GDN and PLE histories."""
@@ -678,8 +677,11 @@ class Qwen4TT:
             ple=zeros((1, 1, TILE, self.cfg.ple_embed_dim or 0), layout=tile),
             ple_keep=zeros((lanes, S, TILE, 2 * TILE), layout=tile),
             pick=zeros((1, S, TILE, TILE), layout=tile),
+            idx_rope=(zeros((1, 1, TILE, KEY_DIM)), zeros((1, 1, TILE, KEY_DIM))),
+            group_rope=(zeros((1, 1, TILE, KEY_DIM)), zeros((1, 1, TILE, KEY_DIM))),
             lanes=lanes,
             rows=rows,
+            blocks=self.seq_blocks,
         )
 
     def _write(self, t, value, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT):
@@ -710,11 +712,15 @@ class Qwen4TT:
             self.buffers[key] = torch.zeros(shape, dtype=torch.bfloat16)
         return self.buffers[key]
 
-    def rope_rows(self, positions: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
-        """The cos and sin rows of the positions as a step's [1, 1, 32, head_dim] tables."""
+    def rope_rows(
+        self, positions: list[int], dim: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The cos and sin rows of the positions as a step's [1, 1, 32, dim] tables (by default of
+        the attention heads)."""
+        dim = dim or self.cfg.head_dim
         out = []
-        for t in rope_rows(self.cfg, torch.tensor(positions), self.cfg.head_dim):
-            rows = self._buffer(f"rope{len(out)}", (1, 1, TILE, self.cfg.head_dim))
+        for t in rope_rows(self.cfg, torch.tensor(positions), dim):
+            rows = self._buffer(f"rope{dim}.{len(out)}", (1, 1, TILE, dim))
             rows[0, 0, : len(positions)] = t
             out.append(rows)
         return out[0], out[1]
@@ -744,6 +750,10 @@ class Qwen4TT:
         self._ints(step.cur_pos, pos)
         for t, rows in zip(step.rope[:2], self.rope_rows(rope), strict=True):
             self._write(t, rows)
+        groups = [p // GROUP * GROUP for p in rope]
+        for tables, at in ((step.idx_rope, rope), (step.group_rope, groups)):
+            for t, rows in zip(tables, self.rope_rows(at, KEY_DIM), strict=True):
+                self._write(t, rows)
         tables = [self._table(b) for b in range(step.lanes)]
         if tables != step.tables:
             self._ints(step.page_table, [t for t in tables for _ in range(T)])
@@ -863,6 +873,8 @@ class Qwen4TT:
                 ttnn.ROW_MAJOR_LAYOUT,
             ),
             block=table[block],
+            count=n,
+            blocks=table,
         )
         tail = torch.zeros(1, 1, TILE, T)
         for i in range(3):
@@ -982,13 +994,9 @@ class Qwen4TT:
         if depth:
             assert self.drafter is not None
         self.steps = {c: self.new_step(*c) for c in configs}
-        self.draft_steps = {}
-        if depth:
-            self.draft_steps = {c: self.new_step(*c) for c in configs}
-            if depth > 1:
-                for lanes in {c[0] for c in configs}:
-                    self.draft_steps[lanes,] = self.new_step(lanes, 1)
+        self.draft_steps = self._draft_steps(configs, depth)
         self.allocate_snapshots(snapshots)
+        self._allocate_indexer_inputs()
         for step in self.steps.values():  # valid inputs to compile with
             self.load_step(step)
         for step in self.draft_steps.values():
@@ -1008,32 +1016,42 @@ class Qwen4TT:
 
         place = self.place
         streams = {}
-        for c in configs:
-            step = self.steps[c]
-            head = self.forward_head(step, *self.forward_embed(step))  # compiles
-            place.split_grid(True)
-            streams_out, head_out = self.forward_tail(step, *head, logits=write_logits)
-            streams_out.deallocate(True)
-            if not write_logits:
-                head_out.deallocate(True)
-            place.split_grid(False)
-            # A graph frees the outputs of the one before, whose addresses later graphs may take.
-            # Only the next graph reads them, right after.
-            embed = capture(("embed", *c), partial(self.forward_embed, step))
-            head = capture(("head", *c), partial(self.forward_head, step, *embed))
-            place.split_grid(True)
-            tail = capture(
-                ("target", *c),
-                partial(self.forward_tail, step, *head, logits=write_logits),
-            )
-            place.split_grid(False)
-            streams[c] = tail[0]
-        for key, step in sorted(self.draft_steps.items()):
-            source = streams[key] if len(key) == 2 else None
-            run = partial(self.draft_graph, source, step)
-            first = run()  # compiles the programs
-            first.deallocate(True)
-            capture(("draft", *key), run)
+        attention = self.ops.attention
+        for sparse in self.variants():
+            attention.sparse = sparse
+            for c in configs:
+                step = self.steps[c]
+                head = self.forward_head(step, *self.forward_embed(step))  # compiles
+                place.split_grid(True)
+                streams_out, head_out = self.forward_tail(
+                    step, *head, logits=write_logits
+                )
+                streams_out.deallocate(True)
+                if not write_logits:
+                    head_out.deallocate(True)
+                place.split_grid(False)
+                # A graph frees the outputs of the one before, whose addresses later graphs may
+                # take. Only the next graph reads them, right after.
+                embed = capture(
+                    ("embed", *c, sparse), partial(self.forward_embed, step)
+                )
+                head = capture(
+                    ("head", *c, sparse), partial(self.forward_head, step, *embed)
+                )
+                place.split_grid(True)
+                tail = capture(
+                    ("target", *c, sparse),
+                    partial(self.forward_tail, step, *head, logits=write_logits),
+                )
+                place.split_grid(False)
+                streams[c] = tail[0]
+            for key, step in sorted(self.draft_steps.items()):
+                source = streams[key] if len(key) == 2 else None
+                run = partial(self.draft_graph, source, step)
+                first = run()  # compiles the programs
+                first.deallocate(True)
+                capture(("draft", *key, sparse), run)
+        attention.sparse = False
         for b in range(len(self.lanes)):
             self.reset(b)
 
@@ -1058,6 +1076,29 @@ class Qwen4TT:
         self.reset(0)
         ttnn.synchronize_device(self.mesh)
 
+    def _draft_steps(self, configs, depth: int) -> dict:
+        """The drafter's steps: one per target step, and with chains one row per lane."""
+        if not depth:
+            return {}
+        steps = {c: self.new_step(*c) for c in configs}
+        if depth > 1:
+            for lanes in {c[0] for c in configs}:
+                steps[lanes,] = self.new_step(lanes, 1)
+        return steps
+
+    def _allocate_indexer_inputs(self):
+        """The indexer's constant and shared inputs of every step and of the sparse prefill."""
+        attention = self.ops.attention
+        for step in [*self.steps.values(), *self.draft_steps.values()]:
+            attention.head_sums(step.lanes * step.rows)
+            attention.index_queries(step.lanes * step.rows)
+        if len(self.variants()) > 1:
+            attention.head_sums(PREFILL_SPARSE_ROWS)
+
+    def variants(self) -> list[bool]:
+        """The graphs of a step: dense attention, and for longer contexts the indexer's selection."""
+        return [False] + ([True] if self.max_seq_len > DENSE_TOKENS else [])
+
     def _dram_free(self) -> int:
         view = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
         return view.largest_contiguous_bytes_free_per_bank * view.num_banks
@@ -1073,15 +1114,16 @@ class Qwen4TT:
         ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
         return out
 
-    def launch_target(self, config: tuple[int, int], ple=None):
+    def launch_target(self, config: tuple[int, int], ple=None, sparse: bool = False):
         """Start a target step: returns its (streams, best pairs). ple: a function that writes the
-        n-gram rows, which runs while the layers before the PLE layer run."""
-        self.launch(("embed", *config))
+        n-gram rows, which runs while the layers before the PLE layer run. sparse: the graphs that
+        select the tokens of long contexts."""
+        self.launch(("embed", *config, sparse))
         if ple is not None:
             ple()
-        self.launch(("head", *config))
+        self.launch(("head", *config, sparse))
         self.place.split_grid(True)
-        out = self.launch(("target", *config))
+        out = self.launch(("target", *config, sparse))
         self.place.split_grid(False)
         return out
 
@@ -1135,6 +1177,9 @@ class Qwen4TT:
         self.load_positions(step, spans)
         self.load_state(step, set(entries))
         self.load_tokens(step, rows)
+        # the graphs that select tokens, if a row or a draft after it attends beyond DENSE_TOKENS
+        last = max(self.lanes[b].position + len(e.tokens) for b, e in entries.items())
+        self.sparse = last + depth >= DENSE_TOKENS and len(self.variants()) > 1
 
         def ple():  # while the layers before the PLE layer run
             parts = []
@@ -1148,7 +1193,7 @@ class Qwen4TT:
                 )
             self.load_ple(step, torch.cat(parts))
 
-        _, out = self.launch_target(config, ple)
+        _, out = self.launch_target(config, ple, self.sparse)
         for b in range(L):
             if b not in entries:  # see `keep_matrix`
                 self.lanes[b].ple_where = PARKED
@@ -1209,7 +1254,7 @@ class Qwen4TT:
         self.load_positions(step, spans)
         self.load_tokens(step, tokens, target=False)
         self.load_pick(step, {b: b * T + len(t) - 1 for b, t in after.items()})
-        return self.launch(("draft", *config))
+        return self.launch(("draft", *config, self.sparse))
 
     def chain(
         self, drafts: dict[int, list[int]], depth: int, lanes: int
@@ -1229,7 +1274,7 @@ class Qwen4TT:
             self.load_positions(step, spans)
             tokens = [drafts[b][-1] if b in spans else 0 for b in range(lanes)]
             self.load_tokens(step, tokens, target=False)
-            best = self.launch(("draft", lanes))
+            best = self.launch(("draft", lanes, self.sparse))
             got = self.greedy(best, lanes)
             for b in live:
                 drafts[b].append(got[b])
