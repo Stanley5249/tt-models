@@ -9,7 +9,8 @@ residual streams stay replicated.
     x_s += gated_s + silu(dilated_conv(norm_conv(gated)_s))
 
 The convolution has 4 taps at a dilation of 3, so it keeps the last 9 inputs. Its taps and the shift
-of its history are 0/1 matmuls over [history; this step], in tiles of 32 rows.
+of its history are 0/1 matmuls over [history; this step], in tiles of 32 rows. The state keeps the
+inputs of the last step as well, so that the next step can drop its rejected draft rows.
 
 This first version uses TTNN ops on [1, S, 32, H] tiles (streams in dim 1, tokens in the rows) and
 converts the residual from and to `row_tiles`.
@@ -27,31 +28,40 @@ DILATION = 3
 HISTORY = (TAPS - 1) * DILATION  # inputs the convolution keeps
 
 
-def shift_matrices(rows: int) -> torch.Tensor:
-    """[TAPS + 1, 32, 64] 0/1 matrices over [history (rows 0..8); this step (rows 32..)]: tap j of
-    output row r reads input r + 3j of the sequence history + step, and the last one selects the
-    next history."""
-    m = torch.zeros(TAPS + 1, TILE, 2 * TILE)
+def _at(i: int) -> int:
+    """Sequence index -> row of the [history; step] tiles."""
+    return i if i < HISTORY else TILE + i - HISTORY
 
-    def at(i):  # sequence index -> row of [history; step]
-        return i if i < HISTORY else TILE + i - HISTORY
 
+def tap_matrices(rows: int) -> torch.Tensor:
+    """[TAPS, 32, 64] 0/1 matrices over [history (rows 0..8); this step (rows 32..)]: tap j of
+    output row r reads input r + 3j of the sequence."""
+    m = torch.zeros(TAPS, TILE, 2 * TILE)
     for j in range(TAPS):
         for r in range(rows):
-            m[j, r, at(r + DILATION * j)] = 1.0
+            m[j, r, _at(r + DILATION * j)] = 1.0
+    return m
+
+
+def keep_matrix(keep: int) -> torch.Tensor:
+    """[32, 64]: the history after the first `keep` rows of the last step, from its
+    [history; step]."""
+    m = torch.zeros(TILE, 2 * TILE)
     for i in range(HISTORY):
-        m[TAPS, i, at(rows + i)] = 1.0
+        m[i, _at(keep + i)] = 1.0
     return m
 
 
 class PleBlock:
-    def __init__(self, loader: WeightLoader, weights: Weights, cfg, idx: int):
+    def __init__(
+        self, loader: WeightLoader, weights: Weights, cfg, layer: str, key: str
+    ):
         self.mesh = loader.mesh
         self.streams = cfg.hc_count
         self.hidden = cfg.hidden_size
         self.eps = cfg.rms_norm_eps
         S, H = self.streams, self.hidden
-        p = f"model.language_model.layers.{idx}.ple."
+        p = layer + "ple."
 
         def get(name):
             return weights.tensor(p + name)
@@ -59,13 +69,13 @@ class PleBlock:
         def kv():  # [E, S * H + H]: the keys of the streams, then the value
             return torch.cat([get("key_proj.weight"), get("value_proj.weight")]).T
 
-        self.kv = loader.put(f"L{idx}.ple_kv", kv, ttnn.bfloat8_b)
+        self.kv = loader.put(f"{key}.ple_kv", kv, ttnn.bfloat8_b)
 
         def streams(t):  # [S * H] -> [1, S, 1, H]
             return t.float().reshape(1, S, 1, H)
 
         def rep(name, build, dtype=ttnn.bfloat16):
-            return loader.put(f"L{idx}.ple_{name}", build, dtype)
+            return loader.put(f"{key}.ple_{name}", build, dtype)
 
         self.g_key = rep("g_key", lambda: streams(1.0 + get("norm_key.weight").float()))
         self.g_query = rep(
@@ -81,9 +91,12 @@ class PleBlock:
         self.shifts = {}  # by rows
 
     def history(self) -> ttnn.Tensor:
-        """The convolution history: the last 9 inputs in rows 0..8."""
+        """The convolution state: [history (rows 0..8); the last step (rows 32..)]."""
+        return self._put(torch.zeros(1, self.streams, 2 * TILE, self.hidden))
+
+    def _put(self, t: torch.Tensor) -> ttnn.Tensor:
         return ttnn.from_torch(
-            torch.zeros(1, self.streams, TILE, self.hidden),
+            t,
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=self.mesh,
@@ -91,26 +104,18 @@ class PleBlock:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def _shift(self, rows: int):
-        if rows not in self.shifts:
-            m = shift_matrices(rows)[None].expand(self.streams, -1, -1, -1)
-            self.shifts[rows] = [
-                ttnn.from_torch(
-                    m[:, j][None].contiguous(),
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=self.mesh,
-                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
-                for j in range(TAPS + 1)
-            ]
-        return self.shifts[rows]
+    def _matrices(self, kind: str, n: int) -> list[ttnn.Tensor]:
+        if (kind, n) not in self.shifts:
+            m = tap_matrices(n) if kind == "tap" else keep_matrix(n)[None]
+            m = m[:, None].expand(-1, self.streams, -1, -1)  # [count, S, 32, 64]
+            self.shifts[kind, n] = [self._put(t[None].contiguous()) for t in m]
+        return self.shifts[kind, n]
 
-    def __call__(self, x, e, history) -> ttnn.Tensor:
+    def __call__(self, x, e, state, keep: int) -> ttnn.Tensor:
         """x: the residual as `row_tiles` [S * H_T] of R rows; e: [1, 1, 32, E] embedding rows.
+        state: see `history`; `keep` rows of its last step continue the sequence.
 
-        Returns the new residual as `row_tiles`, and writes the new convolution history in place.
+        Returns the new residual as `row_tiles`, and updates the state in place.
         """
         S, H = self.streams, self.hidden
         rows = x.shape[3] // TILE
@@ -133,16 +138,16 @@ class PleBlock:
             ttnn.repeat(value, ttnn.Shape([1, S, 1, 1])), ttnn.sigmoid(gate)
         )
         normed = ttnn.multiply(ttnn.rms_norm(gated, epsilon=self.eps), self.g_conv)
+        (shift,) = self._matrices("keep", keep)
+        history = ttnn.matmul(shift, state, compute_kernel_config=HIFI3)
         seq = ttnn.concat([history, normed], dim=2)
-        shift = self._shift(rows)
         conv = None
-        for j in range(TAPS):
-            tap = ttnn.multiply(
-                ttnn.matmul(shift[j], seq, compute_kernel_config=HIFI3),
-                self.taps[j],
+        for tap_matrix, tap in zip(self._matrices("tap", rows), self.taps):
+            t = ttnn.multiply(
+                ttnn.matmul(tap_matrix, seq, compute_kernel_config=HIFI3), tap
             )
-            conv = tap if conv is None else ttnn.add(conv, tap)
-        ttnn.copy(ttnn.matmul(shift[TAPS], seq, compute_kernel_config=HIFI3), history)
+            conv = t if conv is None else ttnn.add(conv, t)
+        ttnn.copy(seq, state)
         out = ttnn.add(xs, ttnn.add(gated, ttnn.silu(conv)))
         return from_streams(out, S, H, rows)
 

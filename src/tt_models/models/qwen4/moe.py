@@ -61,10 +61,16 @@ class MoeOps:
 
 class Moe:
     def __init__(
-        self, loader: WeightLoader, weights: Weights, cfg, idx: int, ops: MoeOps
+        self,
+        loader: WeightLoader,
+        weights: Weights,
+        cfg,
+        layer: str,
+        key: str,
+        ops: MoeOps,
     ):
         self.ops = ops
-        p = f"model.language_model.layers.{idx}.mlp."
+        p = layer + "mlp."
         tp = loader.tp
         op = ops.experts
         place = ops.place
@@ -97,7 +103,7 @@ class Moe:
 
         def put(name, build, dtype, tiles):
             return loader.put(
-                f"L{idx}.{name}",
+                f"{key}.{name}",
                 build,
                 dtype,
                 shard_dim=0,

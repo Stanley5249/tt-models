@@ -89,11 +89,12 @@ class Attention:
         loader: WeightLoader,
         weights: Weights,
         cfg,
-        idx: int,
+        layer: str,
+        key: str,
         ops: AttentionOps,
     ):
         self.ops = ops
-        p = f"model.language_model.layers.{idx}.self_attn."
+        p = layer + "self_attn."
         chips = loader.tp
         H, dim = cfg.hidden_size, cfg.head_dim
         rotary = int(dim * cfg.rope_parameters["partial_rotary_factor"])
@@ -127,7 +128,7 @@ class Attention:
 
         def put(name, build, op):
             return loader.put(
-                f"L{idx}.{name}",
+                f"{key}.{name}",
                 build,
                 op.dtype,
                 shard_dim=0,

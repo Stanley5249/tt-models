@@ -7,6 +7,7 @@ stream and streams its own block of the down and up projections from DRAM.
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import ClassVar
 
 import torch
 import ttnn
@@ -102,10 +103,35 @@ def gamma_pages(gamma: torch.Tensor, rows: int) -> torch.Tensor:
 class HyperMix:
     """The program; one instance serves every Gated Residual of the model."""
 
-    CB = dict(
-        X=0, Y=1, WI=2, W=3, G=4, XN=5, SQ=6, SEL=7, SUM=8, INV=9, XS=10, U=11, LOW=12, MIX=13,
-        RIN=14, RSEL=15, CONST=16, RTOT=17, RINV=18, RLOW=19, RW=20, RU=21,
-    )  # fmt: skip
+    CB: ClassVar[dict[str, int]] = {
+        name: i
+        for i, name in enumerate(
+            [
+                "X",
+                "Y",
+                "WI",
+                "W",
+                "G",
+                "XN",
+                "SQ",
+                "SEL",
+                "SUM",
+                "INV",
+                "XS",
+                "U",
+                "LOW",
+                "MIX",
+                "RIN",
+                "RSEL",
+                "CONST",
+                "RTOT",
+                "RINV",
+                "RLOW",
+                "RW",
+                "RU",
+            ]
+        )
+    }
 
     def __init__(
         self,
@@ -202,7 +228,7 @@ class HyperMix:
                 chip, rows, x, weights, y, w_in, x_out, mixed, w_out
             ),
         )
-        return mixed, (x_out if inject else x), w_out
+        return mixed, (x if x_out is None else x_out), w_out
 
     def _program(self, chip, rows, x, weights, y, w_in, x_out, mixed, w_out):
         place, cbi = self.place, self.CB
@@ -266,7 +292,7 @@ class HyperMix:
         reader_ct = common + accessor_args(x, y_t, wi_t, gamma, self.sel) + [self.h_t]
         writer_ct = common + accessor_args(xo_t, mixed) + [self.h_t]
         red_xy = list(_xy(place.noc(red)))
-        reader_rt, writer_rt, compute_rt = {}, {}, {}
+        reader_rt, writer_rt = {}, {}
         for q, core in enumerate(workers):
             bank = q % place.banks
             offset = (q // place.banks) * block * TILE_BYTES[self.dtype]

@@ -41,12 +41,13 @@ class LinearAttention:
         self,
         loader: WeightLoader,
         weights: Weights,
-        idx: int,
+        layer: str,
+        key: str,
         ops: LinearAttentionOps,
     ):
         self.ops = ops
         gdn = ops.gdn
-        p = f"model.language_model.layers.{idx}.linear_attn."
+        p = layer + "linear_attn."
         chips = loader.tp
 
         def get(name):
@@ -83,7 +84,7 @@ class LinearAttention:
 
         def put(name, build, op):
             return loader.put(
-                f"L{idx}.{name}",
+                f"{key}.{name}",
                 build,
                 op.dtype,
                 shard_dim=0,
