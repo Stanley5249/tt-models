@@ -62,44 +62,48 @@ def route(
         memory_config,
     )
     all_cores = grid_cores(device)
-    # a compact route is written a page of 32 tokens at a time, so a core takes whole pages
-    unit = TILE if compact else 1
-    n = min(tokens // unit, len(all_cores))
+    # a compact route is written 8 tokens of a page at a time, so a RISC-V takes whole units of 8;
+    # both data-movement RISC-Vs of a core rank tokens, each with buffers of its own
+    unit = 8 if compact else 1
+    units = tokens // unit
+    n = min(-(-units // 2), len(all_cores))
     cores = all_cores[:n]
     where = core_set(cores)
     cols = experts // TILE
     out_bytes = TILE * 4 * (top_k + gate) if compact else 2 * experts
-    cbs = [
-        cb(0, cols, ttnn.float32, where),
-        cb(1, 1, ttnn.bfloat16, where, 4 * experts + out_bytes),
-    ]
-    ct = [0, 1, cols, experts, top_k, 0, 0]
-    ct += accessor_args(logits, scale, out, scale)
-    pages = tokens // unit
-    per = [unit * (pages // n + (1 if i < pages % n else 0)) for i in range(n)]
-    rt = {
-        c: [
-            logits.buffer_address(),
-            scale.buffer_address(),
-            out.buffer_address(),
-            sum(per[:i]),
-            per[i],
-            0,
+    cbs = []
+    for i in range(2):
+        cbs += [
+            cb(2 * i, cols, ttnn.float32, where),
+            cb(2 * i + 1, 1, ttnn.bfloat16, where, 4 * experts + out_bytes),
         ]
-        for i, c in enumerate(cores)
-    }
-    kernels = [
-        kernel(
-            "router_topk.cpp",
-            where,
-            ttnn.ReaderConfigDescriptor(),
-            ct,
-            rt,
-            ([("COMPACT", "1")] if compact else [])
-            + ([] if ranked is None else [("RANKED", str(ranked))])
-            + ([("GATE", "1")] if gate else []),
-        )
+    per = [
+        unit * (units // (2 * n) + (1 if i < units % (2 * n) else 0))
+        for i in range(2 * n)
     ]
+    defines = (
+        ([("COMPACT", "1")] if compact else [])
+        + ([] if ranked is None else [("RANKED", str(ranked))])
+        + ([("GATE", "1")] if gate else [])
+    )
+    kernels = []
+    for i, config in enumerate(
+        (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())
+    ):
+        ct = [2 * i, 2 * i + 1, cols, experts, top_k, 0, 0]
+        ct += accessor_args(logits, scale, out, scale)
+        rt = {
+            c: [
+                logits.buffer_address(),
+                scale.buffer_address(),
+                out.buffer_address(),
+                sum(per[: 2 * j + i]),
+                per[2 * j + i],
+                0,
+            ]
+            for j, c in enumerate(cores)
+        }
+        kernels.append(kernel("router_topk.cpp", where, config, ct, rt, defines))
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     return ttnn.generic_op([logits, scale, out], program)
 

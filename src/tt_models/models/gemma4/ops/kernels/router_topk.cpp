@@ -33,9 +33,11 @@ constexpr uint32_t K_OUT = K + 1;  // compact entries per token
 constexpr uint32_t K_OUT = K;
 #endif
 #ifdef COMPACT
-// A core owns whole pages of 32 tokens and writes each at once: a token's entries need not be a
-// multiple of the DRAM write alignment.
+// A core owns whole units of 8 tokens of a page of 32 and writes each unit at once: a token's
+// entries need not be a multiple of the DRAM write alignment, but 8 tokens' entries are.
 constexpr uint32_t OUT_BYTES = 32 * 4 * K_OUT;
+constexpr uint32_t UNIT_BYTES = 8 * 4 * K_OUT;
+static_assert(UNIT_BYTES % 32 == 0, "a unit's entries start on the DRAM write alignment");
 #else
 constexpr uint32_t OUT_BYTES = 2 * E;
 #endif
@@ -217,10 +219,11 @@ void kernel_main() {
         entry[K] = RANKED;
         entry[K_OUT + K] = shared_gate(lg, row);
 #endif
-        if ((t & 31) != 31) {
+        if ((t & 7) != 7) {
             continue;
         }
-        noc_async_write(out_addr, s_o.get_noc_addr(t >> 5), OUT_BYTES);
+        const uint32_t unit = ((t & 31) >> 3) * UNIT_BYTES;
+        noc_async_write(out_addr + unit, s_o.get_noc_addr(t >> 5) + unit, UNIT_BYTES);
 #else
         for (uint32_t s = 0; s < K; ++s) {
             out[id[s]] = scaled_weight(p[s], pn[s], recip, scale[id[s]]);
