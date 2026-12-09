@@ -1,0 +1,68 @@
+{
+ "session": "scripts/serve/sessions/pi-explain.jsonl.gz",
+ "requests": [
+  {
+   "prompt": 1348,
+   "output": 42,
+   "captured": 33,
+   "ttft": 0.5235119889985071,
+   "total": 0.7617717440007254,
+   "kept": true,
+   "decode_tps": 192.50395786230365
+  },
+  {
+   "prompt": 1437,
+   "output": 103,
+   "captured": 89,
+   "ttft": 0.4238593089976348,
+   "total": 1.2709533569868654,
+   "kept": true,
+   "decode_tps": 124.27644441857858
+  },
+  {
+   "prompt": 2552,
+   "output": 113,
+   "captured": 159,
+   "ttft": 1.2051103270059684,
+   "total": 2.0878547150059603,
+   "kept": false,
+   "decode_tps": 131.26133841548702
+  },
+  {
+   "prompt": 4944,
+   "output": 156,
+   "captured": 149,
+   "ttft": 2.4903408709942596,
+   "total": 3.9994488439988345,
+   "kept": true,
+   "decode_tps": 106.9181319322224
+  },
+  {
+   "prompt": 7235,
+   "output": 196,
+   "captured": 132,
+   "ttft": 1.9945155460009119,
+   "total": 3.971877465999569,
+   "kept": true,
+   "decode_tps": 101.82146693902689
+  },
+  {
+   "prompt": 7697,
+   "output": 91,
+   "captured": 934,
+   "ttft": 0.6658785379986512,
+   "total": 1.3453279370005475,
+   "kept": true,
+   "decode_tps": 138.4720028972624
+  },
+  {
+   "prompt": 7805,
+   "output": 154,
+   "captured": 303,
+   "ttft": 0.2872505010018358,
+   "total": 1.7017337349971058,
+   "kept": null,
+   "decode_tps": 110.43778732045018
+  }
+ ]
+}
