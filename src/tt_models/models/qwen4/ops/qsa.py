@@ -51,57 +51,6 @@ def seg_ints(topk: int = TOPK) -> int:
     return -(-(topk + 1) // 8) * 8
 
 
-def gather_pages(
-    cores,
-    src: ttnn.Tensor,
-    table: ttnn.Tensor,
-    pos: ttnn.Tensor,
-    out: ttnn.Tensor,
-    tiles_per_block: int,
-    lanes: int,
-    rows_per_lane: int,
-    blocks: int,
-    block: int = 64,
-    zero_rest: bool = False,
-    half: bool = False,
-):
-    """Copy the blocks of every lane's table (row `lane * rows_per_lane` of `table`) up to the lane's
-    last position in `pos` (int32 [rows]) from the paged `src` into `out`: lane b's block i to tiles
-    (b * blocks + i) * tiles_per_block on. The cores split each lane's blocks. With `zero_rest`,
-    the lane's later blocks up to `blocks` are zeros. With `half`, src is an indexer cache, whose
-    blocks take half a tile row each: they go to the upper half of their output tiles."""
-    page = TILE_BYTES[src.dtype]
-    per_lane = max(1, len(cores) // lanes)
-    split = -(-blocks // per_lane)
-    where = core_set(cores[: per_lane * lanes])
-    table_bytes = table.shape[-1] * 4
-    pos_bytes = pos.shape[-1] * 4
-    ct = [tiles_per_block, page, rows_per_lane, block, int(zero_rest), int(half)]
-    ct += accessor_args(src, table, pos, out)
-    addr = [t.buffer_address() for t in (src, table, pos, out)]
-    rt = {}
-    for b in range(lanes):
-        for k in range(per_lane):
-            rt[cores[b * per_lane + k]] = (
-                addr
-                + [b, k * split, split]
-                + [
-                    table_bytes,
-                    pos_bytes,
-                    blocks,
-                ]
-            )
-    stage = 2 * 32 + -(-table_bytes // 32) * 32 + -(-pos_bytes // 32) * 32 + 8 * page
-    program = ttnn.ProgramDescriptor(
-        kernels=[
-            _kernel("qsa_pages.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)
-        ],
-        semaphores=[],
-        cbs=[cb(0, 1, ttnn.uint32, where, page_size=stage)],
-    )
-    return ttnn.generic_op([src, table, pos, out], program)
-
-
 def select(
     mesh,
     cores,
@@ -183,59 +132,6 @@ def select(
         cbs=cbs,
     )
     return ttnn.generic_op([scores, pos, sel], program)
-
-
-MASK_TILES = 128  # key tiles of a `mask` item: 256 KB of L1
-
-
-def mask(
-    cores, sel: ttnn.Tensor, pos: ttnn.Tensor, out: ttnn.Tensor, first_row: int = 0
-):
-    """The additive mask of R query rows over the keys of a pass, into rows `first_row` .. + R of
-    out [1, 1, *, W * 32] bf16: 0 at the tokens of each row's groups in `sel` (int32
-    [R, C * seg_ints], see `select`) and of its own incomplete group up to its position in `pos`
-    (int32 [R]), -inf elsewhere. Items of up to MASK_TILES tiles of a tile row go to the cores in
-    turn."""
-    rows, width = pos.shape[-1], out.shape[-1] // TILE
-    assert rows % TILE == 0
-    assert first_row % TILE == 0
-    assert first_row + rows <= out.shape[-2]
-    segments = -(-width // MASK_TILES)
-    split = -(-width // segments)
-    items = [
-        (tr, c0, min(split, width - c0))
-        for tr in range(rows // TILE)
-        for c0 in range(0, width, split)
-    ]
-    used = cores[: min(len(cores), len(items))]
-    ints = sel.shape[-1]
-    pos_bytes = pos.shape[-1] * 4
-    # a cached program keeps its runtime arg count, so the count is a compile arg (unread)
-    most = -(-len(items) // len(used))
-    ct = [ints // seg_ints(), seg_ints()] + accessor_args(sel, pos, out) + [most]
-    addr = [t.buffer_address() for t in (sel, pos, out)]
-    rt = {}
-    for i, c in enumerate(used):
-        mine = items[i :: len(used)]
-        args = [v for item in mine for v in item]
-        rt[c] = (
-            addr
-            + [width, pos_bytes, len(mine), first_row // TILE]
-            + args
-            + [0] * (3 * most - len(args))
-        )
-    up = lambda b: -(-b // 32) * 32  # noqa: E731
-    stage = up(pos_bytes) + TILE * up(ints * 4) + split * 2048
-    program = ttnn.ProgramDescriptor(
-        kernels=[
-            _kernel(
-                "qsa_mask.cpp", core_set(used), ttnn.ReaderConfigDescriptor(), ct, rt
-            )
-        ],
-        semaphores=[],
-        cbs=[cb(0, 1, ttnn.uint32, core_set(used), page_size=stage)],
-    )
-    return ttnn.generic_op([sel, pos, out], program)
 
 
 FACE_ROWS = {ttnn.bfloat16: (32, 0), ttnn.bfloat8_b: (16, 64), ttnn.bfloat4_b: (8, 64)}
@@ -545,3 +441,232 @@ def write_rows(mesh, src: ttnn.Tensor, rows: list[int], cache: ttnn.Tensor):
     )
     ttnn.generic_op(io, program)
     target.deallocate(True)
+
+
+ATTEND_SK = 4  # key tiles per chunk of `attend`
+
+
+def attend(
+    cores,
+    q: ttnn.Tensor,
+    k_cache: ttnn.Tensor,
+    v_cache: ttnn.Tensor,
+    table: ttnn.Tensor,
+    sel: ttnn.Tensor,
+    out: ttnn.Tensor,
+    first: int,
+    count: int,
+    scale: float,
+):
+    """The sparse attention of a prefill pass: each row of q [1, 8, T, 256] (bf16, row i at position
+    first + i for i < count) attends to the tokens of its groups in `sel` (int32 [T, seg_ints], see
+    `select`) and of its own, incomplete group, read from the paged caches through the lane's
+    `table` (int32 [1, width]) -> out [1, 1, T, 8 * 256] bf16. A tile row of 32 rows is a unit: it
+    reads only the key tiles that one of its rows attends to (see qsa_attend_plan.cpp)."""
+    import struct
+
+    from tt_models.models.gemma4.ops.program import compute_config
+
+    heads, dim = q.shape[1], q.shape[3]
+    assert (heads, dim) == (8, 256)
+    T = q.shape[2]
+    units = T // TILE
+    cores = cores[: min(len(cores), units)]
+    n = len(cores)
+    where = core_set(cores)
+    sk = ATTEND_SK
+    dt = dim // TILE
+    kv = k_cache.dtype
+    assert v_cache.dtype == kv
+    page = TILE_BYTES[kv]
+    bf16, f32 = ttnn.bfloat16, ttnn.float32
+    seg = sel.shape[-1]
+    table_bytes = table.shape[-1] * 4
+    # the key tiles of a full table: the programs do not depend on the pass's context
+    cap = -(-table.shape[-1] * 2 // 32) * 32
+
+    up = lambda b: -(-b // 32) * 32  # noqa: E731
+    plan_bytes = 32 * up(seg * 4) + cap // 8 + 2 * cap
+    cbs = [
+        cb(0, heads * dt, bf16, where),
+        cb(1, 2 * sk * dt, kv, where),
+        cb(2, 2 * sk * dt, kv, where),
+        cb(3, 2 * heads * sk, bf16, where),
+        cb(4, 1, bf16, where),
+        cb(5, 1, bf16, where),
+        cb(6, heads * sk, f32, where),
+        cb(7, heads * dt, bf16, where),
+        cb(8, heads * dt, bf16, where),
+        cb(9, heads, f32, where),
+        cb(10, heads, f32, where),
+        cb(11, heads, f32, where),
+        cb(12, heads, f32, where),
+        cb(13, heads, bf16, where),
+        cb(14, heads * dt, bf16, where),
+        cb(15, 2, ttnn.int32, where, page_size=16),
+        cb(16, 4, ttnn.uint32, where, page_size=32),
+        cb(17, 1, ttnn.uint32, where, page_size=plan_bytes),
+        cb(18, 1, ttnn.uint32, where, page_size=up(table_bytes)),
+    ]
+    scale_bits = struct.unpack("<I", struct.pack("<f", scale))[0]
+    per = [(-(-(units - c) // n)) for c in range(n)]  # units c, c + n, ... of core c
+    plan_ct = [sk, seg, cap] + accessor_args(sel)
+    load_ct = [sk, page, units, table_bytes]
+    load_ct += accessor_args(q, k_cache, v_cache, table, out)
+    load_addr = [t.buffer_address() for t in (q, k_cache, v_cache, table, out)]
+    defines = [
+        ("STATS_GRANULARITY", "4"),
+        ("SUB_EXP_GRANULARITY", str(min(sk, 4))),
+        ("DHT_GRANULARITY", "4"),
+        ("REDUCE_GRANULARITY", "2"),
+        ("EXP_APPROX_MODE", "0"),
+        ("SDPA_EXACT_FP32_ROW_MAX", "1"),
+    ]
+    kernels = [
+        _kernel(
+            "qsa_attend_plan.cpp",
+            where,
+            ttnn.ReaderConfigDescriptor(),
+            plan_ct,
+            {
+                c: [sel.buffer_address(), first, count, i, n, per[i]]
+                for i, c in enumerate(cores)
+            },
+        ),
+        _kernel(
+            "qsa_attend_load.cpp",
+            where,
+            ttnn.WriterConfigDescriptor(),
+            load_ct,
+            {c: load_addr + [i, n, per[i]] for i, c in enumerate(cores)},
+        ),
+        _kernel(
+            "qsa_attend_compute.cpp",
+            where,
+            compute_config(ttnn.MathFidelity.HiFi3, fp32=True),
+            [sk, scale_bits],
+            {c: [per[i]] for i, c in enumerate(cores)},
+            defines,
+        ),
+    ]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    return ttnn.generic_op([q, k_cache, v_cache, table, sel, out], program)
+
+
+def prefill_scores(
+    cores,
+    iq: ttnn.Tensor,
+    cache: ttnn.Tensor,
+    table: ttnn.Tensor,
+    sums: ttnn.Tensor,
+    first_row: int,
+    groups: int,
+):
+    """The head-summed relu(q . key) of the pass rows `first_row` .. + R of the indexer queries
+    iq [1, 4, T, 128] and every group key up to `groups`, read through the lane's `table` from
+    the paired indexer cache -> sums [R, G] fp32 in group order (`prefill_select`). A unit is
+    a tile row of the rows and a range of key tiles of 32 groups; each core takes one."""
+    from tt_models.models.gemma4.ops.program import compute_config
+
+    R, G = sums.shape[-2], sums.shape[-1]
+    assert R % TILE == 0
+    assert G % TILE == 0
+    rows, gt = R // TILE, -(-groups // TILE)
+    slices = max(1, min(gt, len(cores) // rows))
+    units = [
+        (r, gt * s // slices, gt * (s + 1) // slices - gt * s // slices)
+        for r in range(rows)
+        for s in range(slices)
+    ]
+    cores = cores[: len(units)]
+    assert len(cores) == len(units)
+    where = core_set(cores)
+    bf16, f32 = ttnn.bfloat16, ttnn.float32
+    table_bytes = table.shape[-1] * 4
+    cbs = [
+        cb(0, 16, bf16, where),
+        cb(1, 8, bf16, where),
+        cb(2, 4, f32, where),
+        cb(3, 1, ttnn.uint32, where, page_size=-(-table_bytes // 32) * 32),
+    ]
+    qt = iq.shape[2] // TILE
+    raddr = [t.buffer_address() for t in (iq, cache, table)]
+    tr0 = first_row // TILE
+    kernels = [
+        _kernel(
+            "qsa_pscore_reader.cpp",
+            where,
+            ttnn.ReaderConfigDescriptor(),
+            [qt, table_bytes] + accessor_args(iq, cache, table),
+            {c: raddr + [tr0 + r, k0, kn] for c, (r, k0, kn) in zip(cores, units)},
+        ),
+        _kernel(
+            "qsa_pscore_writer.cpp",
+            where,
+            ttnn.WriterConfigDescriptor(),
+            accessor_args(sums),
+            {
+                c: [sums.buffer_address(), r, k0, kn, G // TILE]
+                for c, (r, k0, kn) in zip(cores, units)
+            },
+        ),
+        _kernel(
+            "qsa_pscore_compute.cpp",
+            where,
+            compute_config(ttnn.MathFidelity.HiFi3, fp32=True),
+            [],
+            {c: [kn] for c, (r, k0, kn) in zip(cores, units)},
+        ),
+    ]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    return ttnn.generic_op([iq, cache, table, sums], program)
+
+
+def prefill_select(
+    cores,
+    scores: ttnn.Tensor,
+    sel: ttnn.Tensor,
+    first: int,
+    count: int,
+    sel_first: int,
+    topk: int = TOPK,
+):
+    """The `topk` best visible groups of each row of scores [R, G] (`prefill_scores`, pass rows
+    `sel_first` .. + R at positions first + row, padding past `count`) into the rows of sel
+    (int32 [T, seg_ints]), as `select` picks them (see qsa_pselect.cpp). Each data-movement
+    processor of the cores takes consecutive rows."""
+    R, G = scores.shape[-2], scores.shape[-1]
+    seg = sel.shape[-1]
+    assert seg == seg_ints(topk)
+    units = 2 * len(cores)
+    spans = [(R * i // units, R * (i + 1) // units) for i in range(units)]
+    work = 32 * 128 + 2 * G * 4 + 256 * 4 + seg * 4
+    ct = [topk, seg] + accessor_args(scores, sel)
+    addr = [scores.buffer_address(), sel.buffer_address()]
+
+    def args(i):
+        r0, r1 = spans[i]
+        return addr + [G // TILE, first, count, sel_first, r0, r1 - r0, G]
+
+    where = core_set(cores)
+    n = len(cores)
+    kernels = [
+        _kernel(
+            "qsa_pselect.cpp",
+            where,
+            ttnn.ReaderConfigDescriptor(),
+            ct,
+            {c: args(i) for i, c in enumerate(cores)},
+        ),
+        _kernel(
+            "qsa_pselect.cpp",
+            where,
+            ttnn.WriterConfigDescriptor(),
+            ct,
+            {c: args(n + i) for i, c in enumerate(cores)},
+            defines=[("CB_BASE", "1")],
+        ),
+    ]
+    cbs = [cb(i, 1, ttnn.uint32, where, page_size=work) for i in (0, 1)]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    return ttnn.generic_op([scores, sel], program)

@@ -19,9 +19,9 @@ the pairs (j, j + 128). The q and k weights and norms take their head dims in th
 Prefill attends with ttnn's chunked SDPA, whose chunks start on the 64-token grid. A pass that
 starts inside a block puts the block's earlier rows before its own, with their K and V from the
 cache, and drops their outputs. A pass also writes the indexer keys of the groups it completes and
-the raw keys of its last, incomplete group; a pass that reaches past `DENSE_TOKENS` selects groups
-like the decode steps, `PREFILL_SPARSE_ROWS` rows at a time, and attends through a mask that keeps
-each row's selection (`_sparse_prefill`).
+the raw keys of its last, incomplete group; a pass that reaches past `DENSE_TOKENS` scores and
+selects groups like the decode steps, then attends sparsely: each tile row of 32 rows reads only
+the key tiles that its rows selected (`_sparse_prefill`, `qsa.attend`).
 """
 
 from dataclasses import dataclass
@@ -35,7 +35,7 @@ from tt_models.models.gemma4.ops.dram_linear import DramLinear, linear_blocks
 from tt_models.models.gemma4.ops.heads import concat_heads, qkv_heads
 from tt_models.models.gemma4.ops.placement import Placement
 from tt_models.models.gemma4.ops.prefetch import Prefetcher
-from tt_models.models.gemma4.ops.program import tile_rows
+from tt_models.models.gemma4.ops.program import grid_cores, tile_rows
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.linear_attention import fetched
 from tt_models.models.qwen4.ops import qsa
@@ -47,9 +47,7 @@ HIFI4 = ttnn.WormholeComputeKernelConfig(
 )
 K_CHUNK = 64  # keys per SDPA chunk
 BLOCK = 64  # positions per paged cache block
-PREFILL_SPARSE_ROWS = 32  # the rows of a `select` program
-CHUNK_BYTES = 32 << 20  # the scores of a sparse prefill chunk
-MASK_BYTES = 64 << 20  # the mask of a sparse prefill SDPA
+CHUNK_BYTES = 32 << 20  # the scores of a sparse prefill chunk of rows
 GRID = 64  # prefill chunks start on this grid of positions: chunked SDPA's key chunk
 
 
@@ -68,15 +66,6 @@ class PrefillRows:
     block: int  # the cache block of first - lead
     count: int  # the rows that hold tokens
     blocks: list[int]  # the sequence's blocks, as page_table
-
-
-def key_blocks(blocks: int) -> int:
-    """The cache blocks a sparse prefill pass reads, padded to 16 (1024 tokens), then to steps of
-    an eighth of the power of two below: about 20 sizes up to 128K tokens."""
-    if blocks <= 16:
-        return 16
-    step = max(16, 1 << (blocks.bit_length() - 4))
-    return -(-blocks // step) * step
 
 
 def head_order(dim: int, rotary: int) -> list[int]:
@@ -591,12 +580,10 @@ class Attention:
         return out
 
     def _sparse_prefill(self, q, iq, kv, rows: PrefillRows) -> ttnn.Tensor:
-        """The attention of the pass's rows q [1, n_q, T, dim] to the tokens the indexer selects,
-        as the decode steps attend -> [1, 1, T, n_q * dim]. iq: the indexer queries
-        [1, heads, T, 128]. In chunks of rows: their scores of every group, the top groups of each
-        row (`select`, 32 rows at a time), and an SDPA over all the pass's keys with a mask that
-        keeps each row's selection. The key width is padded to a few sizes (`key_blocks`), so the
-        programs compile once per size."""
+        """The attention of the pass's rows q [1, n_q, T, dim] to the tokens the indexer selects
+        -> [1, 1, T, n_q * dim]. In chunks of rows: their scores of every group
+        (`qsa.prefill_scores`) and their top groups (`select`); then `qsa.attend`, which reads
+        only the key tiles of each tile row's selections from the paged caches."""
         ops = self.ops
         place = ops.place
         mesh = place.mesh
@@ -604,195 +591,40 @@ class Attention:
         T, n_q, dim = q.shape[2], ops.n_q, ops.dim
         first, n = rows.first, rows.count
         dram = ttnn.DRAM_MEMORY_CONFIG
-        cores = place.cores(place.grid.x * place.grid.y)
-        blocks = key_blocks(-(-(first + n) // BLOCK))
-        width = blocks * BLOCK
+        cores = grid_cores(mesh)  # a pass leaves the prefetcher's columns idle
+        groups = (first + n) // qsa.GROUP  # the most any row sees
+        G = -(-groups // TILE) * TILE
+        assert T % TILE == 0
+        assert n <= T
+        # rows per score chunk: its scores under CHUNK_BYTES, a tile row per core at most
+        R = max(TILE, min(T, len(cores) * TILE, CHUNK_BYTES // (G * 4) // TILE * TILE))
 
         def alloc(shape, dtype, layout=ttnn.TILE_LAYOUT):
             return ttnn.allocate_tensor_on_device(
                 ttnn.Shape(shape), dtype, layout, mesh, dram
             )
 
-        def ints(values):
-            return ttnn.from_torch(
-                torch.tensor(values, dtype=torch.int32),
-                dtype=ttnn.int32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=mesh,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-                memory_config=dram,
-            )
-
-        # the indexer keys, K and V of the pass's blocks in sequence order; K and V are zero past
-        # the last position, where the mask is -inf: stale NaN would survive it
-        last = ints([first + n - 1])
-        keys = alloc([1, 1, blocks * TILE, ops.idx_dim], ttnn.bfloat16)
-        qsa.gather_pages(
+        sel = alloc([T, qsa.seg_ints(ops.topk)], ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
+        for c in range(0, T, R):
+            sums = alloc([min(R, T - c), G], ttnn.float32)
+            qsa.prefill_scores(cores, iq, idx_cache, rows.page_table, sums, c, groups)
+            qsa.prefill_select(cores, sums, sel, first, n, c, ops.topk)
+            sums.deallocate(True)
+        out = alloc([1, 1, T, n_q * dim], ttnn.bfloat16)
+        qsa.attend(
             cores,
-            idx_cache,
+            q,
+            k_cache,
+            v_cache,
             rows.page_table,
-            last,
-            keys,
-            ops.idx_dim // TILE,
-            1,
-            1,
-            blocks,
-            half=True,
+            sel,
+            out,
+            first,
+            n,
+            dim**-0.5,
         )
-        assert ops.n_kv == 1
-        tiles_per_block = (BLOCK // TILE) * (dim // TILE)
-        plain = []
-        for cache in (k_cache, v_cache):
-            t = alloc([1, 1, width, dim], cache.dtype)
-            qsa.gather_pages(
-                cores,
-                cache,
-                rows.page_table,
-                last,
-                t,
-                tiles_per_block,
-                1,
-                1,
-                blocks,
-                zero_rest=True,
-            )
-            plain.append(t)
-        last.deallocate(True)
-        # rows per score chunk: its scores (fp32, every head) and their sum stay under
-        # CHUNK_BYTES; for long passes even at 32 rows, the scores of one head at a time
-        heads = ops.idx_heads
-        one_head = (heads + 1) * TILE * blocks * TILE * 4 > CHUNK_BYTES
-        per = (2 if one_head else heads + 1) * blocks * TILE * 4
-        assert T % TILE == 0
-        assert n <= T
-        R = max(TILE, min(T, CHUNK_BYTES // per // TILE * TILE))
-        # rows per SDPA: a mask under MASK_BYTES, and q chunks of 64 rows in whole rounds of the
-        # cores where it can (an SDPA of few rows leaves most cores idle)
-        cores = place.grid.x * place.grid.y
-        most = min(T, MASK_BYTES // (width * 2))
-        round_rows = 64 * max(1, cores // n_q)
-        A = max(
-            TILE,
-            most // round_rows * round_rows or most // 64 * 64 or most // TILE * TILE,
-        )
-        config = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=place.grid,
-            q_chunk_size=64 if A % 64 == 0 else TILE,
-            k_chunk_size=next(c for c in (256, 128, 64) if width % c == 0),
-            exp_approx_mode=False,
-        )
-        parts = []
-        # chunks of all T rows, padding included: the shapes depend on T and the width only
-        for a in range(0, T, A):
-            mask = alloc([1, 1, min(A, T - a), width], ttnn.bfloat16)
-            end = min(T, a + A)
-            for c in range(a, end, R):
-                self._mask_rows(
-                    iq, keys, mask, c - a, c, min(R, end - c), rows, one_head
-                )
-            q_c = ttnn.slice(q, [0, 0, a, 0], [1, n_q, a + mask.shape[2], dim])
-            attn = ttnn.transformer.scaled_dot_product_attention(
-                q_c,
-                plain[0],
-                plain[1],
-                attn_mask=mask,
-                is_causal=False,
-                scale=dim**-0.5,
-                program_config=config,
-                compute_kernel_config=HIFI3,
-                memory_config=dram,
-            )
-            q_c.deallocate(True)
-            mask.deallocate(True)
-            parts.append(ttnn.experimental.nlp_concat_heads(attn))
-            attn.deallocate(True)
-        for t in (keys, *plain):
-            t.deallocate(True)
-        if len(parts) == 1:
-            return parts[0]
-        out = ttnn.concat(parts, dim=2)
-        for t in parts:
-            t.deallocate(True)
-        return out
-
-    def _mask_rows(
-        self, iq, keys, mask, at: int, c: int, r: int, rows: PrefillRows, one_head: bool
-    ):
-        """Rows `at` .. `at` + r of mask: the selection mask of the pass's rows c .. c + r, from
-        the indexer queries iq [1, heads, T, 128] and keys [1, 1, blocks * 32, 128]; with
-        `one_head`, scored one head at a time."""
-        ops = self.ops
-        place = ops.place
-        mesh = place.mesh
-        dram = ttnn.DRAM_MEMORY_CONFIG
-        cores = place.cores(place.grid.x * place.grid.y)
-        first, n = rows.first, rows.count
-        heads = ops.idx_heads
-        blocks = keys.shape[2] // TILE
-        pos = ttnn.from_torch(
-            torch.tensor(
-                [first + c + i if c + i < n else -1 for i in range(r)],
-                dtype=torch.int32,
-            ),
-            dtype=ttnn.int32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-            memory_config=dram,
-        )
-        sums = None
-        for h0, h1 in [(h, h + 1) for h in range(heads)] if one_head else [(0, heads)]:
-            iq_c = ttnn.slice(iq, [0, h0, c, 0], [1, h1, c + r, ops.idx_dim])
-            scores = ttnn.matmul(
-                iq_c,
-                keys,
-                transpose_b=True,
-                dtype=ttnn.float32,
-                activation="relu",
-                compute_kernel_config=HIFI4,
-                memory_config=dram,
-            )
-            iq_c.deallocate(True)
-            if h1 - h0 > 1:
-                part = ttnn.sum(scores, dim=1, keepdim=True, memory_config=dram)
-                scores.deallocate(True)
-                scores = part
-            if sums is None:
-                sums = scores
-            else:
-                total = ttnn.add(sums, scores, memory_config=dram)
-                for t in (sums, scores):
-                    t.deallocate(True)
-                sums = total
-        assert sums is not None
-        seg = qsa.seg_ints(ops.topk)
-        sel = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([r, seg]),
-            ttnn.int32,
-            ttnn.ROW_MAJOR_LAYOUT,
-            mesh,
-            dram,
-        )
-        # a core per row, or two (one per data-movement processor): every core of the grid takes
-        # a row or two of each program
-        step = 2 * len(cores)
-        for t in range(0, r, step):
-            qsa.select(
-                mesh,
-                cores[: min(len(cores), r - t)],
-                sums,
-                pos,
-                sel,
-                min(step, r - t),
-                r,
-                blocks,
-                ops.topk,
-                first_row=t,
-            )
-        sums.deallocate(True)
-        qsa.mask(cores, sel, pos, mask, first_row=at)
         sel.deallocate(True)
-        pos.deallocate(True)
+        return out
 
     def fill(self, x, kv, rows: PrefillRows, ring: ttnn.Tensor):
         """Only write the K and V of the rows of x [1, 1, T, H] to the caches."""

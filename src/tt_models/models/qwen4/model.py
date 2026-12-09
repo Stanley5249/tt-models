@@ -41,16 +41,11 @@ from tt_models.models.gemma4.ops.prefetch import RING_SLOTS, Item, Prefetcher
 from tt_models.models.gemma4.ops.program import row_tiles, tile_rows
 from tt_models.models.qwen4 import sampling
 from tt_models.models.qwen4.attention import (
-    BLOCK as KEY_BLOCK,
-)
-from tt_models.models.qwen4.attention import (
     DENSE_TOKENS,
     GRID,
-    PREFILL_SPARSE_ROWS,
     Attention,
     AttentionOps,
     PrefillRows,
-    key_blocks,
     rope_rows,
 )
 from tt_models.models.qwen4.checkpoint import Weights
@@ -1240,40 +1235,27 @@ class Qwen4TT:
         ttnn.synchronize_device(self.mesh)
 
     def _compile_sparse_prefill(self):
-        """Run one attention layer's sparse prefill at every pass size and key width: the other
-        layers share its programs. It writes junk K and V to lane 0's blocks, which a reset drops."""
+        """Run one attention layer's sparse prefill at every pass size: the other layers share its
+        programs. It writes junk K and V to lane 0's blocks, which a reset drops."""
         i, attention = next(
             (i, layer.self_attn)
             for i, layer in enumerate(self.layers)
             if layer.self_attn is not None
         )
-        limit = self.max_seq_len + MARGIN - GRID
-        widths = sorted(
-            {
-                key_blocks(b)
-                for b in range(
-                    -(-(DENSE_TOKENS + 1) // KEY_BLOCK), -(-limit // KEY_BLOCK) + 1
-                )
-            }
-        )
         for rows in PREFILL_ROWS:
+            first = DENSE_TOKENS + 1 - rows // 2
+            if first + rows > self.max_seq_len + MARGIN - GRID:
+                continue
             x = self._replicated(
                 torch.zeros(1, 1, rows, self.hidden), ttnn.TILE_LAYOUT, ttnn.bfloat16
             )
-            for j, blocks in enumerate(widths):
-                # a pass that starts mid group every other width: the indexer fill's two shapes
-                end = min(blocks * KEY_BLOCK, limit) - j % 2
-                first = end - rows
-                if first < 0 or key_blocks(-(-end // KEY_BLOCK)) != blocks:
-                    continue
-                out = attention.prefill(
-                    x,
-                    self.kv[i],
-                    self._prefill_rows(0, first, rows, rows),
-                    self.states[0][i][0],
-                )
-                out.deallocate(True)
-            x.deallocate(True)
+            out = attention.prefill(
+                x,
+                self.kv[i],
+                self._prefill_rows(0, first, rows, rows),
+                self.states[0][i][0],
+            )
+            _free(out, x)
         self.reset(0)
 
     def _draft_steps(self, configs, depth: int) -> dict:
@@ -1292,8 +1274,6 @@ class Qwen4TT:
         for step in [*self.steps.values(), *self.draft_steps.values()]:
             attention.head_sums(step.lanes * step.rows)
             attention.index_queries(step.lanes * step.rows)
-        if len(self.variants()) > 1:
-            attention.head_sums(PREFILL_SPARSE_ROWS)
 
     def variants(self) -> list[bool]:
         """The graphs of a step: dense attention, and for longer contexts the indexer's selection."""
