@@ -58,7 +58,9 @@ using ExpertId = typename ExpertIdOf<(E > 256)>::type;
 // bf16 bits of the routing weight of token t for expert e
 FORCE_INLINE uint16_t route_weight(volatile tt_l1_ptr uint16_t* r, uint32_t t, uint32_t e) { return r[t * E + e]; }
 
-// Lists the experts that any token selected, in ascending order.
+// Lists the experts that any token selected, in ascending order. With ROUTE_LIST, entry ROUTE_LIST of a
+// token's routing row is the number of its selected experts and the entries after it their ids, so
+// the union takes a few loads instead of one per expert and token (an L1 load costs about 20 cycles).
 FORCE_INLINE uint32_t selected_experts(volatile tt_l1_ptr uint16_t* route, ExpertId* list) {
     if constexpr (!ROUTED) {
         for (uint32_t e = 0; e < E; ++e) {
@@ -67,6 +69,24 @@ FORCE_INLINE uint32_t selected_experts(volatile tt_l1_ptr uint16_t* route, Exper
         return E;
     }
     uint32_t n = 0;
+#ifdef ROUTE_LIST
+    constexpr uint32_t WORDS = (E + 31) / 32;
+    uint32_t bits[WORDS] = {};
+    for (uint32_t t = 0; t < TOKENS; ++t) {
+        volatile tt_l1_ptr uint16_t* row = route + t * E + ROUTE_LIST;
+        const uint32_t k = row[0];
+        for (uint32_t i = 1; i <= k; ++i) {
+            const uint32_t e = row[i];
+            bits[e >> 5] |= 1u << (e & 31);
+        }
+    }
+    for (uint32_t w = 0; w < WORDS; ++w) {
+        for (uint32_t m = bits[w]; m != 0; m &= m - 1) {
+            list[n++] = w * 32 + __builtin_ctz(m);
+        }
+    }
+    return n;
+#endif
     for (uint32_t e = 0; e < E; ++e) {
         for (uint32_t t = 0; t < TOKENS; ++t) {
             if (route_weight(route, t, e) != 0) {
@@ -93,11 +113,22 @@ FORCE_INLINE volatile tt_l1_ptr uint16_t* read_routing(const Accessor& s, uint32
 
 // Units of a selected expert are numbered u = e * I_T + c and live in bank u % BANKS.
 // Calls f(c, u) for the units worker `w` of `bank` owns; `seen` counts the bank's units so far.
+// The workers of a bank take turns. With TILT_UNITS, where only the first of two reads down blocks
+// (worker q = w * BANKS + bank reads them while q < DOWN_WORKERS), the second takes two units of three:
+// for routed experts of Qwen4, a down worker's blocks are about as many bytes as a third of the units.
 template <typename F>
 FORCE_INLINE void for_my_units(uint32_t e, uint32_t bank, uint32_t w, uint32_t& seen, F&& f) {
     const uint32_t first = e * I_T;
+#ifdef TILT_UNITS
+    constexpr bool CAN_TILT = ROUTED && PER_BANK == 2;
+#else
+    constexpr bool CAN_TILT = false;
+#endif
+    const bool tilted = CAN_TILT && BANKS + bank >= DOWN_WORKERS;
     for (uint32_t c = (bank + BANKS - first % BANKS) % BANKS; c < I_T; c += BANKS) {
-        if ((seen++ % PER_BANK) == w) {
+        const uint32_t i = seen++;
+        const uint32_t owner = tilted ? (i % 3 == 0 ? 0 : 1) : i % PER_BANK;
+        if (owner == w) {
             f(c, first + c);
         }
     }

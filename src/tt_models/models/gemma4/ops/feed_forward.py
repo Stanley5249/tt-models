@@ -105,8 +105,15 @@ class FeedForwardOp:
         routed: bool = True,
         silu: bool = False,
         compact_down: bool = False,
+        listed: int | None = None,
+        tilt: bool = False,
     ):
+        """listed: column of the routing rows from which a token's row lists its selected experts:
+        their number, then their ids (see `DecodeRouter`). tilt: in a bank where only one worker
+        reads down blocks, the other reads two gate/up units of three (see ff_common.hpp)."""
         self.place = place
+        self.listed = listed
+        self.tilt = tilt
         self.h_t = hidden // TILE
         self.i_t = inter_local // TILE
         self.experts = experts
@@ -267,9 +274,12 @@ class FeedForwardOp:
             for enabled, name in (
                 (self.silu, "USE_SILU"),
                 (self.down_stride != self.stride, "COMPACT_DOWN"),
+                (self.tilt, "TILT_UNITS"),
             )
             if enabled
         ]
+        if self.listed is not None:
+            defines.append(("ROUTE_LIST", str(self.listed)))
         if fetch:
             defines.append(("PREFETCHED", "1"))
         if claim:

@@ -116,7 +116,8 @@ class DecodeRouter:
     matmul cores read their weights meanwhile. With `pushed` as well, those cores write x into CB_X
     of the matmul cores themselves, which lies at the same address on every core. lists: the matmul
     cores rank the logits of their column tile, and the top-k cores merge those lists instead of
-    ranking all experts (kernels/router_rank.hpp).
+    ranking all experts (kernels/router_rank.hpp). listed: each routing row also holds, from column
+    `listed` on, the number of the token's selected experts and their ids, for `FeedForwardOp`.
     """
 
     def __init__(
@@ -132,6 +133,7 @@ class DecodeRouter:
         after: int | None = None,
         pushed: bool = False,
         lists: bool = False,
+        listed: int | None = None,
     ):
         self.x, self.weight, self.scale, self.cur_pos = x, weight, scale, cur_pos
         self.top_k = top_k
@@ -141,6 +143,7 @@ class DecodeRouter:
         self.after = after
         self.pushed = pushed
         self.lists = lists
+        self.listed = listed
         self.tokens = tile_rows(x)
         self.experts = scale.shape[3]
         self.cols = self.experts // TILE
@@ -201,7 +204,10 @@ class DecodeRouter:
 
     def _topk_defines(self) -> list:
         out = [] if self.ranked is None else [("RANKED", str(self.ranked))]
-        return out + ([("GATE", "1")] if self.gate else [])
+        out += [("GATE", "1")] if self.gate else []
+        return out + (
+            [("LIST_AT", str(self.listed))] if self.listed is not None else []
+        )
 
     def _list_defines(self, topk: list) -> list:
         """The defines of the kernels that rank and merge lists, if `lists`."""

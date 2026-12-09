@@ -23,6 +23,7 @@ from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.ops.pages import PageGather, plain_router
 
 ROUTER_COLS = 288  # router columns: the routed experts, the shared gate, zeros
+LIST_AT = 272  # the routing rows list the selected experts from this column (see `DecodeRouter`)
 
 
 class MoeOps:
@@ -51,6 +52,8 @@ class MoeOps:
             fidelity,
             silu=True,
             compact_down=True,
+            listed=LIST_AT,
+            tilt=True,
         )
         self.scale = ttnn.from_torch(
             torch.ones(1, 1, 1, ROUTER_COLS),
@@ -143,6 +146,7 @@ class Moe:
             ranked=ops.routed,
             gate=True,
             lists=True,
+            listed=LIST_AT,
             **where,
         )
 

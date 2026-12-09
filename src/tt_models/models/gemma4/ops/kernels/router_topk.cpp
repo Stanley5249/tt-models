@@ -228,6 +228,17 @@ void kernel_main() {
 #ifdef GATE
         out[RANKED] = shared_gate(lg, row);
 #endif
+#ifdef LIST_AT
+        // the selected experts: their number, then their ids
+        static_assert(LIST_AT + K_OUT + 1 <= E && LIST_AT > RANKED, "the list fits the unused columns");
+        out[LIST_AT] = K_OUT;
+        for (uint32_t s = 0; s < K; ++s) {
+            out[LIST_AT + 1 + s] = id[s];
+        }
+#ifdef GATE
+        out[LIST_AT + 1 + K] = RANKED;
+#endif
+#endif
         noc_async_write(out_addr, s_o.get_noc_addr(t), 2 * E);
 #endif
         noc_async_write_barrier();
@@ -237,6 +248,11 @@ void kernel_main() {
         }
 #ifdef GATE
         out[RANKED] = 0;
+#endif
+#ifdef LIST_AT
+        for (uint32_t s = 0; s <= K_OUT; ++s) {
+            out[LIST_AT + s] = 0;
+        }
 #endif
 #endif
     }
