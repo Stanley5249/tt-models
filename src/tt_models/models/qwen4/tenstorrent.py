@@ -69,6 +69,10 @@ MAX_STEP_ROWS = 16  # rows of a step: the hyper-connection reducer's L1 limits i
 # costs about 190 ms up to 128 rows, five steps of 8 rows 130 ms; steps carry every lane at once,
 # while passes of prompts that arrive together run one after the other.
 TAIL_TOKENS = 40
+# Prompt tokens of a request beyond which it saves its state at the block boundary before its last
+# token, at the cost of a prefill pass that ends there; a shorter turn, such as an agent's, saves
+# the state it starts from, which needs no pass: a pass of up to 128 rows costs about 200 ms.
+SPLIT_TOKENS = 1024
 KV_TOKENS_PER_LANE = 4096  # KV the snapshots must leave per lane, at least one context
 
 
@@ -151,6 +155,9 @@ class Qwen4:
         self.marks: dict[int, Snapshot] = {}
         self.mark_slots = 0  # the snapshot slots of the marks, the others hold `saved`
         self.lane_of: dict[int, int] = {}  # vLLM slot -> lane
+        # vLLM slots whose prompt arrives in chunks, until its last chunk: the last chunk starts
+        # one token short of a block boundary, which the drafter holds back
+        self.chunked: set[int] = set()
         # batch row -> lane of the rows the host verifies, until `finish_speculative`
         self.held_rows: dict[int, int] = {}
         self.last_end = 0.0  # when the last step ended, for `_log`
@@ -348,6 +355,7 @@ class Qwen4:
                 lane_of[s] = free.pop(0)
                 m.move(b, lane_of[s])
         self.lane_of = lane_of
+        self.chunked &= rows.keys()  # a request that left, mid prompt
         return lane_of
 
     def _held(self, lane: int, tokens: list[int], computed: int) -> int:
@@ -420,7 +428,8 @@ class Qwen4:
         prompts = {}
         bs = BLOCK_SIZE
         for i in range(batch.num_rows):
-            lane = lane_of[int(batch.slots[i])]
+            slot = int(batch.slots[i])
+            lane = lane_of[slot]
             start, end = int(batch.starts[i]), int(batch.ends[i])
             tokens = batch.tokens[i][:end].tolist()
             table = batch.page_tables[0, i]
@@ -441,12 +450,19 @@ class Qwen4:
             stop = end if sample or not self.depth else end - 1
             self._resume(lane, tokens[: end - 1], start)
             s = m.lanes[lane]
-            if sample and stop - s.position > 1:
-                # a snapshot at the last block boundary before the prompt's last token
+            if not sample:
+                self.chunked.add(slot)
+            elif slot in self.chunked or stop - s.position > SPLIT_TOKENS:
+                self.chunked.discard(slot)
+                # a snapshot at the last block boundary before the prompt's last token, which
+                # splits a pass
                 boundary = (stop - 1) // bs * bs
                 if boundary > s.position:
                     self._prefill(lane, tokens, boundary, min(self.depth, 1))
                     self._save(lane, end=True)
+            elif s.position > 0 and s.position % bs == 0:
+                # a short turn keeps the state it starts from instead
+                self._save(lane, end=True)
             # the bulk in passes, the last tokens in the steps of every lane
             if stop - s.position > max(TAIL_TOKENS, width):
                 self._prefill(lane, tokens, stop - width, min(self.depth, 1))
