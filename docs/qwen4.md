@@ -44,7 +44,7 @@ Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weig
 
 ## Limits
 
-- A decode step of one lane at 3K takes 26.4 ms: the target graph about 20 ms on the device, mostly chains of small programs and the experts' DRAM reads, and the drafts 4 ms ([bounds](experiments/2026-12-09-qwen4-decode-bounds.md)).
+- A decode step of one lane at 3K takes 25.0 ms: the target graph about 19 ms on the device, mostly chains of small programs and the experts' DRAM reads, and the drafts 4 ms ([bounds](experiments/2026-12-09-qwen4-decode-bounds.md), [round 5](experiments/2026-12-09-qwen4-round-5.md)).
 - One request decodes at about 100 tok/s in coding-agent sessions: a step keeps about 3 of 4 tokens and takes 29 to 32 ms from 4K to 40K tokens of context ([record](experiments/2026-12-09-qwen4-agentic-serving.md)). The target step of 4 rows alone takes 19.5 to 22 ms on the device ([record](experiments/2026-12-09-qwen4-agent-serving-round-2.md)).
 - Routed experts read their weights at the DRAM limit, so busy lanes share about 250 tok/s at most ([record](experiments/2026-12-08-qwen4-batched-decode.md)).
 - Prefill passes run one lane at a time and stall the other lanes' decode.
