@@ -18,6 +18,7 @@ from tt_models.models.gemma4.ops.program import (
     cb,
     core_set,
     grid_cores,
+    source,
 )
 from tt_models.models.gemma4.ops.program import kernel as _kernel
 
@@ -27,7 +28,7 @@ BATCH = 4  # pages per read barrier
 
 
 def kernel(*args, **kwargs):
-    return _kernel(str(KERNELS / "gather_pages.cpp"), *args, **kwargs)
+    return _kernel(source(KERNELS, "gather_pages.cpp"), *args, **kwargs)
 
 
 class PageGather:

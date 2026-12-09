@@ -25,6 +25,7 @@ from tt_models.models.gemma4.ops.program import (
     core_set,
     kernel,
     row_tiles,
+    source,
     writer_config,
 )
 from tt_models.models.gemma4.ops.router import CB_X as ROUTER_X
@@ -515,7 +516,7 @@ class HyperMix:
         groups = [(ringed, ring_defines), (direct, defines)]
         kernels = [
             kernel(
-                str(KERNELS / "hyper_writer.cpp"),
+                source(KERNELS, "hyper_writer.cpp"),
                 work_set,
                 ttnn.WriterConfigDescriptor(),
                 writer_ct,
@@ -528,7 +529,7 @@ class HyperMix:
                 continue
             kernels += [
                 kernel(
-                    str(KERNELS / "hyper_reader.cpp"),
+                    source(KERNELS, "hyper_reader.cpp"),
                     core_set(group),
                     ttnn.ReaderConfigDescriptor(),
                     reader_ct,
@@ -536,7 +537,7 @@ class HyperMix:
                     group_defines,
                 ),
                 kernel(
-                    str(KERNELS / "hyper_compute.cpp"),
+                    source(KERNELS, "hyper_compute.cpp"),
                     core_set(group),
                     compute,
                     common,
@@ -546,7 +547,7 @@ class HyperMix:
             ]
         kernels += [
             kernel(
-                str(KERNELS / "hyper_reduce.cpp"),
+                source(KERNELS, "hyper_reduce.cpp"),
                 red_set,
                 writer_config(1),  # the multicast rectangle is ordered for NoC 1
                 common + place.mcast_args() + accessor_args(wo_t),
@@ -554,7 +555,7 @@ class HyperMix:
                 defines,
             ),
             kernel(
-                str(KERNELS / "hyper_reduce_compute.cpp"),
+                source(KERNELS, "hyper_reduce_compute.cpp"),
                 red_set,
                 compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
                 common,
@@ -606,7 +607,7 @@ def copy_pages(place: Placement, src: ttnn.Tensor, dst: ttnn.Tensor):
         return ttnn.ProgramDescriptor(
             kernels=[
                 kernel(
-                    str(KERNELS / "copy_pages.cpp"),
+                    source(KERNELS, "copy_pages.cpp"),
                     where,
                     ttnn.ReaderConfigDescriptor(),
                     ct,
@@ -646,7 +647,7 @@ def pick_rows(
         return ttnn.ProgramDescriptor(
             kernels=[
                 kernel(
-                    str(KERNELS / "pick_rows.cpp"),
+                    source(KERNELS, "pick_rows.cpp"),
                     where,
                     ttnn.ReaderConfigDescriptor(),
                     ct,

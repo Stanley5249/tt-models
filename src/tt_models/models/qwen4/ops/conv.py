@@ -15,6 +15,7 @@ from tt_models.models.gemma4.ops.program import (
     compute_config,
     core_set,
     grid_cores,
+    source,
 )
 from tt_models.models.gemma4.ops.program import kernel as _kernel
 
@@ -83,7 +84,7 @@ def causal_conv(x, hist, taps, shifts, channels: int):
     rt = {c: addr + [len(u) // 3, *u] for c, u in share.items()}
     # the row tiles key the program cache: the runtime arguments' length depends on them
     ct = [x.shape[3] // TILE, c_t, r_t]
-    path = str(KERNELS / "causal_conv.cpp")
+    path = source(KERNELS, "causal_conv.cpp")
     kernels = [
         _kernel(
             path,
@@ -101,7 +102,7 @@ def causal_conv(x, hist, taps, shifts, channels: int):
             {c: [out.buffer_address(), *v[1:]] for c, v in rt.items()},
         ),
         _kernel(
-            str(KERNELS / "causal_conv_compute.cpp"),
+            source(KERNELS, "causal_conv_compute.cpp"),
             where,
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True),
             [r_t],

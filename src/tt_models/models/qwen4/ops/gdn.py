@@ -25,6 +25,7 @@ from tt_models.models.gemma4.ops.program import (
     core_set,
     kernel,
     reader_config,
+    source,
     writer_config,
 )
 
@@ -353,7 +354,7 @@ class GatedDeltaNet:
             at = core_set(group)
             kernels += [
                 kernel(
-                    str(KERNELS / "gdn_reader.cpp"),
+                    source(KERNELS, "gdn_reader.cpp"),
                     at,
                     reader_config(noc),
                     reader_ct,
@@ -361,7 +362,7 @@ class GatedDeltaNet:
                     defines,
                 ),
                 kernel(
-                    str(KERNELS / "gdn_writer.cpp"),
+                    source(KERNELS, "gdn_writer.cpp"),
                     at,
                     writer_config(1 - noc),
                     writer_ct,
@@ -371,7 +372,7 @@ class GatedDeltaNet:
             ]
         kernels.append(
             kernel(
-                str(KERNELS / "gdn_compute.cpp"),
+                source(KERNELS, "gdn_compute.cpp"),
                 where,
                 compute_config(
                     ttnn.MathFidelity.HiFi3,

@@ -1,5 +1,6 @@
 """Small helpers to assemble `ttnn.generic_op` programs."""
 
+import functools
 from pathlib import Path
 
 import ttnn
@@ -11,6 +12,12 @@ TILE_BYTES = {
     ttnn.bfloat8_b: 1088,
     ttnn.bfloat4_b: 576,
 }
+
+
+@functools.cache
+def source(directory: Path, name: str) -> str:
+    """The path of a kernel source: a prefill pass names a few thousand, and `Path` is slow."""
+    return str(directory / name)
 
 
 def core_set(cores) -> ttnn.CoreRangeSet:
@@ -80,7 +87,7 @@ def kernel(name: str, cores, config, ct=(), rt=None, defines=()):
     for core, values in (rt or {}).items():
         args[core.x][core.y] = list(values)
     return ttnn.KernelDescriptor(
-        kernel_source=str(KERNELS / name),
+        kernel_source=source(KERNELS, name),
         core_ranges=cores,
         compile_time_args=list(ct),
         runtime_args=args,

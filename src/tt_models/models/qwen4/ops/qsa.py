@@ -21,6 +21,7 @@ from tt_models.models.gemma4.ops.program import (
     cb,
     core_set,
     kernel,
+    source,
 )
 
 KERNELS = Path(__file__).with_name("kernels")
@@ -32,7 +33,7 @@ KEY_DIM = 128
 
 
 def _kernel(name: str, *args, **kwargs):
-    return kernel(str(KERNELS / name), *args, **kwargs)
+    return kernel(source(KERNELS, name), *args, **kwargs)
 
 
 def cache_blocks(blocks: int) -> int:
@@ -437,7 +438,7 @@ def indexer_heads(
             writer_rt,
         ),
         kernel(
-            str(GEMMA_KERNELS / "compute_qkv_heads_norm_rope.cpp"),
+            source(GEMMA_KERNELS, "compute_qkv_heads_norm_rope.cpp"),
             where,
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
             compute_ct,

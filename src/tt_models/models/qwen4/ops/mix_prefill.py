@@ -22,6 +22,7 @@ from tt_models.models.gemma4.ops.program import (
     core_set,
     grid_cores,
     kernel,
+    source,
 )
 
 KERNELS = Path(__file__).with_name("kernels")
@@ -96,14 +97,14 @@ def mix_norm(x, gamma, sel, eps: float, y=None, w=None):
     reader_rt += [gamma.buffer_address(), sel.buffer_address()]
     kernels = [
         kernel(
-            str(KERNELS / "mix_norm_reader.cpp"),
+            source(KERNELS, "mix_norm_reader.cpp"),
             where,
             ttnn.ReaderConfigDescriptor(),
             head + accessor_args(x, y, w, gamma, sel),
             {c: reader_rt + [first, n] for c, first, n in runs},
         ),
         kernel(
-            str(KERNELS / "mix_norm_writer.cpp"),
+            source(KERNELS, "mix_norm_writer.cpp"),
             where,
             ttnn.WriterConfigDescriptor(),
             head + [S] + accessor_args(x2, xn),
@@ -113,7 +114,7 @@ def mix_norm(x, gamma, sel, eps: float, y=None, w=None):
             },
         ),
         kernel(
-            str(KERNELS / "mix_norm_compute.cpp"),
+            source(KERNELS, "mix_norm_compute.cpp"),
             where,
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
             head,
@@ -151,7 +152,7 @@ def mix_gate(u, xn, streams: int):
     head = [h_t, streams, CJ]
     kernels = [
         kernel(
-            str(KERNELS / "mix_gate_reader.cpp"),
+            source(KERNELS, "mix_gate_reader.cpp"),
             where,
             ttnn.ReaderConfigDescriptor(),
             head + accessor_args(u, xn),
@@ -161,14 +162,14 @@ def mix_gate(u, xn, streams: int):
             },
         ),
         kernel(
-            str(KERNELS / "mix_gate_writer.cpp"),
+            source(KERNELS, "mix_gate_writer.cpp"),
             where,
             ttnn.WriterConfigDescriptor(),
             head + accessor_args(out),
             {c: [out.buffer_address(), first, n] for c, first, n in runs},
         ),
         kernel(
-            str(KERNELS / "mix_gate_compute.cpp"),
+            source(KERNELS, "mix_gate_compute.cpp"),
             where,
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
             head,
