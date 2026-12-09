@@ -543,6 +543,7 @@ class Qwen4TT:
         self.traces = {}  # by graph: (trace id, outputs)
         self.buffers = {}  # see `_buffer`
         self.rope_tables: dict[int, list[torch.Tensor]] = {}  # see `rope_rows`
+        self.host_buffers: list[list[ttnn.Tensor]] = []  # see `release`
         self.steps: dict[tuple[int, int], Step] = {}  # target steps by (lanes, rows)
         self.draft_steps: dict[tuple, Step] = {}
         # A table row covers a pass's padding past the sequence; chunked SDPA reads table rows of
@@ -644,16 +645,33 @@ class Qwen4TT:
         `slot` is None."""
         host = None
         if slot is None:
-            host = [ttnn.from_device(t) for t in self._recurrent(lane)]
+            # the read waits in the command queue behind the work before it, not on the host;
+            # `restore` waits for it
+            if self.host_buffers:
+                host = self.host_buffers.pop()
+                for src, dst in zip(self._recurrent(lane), host, strict=True):
+                    ttnn.copy_device_to_host_tensor(src, dst, blocking=False)
+            else:
+                host = [
+                    ttnn.from_device(t, blocking=False) for t in self._recurrent(lane)
+                ]
         else:
             for src, dst in zip(self._recurrent(lane), self.saved[slot], strict=True):
                 ttnn.copy(src, dst)
         s = self.lanes[lane]
         return Snapshot(slot, list(s.tokens), s.keep, s.last_rows, s.ple_where, host)
 
+    def release(self, snap: Snapshot):
+        """Keep the host buffers of a snapshot that is no longer used for the next one: a fresh
+        112 MB costs about 35 ms of page faults."""
+        if snap.host is not None:
+            self.host_buffers.append(snap.host)
+            snap.host = None
+
     def restore(self, snap: Snapshot, lane: int = 0):
         """Continue the sequence of `snap` in a lane, whose attention caches must hold its tokens."""
         if snap.host is not None:
+            ttnn.synchronize_device(self.mesh)  # the host copy is complete
             for src, dst in zip(snap.host, self._recurrent(lane), strict=True):
                 ttnn.copy_host_to_device_tensor(src, dst)
         else:

@@ -135,6 +135,7 @@ class Qwen4:
         self.marks: dict[int, Snapshot] = {}
         self.mark_slots = 0  # the snapshot slots of the marks, the others hold `saved`
         self.lane_of: dict[int, int] = {}  # vLLM slot -> lane
+        self.last_end = 0.0  # when the last step ended, for `_log`
         self.sampling: dict[
             int, Sampling | None
         ] = {}  # by lane, of the current step's rows
@@ -279,17 +280,21 @@ class Qwen4:
             return
         ends = [s for s in live if s.end]
         if end and len(ends) >= PROMPT_ENDS:
-            live.remove(ends[0])
+            self._drop(ends[0])
         elif len(live) == capacity:
             # Full: drop the oldest prompt end, or the deepest snapshot.
             if not ends and not end:
                 return
-            live.remove(ends[0] if ends else max(live, key=lambda s: s.length))
+            self._drop(ends[0] if ends else max(live, key=lambda s: s.length))
         if len(live) == capacity:
             return
         free = set(range(self.mark_slots, len(m.saved))) - {s.snap.slot for s in live}
         slot = min(free) if free else None
         live.append(_Saved(m.snapshot(slot, lane), end))
+
+    def _drop(self, saved: _Saved) -> None:
+        self.saved.remove(saved)
+        self.model.release(saved.snap)
 
     def _prefill(self, lane: int, tokens: list[int], stop: int, depth: int):
         """`Qwen4TT.prefill` of a lane with a snapshot at every power of two from `FIRST_SNAPSHOT`."""
@@ -358,8 +363,12 @@ class Qwen4:
                 f"{int(b)}:{int(s)}..{int(e)}"
                 for b, s, e in zip(batch.slots, batch.starts, batch.ends, strict=True)
             )
+            end = time.perf_counter()
+            # the host time since the last step: the engine's and the runner's
+            gap = (t0 - self.last_end) * 1e3 if self.last_end else 0.0
+            self.last_end = end
             logger.info(
-                f"Qwen4 step: lanes {rows}, {(time.perf_counter() - t0) * 1e3:.1f} ms"
+                f"Qwen4 step: lanes {rows}, {(end - t0) * 1e3:.1f} ms, after {gap:.1f} ms"
             )
 
     # -- execution -----------------------------------------------------------
