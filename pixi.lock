@@ -50,7 +50,7 @@ environments:
       - pypi: ./
       - pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl
       - pypi: git+https://github.com/Stanley5249/tt-scope.git?tag=v0.6.0#59a5db571bcd7044286454d4acc20d641f1cb0fe
-      - pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=8872984fb6c19fd6fe5480a252ec3376770b8576#8872984fb6c19fd6fe5480a252ec3376770b8576
+      - pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=09ac20996bebd61067ca5b2ab50350e3862b00e1#09ac20996bebd61067ca5b2ab50350e3862b00e1
       - pypi: git+https://github.com/vllm-project/vllm.git?rev=d865a269aa219b5cdebd9a6388711e90cc603e07#d865a269aa219b5cdebd9a6388711e90cc603e07
       - pypi: https://download-r2.pytorch.org/whl/cpu/torch-2.14.1%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://download-r2.pytorch.org/whl/cpu/torchvision-0.29.2%2Bcpu-py3-none-manylinux_2_28_x86_64.whl
@@ -744,7 +744,7 @@ packages:
   - vllm @ git+https://github.com/vllm-project/vllm.git@v0.32.0 ; extra == 'vllm'
   - vllm-tt-plugin @ git+https://github.com/tenstorrent/vllm-tt-plugin.git@0c12fd04f7a9b8d96169f5df4f0928e544e12fa9 ; extra == 'vllm'
   requires_python: '>=3.12,<3.13'
-- pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=8872984fb6c19fd6fe5480a252ec3376770b8576#8872984fb6c19fd6fe5480a252ec3376770b8576
+- pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=09ac20996bebd61067ca5b2ab50350e3862b00e1#09ac20996bebd61067ca5b2ab50350e3862b00e1
   name: vllm-tenstorrent
   version: 0.1.0
   requires_dist:
