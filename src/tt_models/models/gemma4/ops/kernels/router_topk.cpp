@@ -37,28 +37,48 @@ constexpr uint32_t OUT_BYTES = 32 * 4 * K_OUT;
 constexpr uint32_t OUT_BYTES = 2 * E;
 #endif
 
-FORCE_INLINE float bf16_to_f32(uint16_t b) {
-    FU32 v;
-    v.u = uint32_t(b) << 16;
-    return v.f;
+// floor(2^62 / d) for d in [2^30, 2^35), by shift and subtract: the cores have no divider for 64 bits.
+FORCE_INLINE uint64_t recip62(uint64_t d) {
+    uint64_t r = uint64_t(1) << 28, q = 0;  // 2^62 >> 34: the quotient has at most 34 bits
+    for (int32_t b = 33; b >= 0; --b) {
+        r <<= 1;
+        if (r >= d) {
+            r -= d;
+            q |= uint64_t(1) << b;
+        }
+    }
+    return q;
 }
 
-FORCE_INLINE uint16_t f32_to_bf16(float f) {  // round to nearest even
-    FU32 v;
-    v.f = f;
-    return uint16_t((v.u + 0x7FFFu + ((v.u >> 16) & 1u)) >> 16);
+// The bf16 of the Q30 weight p / sum * 2^-n, times the bf16 `scale`, from `recip` = recip62(sum).
+FORCE_INLINE uint16_t scaled_weight(uint32_t p, uint32_t n, uint64_t recip, uint16_t scale) {
+    const uint32_t e = (scale >> 7) & 0xFFu;
+    if (p == 0 || e == 0) {
+        return 0;
+    }
+    const uint64_t w = (uint64_t(p) * recip) >> 24;  // p / sum * 2^38
+    const uint16_t b = fixed_bf16(w * ((scale & 0x7Fu) | 0x80u), int32_t(e) - 127 - 7 - 38 - int32_t(n));
+    return b | (scale & 0x8000u);
 }
 
 // monotone signed key of a float
 FORCE_INLINE int32_t fkey(uint32_t bits) { return (bits & 0x80000000u) ? int32_t(0x80000000u - bits) : int32_t(bits); }
 
-// The bf16 sigmoid of the shared expert's logit (column RANKED) of a token row.
-FORCE_INLINE uint16_t shared_gate(volatile tt_l1_ptr uint32_t* lg, uint32_t row) {
+// The bf16 sigmoid of the shared expert's logit (column RANKED) of a token row: with e = exp(-|l|),
+// e / (1 + e) for l < 0, else 1 / (1 + e).
+FORCE_INLINE uint16_t shared_gate(const uint32_t* lg, uint32_t row) {
     constexpr uint32_t c = RANKED & 31;
     FU32 l;
     l.u = lg[((RANKED >> 5) * TB + face_row(row, c >> 4, 4)) / 4 + (c & 15)];
-    const float e = exp_neg(l.f < 0.0f ? -l.f : l.f);  // exp(-|l|)
-    return f32_to_bf16(l.f < 0.0f ? e / (1.0f + e) : 1.0f / (1.0f + e));
+    const bool negative = l.u >> 31;
+    l.u &= 0x7FFFFFFFu;
+    uint32_t p = 0, n = 0;
+    exp_neg_parts(l.f, p, n);
+    const uint64_t recip = recip62((uint64_t(1) << 30) + (n < 32 ? p >> n : 0));
+    if (negative) {
+        return p == 0 ? 0 : fixed_bf16(uint64_t(p) * recip, -62 - int32_t(n));
+    }
+    return fixed_bf16(recip, -32);
 }
 
 void kernel_main() {
@@ -82,13 +102,16 @@ void kernel_main() {
     volatile tt_l1_ptr uint16_t* scale = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scale_addr);
     volatile tt_l1_ptr uint32_t* out32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_addr);
     volatile tt_l1_ptr uint16_t* out = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(out_addr);
-    volatile tt_l1_ptr uint32_t* lg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(logits);
+    // plain loads: the logits arrive before the semaphore or the read barrier, and a compiler barrier
+    // keeps the loads after those
+    const uint32_t* lg = reinterpret_cast<const uint32_t*>(logits);
 
 #ifdef IN_PROGRAM
     uint32_t loaded = 0;
     volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(IN_PROGRAM));
     noc_semaphore_wait(arrived, COLS);
     noc_semaphore_set(arrived, 0);
+    asm volatile("" ::: "memory");
 #else
     uint32_t loaded = 0xFFFFFFFFu;
 #endif
@@ -107,6 +130,7 @@ void kernel_main() {
                 noc_async_read(s_l.get_noc_addr(row_tile * COLS + c), logits + c * TB, TB);
             }
             noc_async_read_barrier();
+            asm volatile("" ::: "memory");
             loaded = row_tile;
         }
         // insertion into a descending list of the k best
@@ -116,7 +140,7 @@ void kernel_main() {
         int32_t floor = 0;  // key[K - 1] once the list is full
         // 16 logits of a face row at a time, in expert order
         for (uint32_t j0 = 0; j0 < RANKED; j0 += 16) {
-            volatile tt_l1_ptr uint32_t* src = lg + ((j0 >> 5) * TB + face_row(row, (j0 >> 4) & 1, 4)) / 4;
+            const uint32_t* src = lg + ((j0 >> 5) * TB + face_row(row, (j0 >> 4) & 1, 4)) / 4;
             const uint32_t end = RANKED - j0 < 16 ? RANKED - j0 : 16;
             for (uint32_t i = 0; i < end; ++i) {
                 const uint32_t b = src[i];
@@ -136,34 +160,38 @@ void kernel_main() {
                 floor = key[K - 1];
             }
         }
+        // the softmax of the k largest in fixed point: exp(l_s - l_0) = p_s * 2^-(30 + n_s)
         FU32 top;
         top.u = bits[0];
-        float p[K];
-        float sum = 0.0f;
+        uint32_t p[K], pn[K];
+        uint64_t sum = 0;  // Q30, at least 1 from s = 0
         for (uint32_t s = 0; s < K; ++s) {
             FU32 v;
             v.u = bits[s];
-            p[s] = exp_neg(top.f - v.f);
-            sum += p[s];
+            if (!exp_neg_parts(top.f - v.f, p[s], pn[s])) {
+                p[s] = pn[s] = 0;
+            }
+            sum += pn[s] < 32 ? p[s] >> pn[s] : 0;
         }
-        const float norm = 1.0f / sum;
+        const uint64_t recip = recip62(sum);
 #ifdef COMPACT
         // ascending expert order, by insertion
         for (uint32_t i = 1; i < K; ++i) {
-            const uint32_t e = id[i];
-            const float v = p[i];
+            const uint32_t e = id[i], v = p[i], m = pn[i];
             uint32_t q = i;
             for (; q > 0 && id[q - 1] > e; --q) {
                 id[q] = id[q - 1];
                 p[q] = p[q - 1];
+                pn[q] = pn[q - 1];
             }
             id[q] = e;
             p[q] = v;
+            pn[q] = m;
         }
         volatile tt_l1_ptr uint16_t* entry = out + (t & 31) * 2 * K_OUT;
         for (uint32_t s = 0; s < K; ++s) {
             entry[s] = id[s];
-            entry[K_OUT + s] = f32_to_bf16(p[s] * norm * bf16_to_f32(scale[id[s]]));
+            entry[K_OUT + s] = scaled_weight(p[s], pn[s], recip, scale[id[s]]);
         }
 #ifdef GATE
         entry[K] = RANKED;
@@ -178,7 +206,7 @@ void kernel_main() {
             out32[j] = 0;
         }
         for (uint32_t s = 0; s < K; ++s) {
-            out[id[s]] = f32_to_bf16(p[s] * norm * bf16_to_f32(scale[id[s]]));
+            out[id[s]] = scaled_weight(p[s], pn[s], recip, scale[id[s]]);
         }
 #ifdef GATE
         out[RANKED] = shared_gate(lg, row);
