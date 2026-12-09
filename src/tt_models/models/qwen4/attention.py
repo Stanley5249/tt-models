@@ -47,7 +47,8 @@ HIFI4 = ttnn.WormholeComputeKernelConfig(
 K_CHUNK = 64  # keys per SDPA chunk
 BLOCK = 64  # positions per paged cache block
 PREFILL_SPARSE_ROWS = 32  # the rows of a `select` program
-CHUNK_BYTES = 32 << 20  # the scores and mask of a sparse prefill chunk
+CHUNK_BYTES = 32 << 20  # the scores of a sparse prefill chunk
+MASK_BYTES = 64 << 20  # the mask of a sparse prefill SDPA
 GRID = 64  # prefill chunks start on this grid of positions: chunked SDPA's key chunk
 
 
@@ -592,7 +593,6 @@ class Attention:
         first, n = rows.first, rows.count
         dram = ttnn.DRAM_MEMORY_CONFIG
         cores = place.cores(place.grid.x * place.grid.y)
-        per_row = len(cores) // TILE
         blocks = key_blocks(-(-(first + n) // BLOCK))
         width = blocks * BLOCK
 
@@ -645,75 +645,39 @@ class Attention:
             )
             plain.append(t)
         last.deallocate(True)
-        # rows per chunk: its scores (fp32, every head), their sum and its mask stay under
+        # rows per score chunk: its scores (fp32, every head) and their sum stay under
         # CHUNK_BYTES; for long passes even at 32 rows, the scores of one head at a time
         heads = ops.idx_heads
-        one_head = (
-            heads + 1
-        ) * TILE * blocks * TILE * 4 + TILE * width * 2 > CHUNK_BYTES
-        per = (2 if one_head else heads + 1) * blocks * TILE * 4 + width * 2
+        one_head = (heads + 1) * TILE * blocks * TILE * 4 > CHUNK_BYTES
+        per = (2 if one_head else heads + 1) * blocks * TILE * 4
         assert T % TILE == 0
         assert n <= T
         R = max(TILE, min(T, CHUNK_BYTES // per // TILE * TILE))
+        # rows per SDPA: a mask under MASK_BYTES, and q chunks of 64 rows in whole rounds of the
+        # cores where it can (an SDPA of few rows leaves most cores idle)
+        cores = place.grid.x * place.grid.y
+        most = min(T, MASK_BYTES // (width * 2))
+        round_rows = 64 * max(1, cores // n_q)
+        A = max(
+            TILE,
+            most // round_rows * round_rows or most // 64 * 64 or most // TILE * TILE,
+        )
         config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=place.grid,
-            q_chunk_size=next(c for c in (128, 64, 32) if R % c == 0),
+            q_chunk_size=64 if A % 64 == 0 else TILE,
             k_chunk_size=next(c for c in (256, 128, 64) if width % c == 0),
             exp_approx_mode=False,
         )
-        seg = qsa.seg_ints(ops.topk)
         parts = []
         # chunks of all T rows, padding included: the shapes depend on T and the width only
-        for c in range(0, T, R):
-            r = min(R, T - c)
-            pos = ints([first + c + i if c + i < n else -1 for i in range(r)])
-            sums = None
-            for h0, h1 in (
-                [(h, h + 1) for h in range(heads)] if one_head else [(0, heads)]
-            ):
-                iq_c = ttnn.slice(iq, [0, h0, c, 0], [1, h1, c + r, ops.idx_dim])
-                scores = ttnn.matmul(
-                    iq_c,
-                    keys,
-                    transpose_b=True,
-                    dtype=ttnn.float32,
-                    activation="relu",
-                    compute_kernel_config=HIFI4,
-                    memory_config=dram,
+        for a in range(0, T, A):
+            mask = alloc([1, 1, min(A, T - a), width], ttnn.bfloat16)
+            end = min(T, a + A)
+            for c in range(a, end, R):
+                self._mask_rows(
+                    iq, keys, mask, c - a, c, min(R, end - c), rows, one_head
                 )
-                iq_c.deallocate(True)
-                if h1 - h0 > 1:
-                    part = ttnn.sum(scores, dim=1, keepdim=True, memory_config=dram)
-                    scores.deallocate(True)
-                    scores = part
-                if sums is None:
-                    sums = scores
-                else:
-                    total = ttnn.add(sums, scores, memory_config=dram)
-                    for t in (sums, scores):
-                        t.deallocate(True)
-                    sums = total
-            assert sums is not None
-            sel = alloc([r, per_row * seg], ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
-            for t in range(0, r, TILE):
-                qsa.select(
-                    mesh,
-                    cores[: per_row * TILE],
-                    sums,
-                    pos,
-                    sel,
-                    TILE,
-                    r,
-                    blocks,
-                    ops.topk,
-                    first_row=t,
-                )
-            sums.deallocate(True)
-            mask = alloc([1, 1, r, width], ttnn.bfloat16)
-            qsa.mask(cores, sel, pos, mask)
-            sel.deallocate(True)
-            pos.deallocate(True)
-            q_c = ttnn.slice(q, [0, 0, c, 0], [1, n_q, c + r, dim])
+            q_c = ttnn.slice(q, [0, 0, a, 0], [1, n_q, a + mask.shape[2], dim])
             attn = ttnn.transformer.scaled_dot_product_attention(
                 q_c,
                 plain[0],
@@ -737,6 +701,83 @@ class Attention:
         for t in parts:
             t.deallocate(True)
         return out
+
+    def _mask_rows(
+        self, iq, keys, mask, at: int, c: int, r: int, rows: PrefillRows, one_head: bool
+    ):
+        """Rows `at` .. `at` + r of mask: the selection mask of the pass's rows c .. c + r, from
+        the indexer queries iq [1, heads, T, 128] and keys [1, 1, blocks * 32, 128]; with
+        `one_head`, scored one head at a time."""
+        ops = self.ops
+        place = ops.place
+        mesh = place.mesh
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        cores = place.cores(place.grid.x * place.grid.y)
+        first, n = rows.first, rows.count
+        heads = ops.idx_heads
+        blocks = keys.shape[2] // TILE
+        pos = ttnn.from_torch(
+            torch.tensor(
+                [first + c + i if c + i < n else -1 for i in range(r)],
+                dtype=torch.int32,
+            ),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            memory_config=dram,
+        )
+        sums = None
+        for h0, h1 in [(h, h + 1) for h in range(heads)] if one_head else [(0, heads)]:
+            iq_c = ttnn.slice(iq, [0, h0, c, 0], [1, h1, c + r, ops.idx_dim])
+            scores = ttnn.matmul(
+                iq_c,
+                keys,
+                transpose_b=True,
+                dtype=ttnn.float32,
+                activation="relu",
+                compute_kernel_config=HIFI4,
+                memory_config=dram,
+            )
+            iq_c.deallocate(True)
+            if h1 - h0 > 1:
+                part = ttnn.sum(scores, dim=1, keepdim=True, memory_config=dram)
+                scores.deallocate(True)
+                scores = part
+            if sums is None:
+                sums = scores
+            else:
+                total = ttnn.add(sums, scores, memory_config=dram)
+                for t in (sums, scores):
+                    t.deallocate(True)
+                sums = total
+        assert sums is not None
+        seg = qsa.seg_ints(ops.topk)
+        sel = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([r, seg]),
+            ttnn.int32,
+            ttnn.ROW_MAJOR_LAYOUT,
+            mesh,
+            dram,
+        )
+        # a core per row: every core of the grid takes a row of each program
+        for t in range(0, r, len(cores)):
+            qsa.select(
+                mesh,
+                cores[: min(len(cores), r - t)],
+                sums,
+                pos,
+                sel,
+                min(len(cores), r - t),
+                r,
+                blocks,
+                ops.topk,
+                first_row=t,
+            )
+        sums.deallocate(True)
+        qsa.mask(cores, sel, pos, mask, first_row=at)
+        sel.deallocate(True)
+        pos.deallocate(True)
 
     def fill(self, x, kv, rows: PrefillRows):
         """Only write the K and V of the rows of x [1, 1, T, H] to the caches."""

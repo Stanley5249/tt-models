@@ -148,12 +148,18 @@ def select(
 MASK_TILES = 128  # key tiles of a `mask` item: 256 KB of L1
 
 
-def mask(cores, sel: ttnn.Tensor, pos: ttnn.Tensor, out: ttnn.Tensor):
-    """The additive mask out [1, 1, R, W * 32] bf16 of R query rows over the keys of a pass: 0 at
-    the tokens of each row's groups in `sel` (int32 [R, C * seg_ints], see `select`) and of its own
-    incomplete group up to its position in `pos` (int32 [R]), -inf elsewhere. Items of up to
-    MASK_TILES tiles of a tile row go to the cores in turn."""
-    rows, width = out.shape[-2], out.shape[-1] // TILE
+def mask(
+    cores, sel: ttnn.Tensor, pos: ttnn.Tensor, out: ttnn.Tensor, first_row: int = 0
+):
+    """The additive mask of R query rows over the keys of a pass, into rows `first_row` .. + R of
+    out [1, 1, *, W * 32] bf16: 0 at the tokens of each row's groups in `sel` (int32
+    [R, C * seg_ints], see `select`) and of its own incomplete group up to its position in `pos`
+    (int32 [R]), -inf elsewhere. Items of up to MASK_TILES tiles of a tile row go to the cores in
+    turn."""
+    rows, width = pos.shape[-1], out.shape[-1] // TILE
+    assert rows % TILE == 0
+    assert first_row % TILE == 0
+    assert first_row + rows <= out.shape[-2]
     segments = -(-width // MASK_TILES)
     split = -(-width // segments)
     items = [
@@ -173,7 +179,10 @@ def mask(cores, sel: ttnn.Tensor, pos: ttnn.Tensor, out: ttnn.Tensor):
         mine = items[i :: len(used)]
         args = [v for item in mine for v in item]
         rt[c] = (
-            addr + [width, pos_bytes, len(mine)] + args + [0] * (3 * most - len(args))
+            addr
+            + [width, pos_bytes, len(mine), first_row // TILE]
+            + args
+            + [0] * (3 * most - len(args))
         )
     up = lambda b: -(-b // 32) * 32  # noqa: E731
     stage = up(pos_bytes) + TILE * up(ints * 4) + split * 2048

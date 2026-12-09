@@ -8,7 +8,8 @@
 // A core builds items of tiles: tile row tr (rows 32 tr ..), columns [c0, c0 + n), in L1, then writes them. Four
 // aligned tokens are four values of one face row: 8 bytes.
 // compile-time args: [C, SEG] + accessors (sel, pos, mask)
-// runtime args: [sel, pos, mask, W, POS_BYTES, items, (tr, c0, n) per item]
+// runtime args: [sel, pos, mask, W, POS_BYTES, items, OUT_TR, (tr, c0, n) per item]; tile row tr of the rows
+// goes to tile row OUT_TR + tr of the mask
 #include "api/dataflow/dataflow_api.h"
 
 constexpr uint32_t C = get_compile_time_arg_val(0);
@@ -35,6 +36,7 @@ void kernel_main() {
     const uint32_t W = get_arg_val<uint32_t>(3);  // key tiles of the mask
     const uint32_t POS_BYTES = get_arg_val<uint32_t>(4);
     const uint32_t items = get_arg_val<uint32_t>(5);
+    const uint32_t OUT_TR = get_arg_val<uint32_t>(6);
     const auto sel = TensorAccessor(sel_args, sel_addr, SEL_BYTES);
     const auto pos = TensorAccessor(pos_args, pos_addr, POS_BYTES);
     const auto mask = TensorAccessor(mask_args, mask_addr, TILE_BYTES);
@@ -50,9 +52,9 @@ void kernel_main() {
     uint32_t loaded = 0xFFFFFFFFu;  // the tile row whose sel rows are in L1
 
     for (uint32_t it = 0; it < items; ++it) {
-        const uint32_t tr = get_arg_val<uint32_t>(6 + 3 * it);
-        const uint32_t c0 = get_arg_val<uint32_t>(7 + 3 * it);
-        const uint32_t n = get_arg_val<uint32_t>(8 + 3 * it);
+        const uint32_t tr = get_arg_val<uint32_t>(7 + 3 * it);
+        const uint32_t c0 = get_arg_val<uint32_t>(8 + 3 * it);
+        const uint32_t n = get_arg_val<uint32_t>(9 + 3 * it);
         if (tr != loaded) {
             for (uint32_t r = 0; r < 32; ++r) {
                 if (p[32 * tr + r] >= 0) {
@@ -102,7 +104,7 @@ void kernel_main() {
             }
         }
         for (uint32_t i = 0; i < n; ++i) {
-            noc_async_write(tiles + i * TILE_BYTES, mask.get_noc_addr(tr * W + c0 + i), TILE_BYTES);
+            noc_async_write(tiles + i * TILE_BYTES, mask.get_noc_addr((OUT_TR + tr) * W + c0 + i), TILE_BYTES);
         }
         noc_async_write_barrier();
     }
