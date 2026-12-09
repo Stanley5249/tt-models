@@ -1,6 +1,10 @@
-// Router matmul core: sends its logits tile to every top-k core.
+// Router matmul core: sends its logits tile to every top-k core. With CANDIDATES it also ranks the
+// tile's rows below TOP_HALF and sends each row's list to its top-k core (see router_rank.hpp).
 #include "api/dataflow/dataflow_api.h"
 #include "rows.hpp"
+#ifdef CANDIDATES
+#include "router_rank.hpp"
+#endif
 
 constexpr uint32_t CB_LOGIT = get_compile_time_arg_val(0);
 constexpr uint32_t CB_LOGITS = get_compile_time_arg_val(1);
@@ -17,6 +21,9 @@ void kernel_main() {
         const uint32_t x = get_arg_val<uint32_t>(2 + 2 * i), y = get_arg_val<uint32_t>(3 + 2 * i);
         noc_async_write(src, get_noc_addr(x, y, dst), F32_TILE);
     }
+#ifdef CANDIDATES
+    send_lists<TOP_K, TOP_COLS, TOP_RANKED>(src, get_write_ptr(CANDIDATES), col, 0, TOP_HALF, TOP_PER, 2);
+#endif
     noc_async_write_barrier();
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t x = get_arg_val<uint32_t>(2 + 2 * i), y = get_arg_val<uint32_t>(3 + 2 * i);

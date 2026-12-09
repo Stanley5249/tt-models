@@ -18,8 +18,9 @@ from tt_models.models.gemma4.ops.program import (
 )
 
 TILE = 32
-CB_X, CB_W, CB_LOGIT, CB_LOGITS, CB_SCRATCH = 25, 26, 27, 28, 29
+CB_X, CB_W, CB_LOGIT, CB_LOGITS, CB_SCRATCH, CB_LISTS = 25, 26, 27, 28, 29, 30
 SEM_LOGITS = 10
+SEM_X = 11  # `DecodeRouter` with `after`: the router input is ready
 PARTS = 4  # shards per column of the router weights
 
 
@@ -109,7 +110,13 @@ class DecodeRouter:
     x: the router input as `row_tiles`, weight: `router_shards`, cur_pos: int32 [T]
     positions; rows with a negative one route nowhere. `out` is the dense routing of `route`.
     ranked: only the first `ranked` experts compete; with `gate`, column `ranked` of the routing is
-    the sigmoid of its logit, the weight of an always-selected shared expert.
+    the sigmoid of its logit, the weight of an always-selected shared expert. cores: per chip, the
+    cores to run on instead of the idle ones. after: the router runs inside a program whose other
+    cores write x and then increment `SEM_X` of each matmul core (`signal_cores`) `after` times; the
+    matmul cores read their weights meanwhile. With `pushed` as well, those cores write x into CB_X
+    of the matmul cores themselves, which lies at the same address on every core. lists: the matmul
+    cores rank the logits of their column tile, and the top-k cores merge those lists instead of
+    ranking all experts (kernels/router_rank.hpp).
     """
 
     def __init__(
@@ -121,11 +128,19 @@ class DecodeRouter:
         top_k: int,
         ranked: int | None = None,
         gate: bool = False,
+        cores: list | None = None,
+        after: int | None = None,
+        pushed: bool = False,
+        lists: bool = False,
     ):
         self.x, self.weight, self.scale, self.cur_pos = x, weight, scale, cur_pos
         self.top_k = top_k
         self.ranked = ranked
         self.gate = gate
+        self.chip_cores = cores
+        self.after = after
+        self.pushed = pushed
+        self.lists = lists
         self.tokens = tile_rows(x)
         self.experts = scale.shape[3]
         self.cols = self.experts // TILE
@@ -142,7 +157,7 @@ class DecodeRouter:
 
     def cores(self, place, chip: int) -> tuple[list, list]:
         """The cores of the matmul and those that rank the experts of a token each."""
-        idle = place.idle[chip]
+        idle = place.idle[chip] if self.chip_cores is None else self.chip_cores[chip]
         spare = idle[self.cols :]
         per = -(-self.tokens // len(spare))
         return idle[: self.cols], spare[: -(-self.tokens // per)]
@@ -156,24 +171,53 @@ class DecodeRouter:
         mm, topk = self.cores(place, chip)
         k, rows = self.x.shape[2], self.tokens
         f32 = ttnn.float32
-        return [
+        x_cores = place.everywhere if self.pushed else core_set(mm)
+        out = [
             cb(CB_LOGITS, self.cols, f32, core_set(mm + topk), rows=rows),
-            cb(CB_X, k, ttnn.bfloat16, core_set(mm), rows=rows),
+            cb(CB_X, k, ttnn.bfloat16, x_cores, rows=rows),
             cb(CB_W, k, ttnn.bfloat16, core_set(mm)),
             cb(CB_LOGIT, 1, f32, core_set(mm), rows=rows),
             cb(CB_SCRATCH, 3, ttnn.bfloat16, core_set(topk), 2 * self.experts),
         ]
+        if self.lists:
+            # [token of a top-k core][column tile][list of 2 k words]; the matmul cores stage theirs
+            # by token of the step
+            size = self.tokens * self.cols * 8 * self.top_k
+            out.append(
+                cb(CB_LISTS, 1, ttnn.uint32, core_set(mm + topk), page_size=size)
+            )
+        return out
+
+    def signal_cores(self, place, chip: int) -> list:
+        """The cores whose `SEM_X` the writers of x increment."""
+        return self.cores(place, chip)[0]
 
     def semaphores(self, place) -> list:
+        sems = [SEM_LOGITS] + ([SEM_X] if self.after else [])
         return [
-            ttnn.SemaphoreDescriptor(
-                SEM_LOGITS, ttnn.CoreType.WORKER, place.everywhere, 0
-            )
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, place.everywhere, 0)
+            for i in sems
         ]
 
     def _topk_defines(self) -> list:
         out = [] if self.ranked is None else [("RANKED", str(self.ranked))]
         return out + ([("GATE", "1")] if self.gate else [])
+
+    def _list_defines(self, topk: list) -> list:
+        """The defines of the kernels that rank and merge lists, if `lists`."""
+        if not self.lists:
+            return []
+        values = {
+            "CANDIDATES": CB_LISTS,
+            "TOP_K": self.top_k,
+            "TOP_COLS": self.cols,
+            "TOP_RANKED": self.experts if self.ranked is None else self.ranked,
+            "TOP_PER": self.share(topk)[0][1],
+            "TOP_HALF": -(-self.tokens // 2),
+            "TOP_SEM": SEM_LOGITS,
+            "LOGIT_CB": CB_LOGIT,
+        }
+        return [(k, str(v)) for k, v in values.items()]
 
     def program(self, place, chip: int):
         """The router as a program of its own."""
@@ -190,6 +234,13 @@ class DecodeRouter:
         ranks = [v for c in map(place.noc, topk) for v in (c.x, c.y)]
         mm_set = core_set(mm)
         address = [t.buffer_address() for t in (self.x, self.weight)]
+        lists = self._list_defines(topk)
+        # the readers of the matmul cores send lists as well, to the top-k cores
+        reader_tail = [len(topk)] + ranks if self.lists else []
+        x_defines = []
+        if self.after:
+            x_defines = [("X_SEM", str(SEM_X)), ("X_COUNT", str(self.after))]
+            x_defines += [("X_PUSHED", "1")] if self.pushed else []
         topk_rt = {
             c: [
                 0,
@@ -207,8 +258,8 @@ class DecodeRouter:
                 mm_set,
                 ttnn.ReaderConfigDescriptor(),
                 [CB_X, CB_W, k, self.cols, PARTS, place.banks] + accessor_args(self.x),
-                {c: address + [i] for i, c in enumerate(mm)},
-                tile_h,
+                {c: address + [i] + reader_tail for i, c in enumerate(mm)},
+                tile_h + x_defines + lists,
             ),
             kernel(
                 "router_compute.cpp",
@@ -224,7 +275,7 @@ class DecodeRouter:
                 ttnn.WriterConfigDescriptor(),
                 [CB_LOGIT, CB_LOGITS, SEM_LOGITS],
                 {c: [i, len(topk)] + ranks for i, c in enumerate(mm)},
-                tile_h,
+                tile_h + lists,
             ),
             kernel(
                 "router_topk.cpp",
@@ -241,6 +292,9 @@ class DecodeRouter:
                 ]
                 + accessor_args(self.x, self.scale, self.out, self.cur_pos),
                 topk_rt,
-                tile_h + [("IN_PROGRAM", str(SEM_LOGITS))] + self._topk_defines(),
+                tile_h
+                + [("IN_PROGRAM", str(SEM_LOGITS))]
+                + self._topk_defines()
+                + lists,
             ),
         ]

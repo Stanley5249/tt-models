@@ -2,11 +2,14 @@
 // renormalized to sum 1 (the normalizer of the full softmax cancels), scales them by the
 // per-expert scale, and writes a dense bf16 row with zeros for the other experts, or with COMPACT the
 // k expert ids in ascending order (uint16) followed by their bf16 weights. With IN_PROGRAM the logits
-// of the single tile row come from the router matmul cores of the same program. With RANKED only the
+// of the single tile row come from the router matmul cores of the same program, and with CANDIDATES
+// so do the sorted lists of every column tile, which the core merges instead of ranking (see
+// router_rank.hpp). With RANKED only the
 // first RANKED logits compete, and with GATE column RANKED of the output is the sigmoid of its logit:
 // the weight of an always-selected shared expert, which COMPACT lists after the k others.
 #include "api/dataflow/dataflow_api.h"
 #include "exp_neg.hpp"
+#include "router_rank.hpp"
 #include "rows.hpp"
 
 constexpr uint32_t CB_LOGITS = get_compile_time_arg_val(0);
@@ -61,8 +64,12 @@ FORCE_INLINE uint16_t scaled_weight(uint32_t p, uint32_t n, uint64_t recip, uint
     return b | (scale & 0x8000u);
 }
 
-// monotone signed key of a float
-FORCE_INLINE int32_t fkey(uint32_t bits) { return (bits & 0x80000000u) ? int32_t(0x80000000u - bits) : int32_t(bits); }
+// A float logit in signed Q24, clamped to +-(2^31 - 1).
+FORCE_INLINE int32_t signed_q24(uint32_t bits) {
+    uint32_t q = q24_of(bits);
+    q = q > 0x7FFFFFFFu ? 0x7FFFFFFFu : q;
+    return (bits >> 31) ? -int32_t(q) : int32_t(q);
+}
 
 // The bf16 sigmoid of the shared expert's logit (column RANKED) of a token row: with e = exp(-|l|),
 // e / (1 + e) for l < 0, else 1 / (1 + e).
@@ -106,10 +113,20 @@ void kernel_main() {
     // keeps the loads after those
     const uint32_t* lg = reinterpret_cast<const uint32_t*>(logits);
 
+#ifndef COMPACT
+    // a dense row is zero but for the entries of its token, which the loop clears again
+    for (uint32_t j = 0; j < E / 2; ++j) {
+        out32[j] = 0;
+    }
+#endif
 #ifdef IN_PROGRAM
     uint32_t loaded = 0;
     volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(IN_PROGRAM));
+#ifdef CANDIDATES
+    noc_semaphore_wait(arrived, 2 * COLS);  // the writer and the reader of every matmul core
+#else
     noc_semaphore_wait(arrived, COLS);
+#endif
     noc_semaphore_set(arrived, 0);
     asm volatile("" ::: "memory");
 #else
@@ -133,9 +150,13 @@ void kernel_main() {
             asm volatile("" ::: "memory");
             loaded = row_tile;
         }
+        uint32_t id[K], bits[K];
+#ifdef CANDIDATES
+        merge_lists<K, (RANKED + 31) / 32>(
+            reinterpret_cast<const uint32_t*>(get_write_ptr(CANDIDATES) + (t - first) * COLS * 8 * K), id, bits);
+#else
         // insertion into a descending list of the k best
         int32_t key[K];
-        uint32_t id[K], bits[K];
         uint32_t n = 0;
         int32_t floor = 0;  // key[K - 1] once the list is full
         // 16 logits of a face row at a time, in expert order
@@ -160,15 +181,14 @@ void kernel_main() {
                 floor = key[K - 1];
             }
         }
-        // the softmax of the k largest in fixed point: exp(l_s - l_0) = p_s * 2^-(30 + n_s)
-        FU32 top;
-        top.u = bits[0];
+#endif
+        // the softmax of the k largest in fixed point: exp(l_s - l_0) = p_s * 2^-(30 + n_s), with
+        // l_0 - l_s from the logits in Q24
+        const int32_t top = signed_q24(bits[0]);
         uint32_t p[K], pn[K];
         uint64_t sum = 0;  // Q30, at least 1 from s = 0
         for (uint32_t s = 0; s < K; ++s) {
-            FU32 v;
-            v.u = bits[s];
-            if (!exp_neg_parts(top.f - v.f, p[s], pn[s])) {
+            if (!exp_neg_q24(uint32_t(top - signed_q24(bits[s])), p[s], pn[s])) {
                 p[s] = pn[s] = 0;
             }
             sum += pn[s] < 32 ? p[s] >> pn[s] : 0;
@@ -202,9 +222,6 @@ void kernel_main() {
         }
         noc_async_write(out_addr, s_o.get_noc_addr(t >> 5), OUT_BYTES);
 #else
-        for (uint32_t j = 0; j < E / 2; ++j) {
-            out32[j] = 0;
-        }
         for (uint32_t s = 0; s < K; ++s) {
             out[id[s]] = scaled_weight(p[s], pn[s], recip, scale[id[s]]);
         }
@@ -214,5 +231,13 @@ void kernel_main() {
         noc_async_write(out_addr, s_o.get_noc_addr(t), 2 * E);
 #endif
         noc_async_write_barrier();
+#ifndef COMPACT
+        for (uint32_t s = 0; s < K; ++s) {
+            out[id[s]] = 0;
+        }
+#ifdef GATE
+        out[RANKED] = 0;
+#endif
+#endif
     }
 }
