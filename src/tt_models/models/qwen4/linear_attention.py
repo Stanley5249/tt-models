@@ -96,6 +96,35 @@ class GdnPrefill:
             device=mesh,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
+        self.chunk_consts = chunk_constants(mesh)
+
+
+def chunk_constants(mesh, chunk: int = 32) -> dict[str, ttnn.Tensor]:
+    """The constant tiles of `chunk_gated_delta_rule`, which otherwise uploads them on every call,
+    and an upload cannot be part of a trace: eye, lower triangle and ones of the chunk, and the
+    three 16x16 quadrant masks of a tile (top-left, bottom-right, bottom-left)."""
+    q = torch.zeros(TILE, 3 * TILE)
+    half = TILE // 2
+    q[:half, :half] = 1.0
+    q[half:, TILE + half :] = 1.0
+    q[half:, 2 * TILE : 2 * TILE + half] = 1.0
+    tensors = {
+        "eye": torch.eye(chunk),
+        "tril": torch.tril(torch.ones(chunk, chunk)),
+        "ones": torch.ones(chunk, chunk),
+        "masks": q,
+    }
+    return {
+        name: ttnn.from_torch(
+            t.reshape(1, 1, *t.shape),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        for name, t in tensors.items()
+    }
 
 
 class LinearAttention:
@@ -285,6 +314,7 @@ class LinearAttention:
             chunk_size=32,
             num_key_heads=gdn.kh,
             scale=DIM**-0.5,
+            **pre.chunk_consts,
         )
         state.deallocate(True)
         pre.write_state(state2, cache.state)

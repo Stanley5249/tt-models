@@ -176,9 +176,11 @@ class PleBlock:
         out = ttnn.add(xs, ttnn.add(gated, ttnn.silu(conv)))
         return from_streams(from_lanes(out, lanes, T), S, H, rows)
 
-    def prefill(self, x, e, state, active: int) -> ttnn.Tensor:
-        """x: the residual [1, S, T, H] of T rows, of which the first `active` continue the sequence
-        after the state's history (rows 0..8, see `history`); e: their n-gram rows [1, 1, T, E].
+    def prefill(self, x, e, state, last: ttnn.Tensor) -> ttnn.Tensor:
+        """x: the residual [1, S, T, H] of T rows that continue the sequence after the state's
+        history (rows 0..8, see `history`); e: their n-gram rows [1, 1, T, E]; last: the
+        `history_selector` of the pass's active rows, a device input, so that a trace of the pass
+        serves any count.
 
         Returns the new residual, and leaves the history after the active rows in the state.
         """
@@ -221,15 +223,32 @@ class PleBlock:
             term = ttnn.multiply(window, tap)
             window.deallocate(True)
             conv = term if conv is None else ttnn.add(conv, term)
-        last = ttnn.slice(seq, [0, 0, active, 0], [1, S, active + HISTORY, H])
+        flat = ttnn.to_layout(ttnn.reshape(seq, [1, 1, S * (HISTORY + T), H]), tile)
         seq.deallocate(True)
-        last = ttnn.pad(last, [(0, 0), (0, 0), (0, 2 * TILE - HISTORY), (0, 0)], 0.0)
-        ttnn.copy(ttnn.to_layout(last, tile), state)
+        picked = ttnn.matmul(
+            last, flat, compute_kernel_config=HIFI3
+        )  # one 1 per row: exact
+        flat.deallocate(True)
+        picked = ttnn.reshape(picked, [1, S, TILE, H])
+        ttnn.copy(ttnn.pad(picked, [(0, 0), (0, 0), (0, TILE), (0, 0)], 0.0), state)
+        picked.deallocate(True)
         assert conv is not None
         out = ttnn.add(x, ttnn.add(gated, ttnn.silu(conv)))
         gated.deallocate(True)
         conv.deallocate(True)
         return out
+
+
+def history_selector(streams: int, rows: int, active: int) -> torch.Tensor:
+    """[1, 1, S * 32, K] 0/1 rows that pick, per stream, the history after the first `active` of
+    `rows` prefill rows from [history (9 rows); the rows] of every stream laid end to end, K = S * (9 +
+    rows) rows."""
+    seq = HISTORY + rows
+    m = torch.zeros(1, 1, streams * TILE, streams * seq)
+    for s in range(streams):
+        for i in range(HISTORY):
+            m[0, 0, s * TILE + i, s * seq + active + i] = 1.0
+    return m
 
 
 def to_lanes(t, lanes: int, rows: int) -> ttnn.Tensor:

@@ -67,7 +67,13 @@ from tt_models.models.qwen4.ops.hyper import (
 )
 from tt_models.models.qwen4.ops.qsa import GROUP, KEY_DIM
 from tt_models.models.qwen4.ple import HostPLE
-from tt_models.models.qwen4.ple_block import PARKED, PleBlock, from_streams, to_streams
+from tt_models.models.qwen4.ple_block import (
+    PARKED,
+    PleBlock,
+    from_streams,
+    history_selector,
+    to_streams,
+)
 from tt_models.models.qwen4.sampling import Sampling
 
 GREEDY = Sampling(0.0, 0, 1.0, 0)
@@ -176,16 +182,33 @@ class Snapshot:
 
 
 @dataclass
-class Prefill:
-    """The device inputs of a prefill pass of T rows, the tokens from a position on."""
+class Pass:
+    """The persistent device tensors of a prefill pass of T rows: the inputs that the host writes
+    (`write_pass`) and the hand-offs between its traced segments and the attention blocks between
+    them (see `Qwen4TT.prefill_pass`). Traces bake in addresses, so nothing here is reallocated."""
 
-    active: int  # rows that hold tokens; the others pad T to a bucket
+    rows: int  # T
+    emb: ttnn.Tensor  # [1, 1, T, H] ROW_MAJOR: the rows' token embeddings
+    after: (
+        ttnn.Tensor
+    )  # [1, 1, T, H] ROW_MAJOR: the embeddings of the token after each row
     mask: ttnn.Tensor  # [1, 1, T, 1]: 1 on the active rows
     tail: (
         ttnn.Tensor
     )  # [1, 1, 32, T]: row i < 3 picks the i-th of the last three active rows
     ple: ttnn.Tensor  # [1, 1, T, E] n-gram rows
-    rows: PrefillRows
+    ple_last: ttnn.Tensor  # the PLE `history_selector` of the active rows
+    cos: ttnn.Tensor  # [1, 1, T, dim] the rows' RoPE tables
+    sin: ttnn.Tensor
+    x: ttnn.Tensor  # [1, S, T, H]: the residual at a segment's end
+    w: ttnn.Tensor | None  # [1, S, T, 1]: the injection weights of the attention output
+    mixed: ttnn.Tensor  # [1, 1, T, H]: the attention block's input, then its output
+    traces: list = field(
+        default_factory=list
+    )  # a trace id per segment, see `capture_passes`
+    written: dict = field(
+        default_factory=dict
+    )  # host values of inputs, see `_write_pass`
 
 
 def _lock(t: torch.Tensor):
@@ -201,6 +224,32 @@ def _free(*tensors):
     for t in tensors:
         if t is not None:
             t.deallocate(True)
+
+
+def _pass_tensors(layer: "DecoderLayer", state: list) -> list[ttnn.Tensor]:
+    """The tensors of a lane's layer state that a prefill pass reads and writes in its traced
+    segments: a GDN layer's convolution history and recurrent state, and the PLE history."""
+    out = []
+    if layer.linear_attn is not None:
+        out += [state[0].hist, state[0].state]
+    if layer.ple is not None:
+        out.append(state[-1])
+    return out
+
+
+def _pass_state(layer: "DecoderLayer", state: list) -> list:
+    """A layer state for the traced segments of prefill passes: copies of `_pass_tensors`, in
+    the structure of `DecoderLayer.new_state`. The GDN fields that a pass does not touch stay the
+    lane's; an attention layer's raw-key ring stays None, since its block runs outside them."""
+    out: list = []
+    if layer.linear_attn is not None:
+        g = state[0]
+        out.append(replace(g, hist=ttnn.clone(g.hist), state=ttnn.clone(g.state)))
+    else:
+        out.append(None)
+    if layer.ple is not None:
+        out.append(ttnn.clone(state[-1]))
+    return out
 
 
 class DecoderLayer:
@@ -309,30 +358,40 @@ class DecoderLayer:
         mixed.deallocate(True)
         return x3, y, w2
 
-    def prefill(self, x, y, w, batch: Prefill, state, kv):
-        """`decode` of a prefill pass of one lane: x [1, S, T, H], y [1, 1, T, H], w [1, S, T, 1]."""
+    def prefill_mix(self, x, y, w, batch: "Pass", state):
+        """The first half of `prefill`: the PLE block if any and the mix into the block input.
+        Returns (mixed, the residual, the block output's injection weights); frees the inputs."""
         hyper = self.ops.hyper
         if self.ple is not None:
             if y is not None:  # inject y first: the PLE gates on the whole residual
                 mixed, x, _ = hyper.prefill(x, self.attn_hyper, y, w)
                 _free(mixed, y, w)
                 y = w = None
-            x2 = self.ple.prefill(x, batch.ple, state[-1], batch.active)
+            x2 = self.ple.prefill(x, batch.ple, state[-1], batch.ple_last)
             x.deallocate(True)
             x = x2
         mixed, x2, w1 = hyper.prefill(x, self.attn_hyper, y, w)
         _free(y, w)
-        if self.linear_attn is not None:
-            out = self.linear_attn.prefill(mixed, state[0], batch.mask, batch.tail)
-        else:
-            assert self.self_attn is not None
-            out = self.self_attn.prefill(mixed, kv, batch.rows, state[0])
-        mixed.deallocate(True)
-        mixed, x3, w2 = hyper.prefill(x2, self.mlp_hyper, out, w1)
+        return mixed, x2, w1
+
+    def prefill_moe(self, x2, out, w1):
+        """The second half of `prefill`: inject the block output `out` and run the MoE block.
+        Returns the next (x, y, w); frees the inputs."""
+        mixed, x3, w2 = self.ops.hyper.prefill(x2, self.mlp_hyper, out, w1)
         _free(out, w1)
         y = self.moe.prefill(mixed)
         mixed.deallocate(True)
         return x3, y, w2
+
+    def prefill(self, x, y, w, batch: "Pass", state):
+        """`decode` of a prefill pass of a GDN layer: x [1, S, T, H], y [1, 1, T, H],
+        w [1, S, T, 1]. Attention layers run their block between `prefill_mix` and
+        `prefill_moe` outside the pass's traces."""
+        assert self.linear_attn is not None
+        mixed, x2, w1 = self.prefill_mix(x, y, w, batch, state)
+        out = self.linear_attn.prefill(mixed, state[0], batch.mask, batch.tail)
+        mixed.deallocate(True)
+        return self.prefill_moe(x2, out, w1)
 
 
 class Ops:
@@ -457,10 +516,11 @@ class Drafter:
         hs.deallocate(True)
         return mixed
 
-    def prefill(self, streams, embed, batch: Prefill, kv, lane: int):
-        """Write the KV cache of the rows of a prefill pass: streams, the target's residual
-        [1, S, T, H] after the final mix; embed [1, 1, T, H], the embeddings of the next tokens.
-        The drafts of these rows are not needed, so the layer stops at its attention's K and V."""
+    def prefill_mix(self, streams, embed) -> ttnn.Tensor:
+        """The block input of the drafter's layer for the rows of a prefill pass: streams, the
+        target's residual [1, S, T, H] after the final mix; embed [1, 1, T, H], the embeddings of
+        the next tokens. The drafts of these rows are not needed, so the layer stops at its
+        attention's K and V (`Attention.fill`). Frees `streams`."""
         S, H = self.streams, self.hidden
         sq = ttnn.sum(ttnn.multiply(streams, streams), dim=-1, keepdim=True)
         inv = ttnn.rsqrt(
@@ -469,18 +529,16 @@ class Drafter:
             )
         )
         hn = ttnn.multiply(ttnn.multiply(streams, inv), self.g_hidden)
+        streams.deallocate(True)
         branch = streams_linear(hn, self.fc_hidden)
         hn.deallocate(True)
         en = ttnn.multiply(ttnn.rms_norm(embed, epsilon=self.eps), self.g_embedding)
         emb = ttnn.matmul(en, self.fc_embedding, compute_kernel_config=HIFI3)
         x = ttnn.add(branch, emb)
         _free(branch, emb, en)
-        layer = self.layer
-        mixed, _, w = self.ops.hyper.prefill(x, layer.attn_hyper)
+        mixed, _, w = self.ops.hyper.prefill(x, self.layer.attn_hyper)
         _free(x, w)
-        assert layer.self_attn is not None
-        layer.self_attn.fill(mixed, kv, batch.rows, self.rings[lane])
-        mixed.deallocate(True)
+        return mixed
 
 
 class Qwen4TT:
@@ -592,6 +650,13 @@ class Qwen4TT:
                 lane.table = list(range(first, first + self.seq_blocks))
         elif kv_blocks:
             self.allocate_kv(kv_blocks)
+        self.attention_at = [
+            i for i, layer in enumerate(self.layers) if layer.self_attn is not None
+        ]
+        self.passes: dict[int, Pass] = {}  # by rows, see `allocate_passes`
+        self.pass_tables: tuple = ()
+        self.pass_state: list[list[ttnn.Tensor]] = []
+        self.allocate_passes()
         self.write_logits = False
         self.sparse = False  # the graphs of the last `run`, see `variants`
         self.pending = None  # the logits buffer of the last step and its lanes' rows
@@ -935,96 +1000,241 @@ class Qwen4TT:
         s.keep = s.last_rows = 0
         s.ple_where = TILE
 
-    def prefill_pass(
-        self, rows: list[int], after: list[int] | None = None, lane: int = 0
-    ):
-        """Commit `rows`, the tokens of a lane from its position on, in one pass of TTNN ops on
-        [*, T, *] rows; needs `keep` 0 (see `rewind`). With `after`, the token after each row, the
-        drafter's KV cache covers the rows too."""
-        s = self.lanes[lane]
-        assert s.keep == 0
-        first, n = s.position, len(rows)
-        T = next((t for t in PREFILL_ROWS if t >= n), -(-n // TILE) * TILE)
-        assert first + T <= self.max_seq_len + MARGIN - GRID
-        S, H = self.streams, self.hidden
-        tile = ttnn.TILE_LAYOUT
+    def allocate_passes(self):
+        """The persistent tensors of the prefill passes (`Pass`, one per size of PREFILL_ROWS),
+        the attention blocks' page tables, and the passes' own copy of the GDN and PLE states,
+        which `prefill_pass` fills from the lane it runs and copies back."""
+        if self.passes:
+            return
+        S, H, E = self.streams, self.hidden, self.cfg.ple_embed_dim or 0
+        dim = self.cfg.head_dim
+        rm = ttnn.ROW_MAJOR_LAYOUT
 
-        def put(t, dtype=ttnn.bfloat16, layout=tile):
-            return self._replicated(t, layout, dtype)
+        def zeros(shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
+            return self._replicated(torch.zeros(shape), layout, dtype)
 
-        def embeddings(tokens: list[int]) -> torch.Tensor:
-            out = torch.zeros(1, 1, T, H, dtype=torch.bfloat16)
-            out[0, 0, : len(tokens)] = torch.from_numpy(
-                self.embedding_rows[tokens]
-            ).view(torch.bfloat16)
-            return out
-
-        x = put(embeddings(rows).expand(1, S, T, H).contiguous())
-        e = torch.zeros(1, 1, T, self.cfg.ple_embed_dim or 0)
-        e[0, 0, :n] = self.ple_rows(rows, lane=lane)
-        mask = torch.zeros(1, 1, T, 1)
-        mask[0, 0, :n] = 1.0
-        attention = self._prefill_rows(lane, first, n, T)
-        tail = torch.zeros(1, 1, TILE, T)
-        for i in range(3):
-            tail[0, 0, i, n - 3 + i] = 1.0
-        batch = Prefill(n, put(mask), put(tail), put(e), attention)
-        self.place.split_grid(False)
-        y = w = None
-        for layer, state, kv in zip(
-            self.layers, self.states[lane], self.kv, strict=True
-        ):
-            x, y, w = layer.prefill(x, y, w, batch, state, kv)
-        if after is not None and self.drafter is not None:
-            assert len(after) == n
-            yw = ttnn.multiply(y, w)
-            streams = ttnn.add(x, yw)
-            yw.deallocate(True)
-            embed = put(embeddings(after))
-            self.drafter.prefill(streams, embed, batch, self.draft_kv, lane)
-            _free(streams, embed)
-        _free(x, y, w)
-        s.tokens += rows
-
-    def _prefill_rows(self, lane: int, first: int, n: int, size: int) -> PrefillRows:
-        """The attention inputs of a pass of n rows from `first` in `size` rows."""
-
-        def put(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
-            return self._replicated(t, layout, dtype)
-
-        def ints(values):
-            return put(
-                torch.tensor([values], dtype=torch.int32),
-                ttnn.int32,
-                ttnn.ROW_MAJOR_LAYOUT,
+        for T in PREFILL_ROWS:
+            mixed = zeros((1, 1, T, H))
+            self.passes[T] = Pass(
+                rows=T,
+                emb=zeros((1, 1, T, H), layout=rm),
+                after=zeros((1, 1, T, H), layout=rm),
+                mask=zeros((1, 1, T, 1)),
+                tail=zeros((1, 1, TILE, T)),
+                ple=zeros((1, 1, T, E)),
+                ple_last=zeros(tuple(history_selector(S, T, 0).shape)),
+                cos=zeros((1, 1, T, dim)),
+                sin=zeros((1, 1, T, dim)),
+                x=zeros((1, S, T, H)),
+                w=zeros((1, S, T, 1)),
+                mixed=mixed,
             )
+        ints = ttnn.int32
+        self.pass_tables = (
+            zeros((1, self.table_width), ints, rm),
+            zeros((1, self.table_width), ints, rm),
+            zeros((1,), ints, rm),
+        )
+        self.pass_state = [
+            _pass_state(layer, state)
+            for layer, state in zip(self.layers, self.states[0], strict=True)
+        ]
 
+    def _pass_rows(self, buf: Pass, lane: int, first: int, n: int) -> PrefillRows:
+        """Write the attention inputs of a pass of n rows from `first` in buf's T rows."""
+        T, dim = buf.rows, self.cfg.head_dim
         lead = first % GRID
         block = (first - lead) // self.block_size
-        dim = self.cfg.head_dim
-        cos, sin = (
-            put(t.reshape(1, 1, size, dim))
-            for t in rope_rows(self.cfg, torch.arange(first, first + size), dim)
-        )
+        if dim not in self.rope_tables:
+            self.rope_rows([0])
+        for t, table in zip((buf.cos, buf.sin), self.rope_tables[dim], strict=True):
+            rows = table[first : first + T].reshape(1, 1, T, dim)
+            self._write(t, rows, layout=ttnn.TILE_LAYOUT)
         table = self._table(lane)
-        fill = table[block:]
-        fill += [TRASH] * (-len(fill) % 8)
+        fill = table[block:] + [TRASH] * block
+        page_table, fill_table, start = self.pass_tables
+        self._ints(page_table, table)
+        self._ints(fill_table, fill)
+        self._ints(start, [first - lead])
         return PrefillRows(
             first=first,
             lead=lead,
-            cos=cos,
-            sin=sin,
-            page_table=ints(table),
-            fill_table=ints(fill),
-            start=put(
-                torch.tensor([first - lead], dtype=torch.int32),
-                ttnn.int32,
-                ttnn.ROW_MAJOR_LAYOUT,
-            ),
+            cos=buf.cos,
+            sin=buf.sin,
+            page_table=page_table,
+            fill_table=fill_table,
+            start=start,
             block=table[block],
             count=n,
             blocks=table,
         )
+
+    def _write_pass(
+        self, buf: Pass, lane: int, rows: list[int], after: list[int] | None
+    ) -> PrefillRows:
+        """Write the inputs of a pass of `rows`, the tokens of a lane from its position on, and
+        with `after` the token after each row for the drafter. Inputs that hold their values
+        already are not written again."""
+        T, n, H = buf.rows, len(rows), self.hidden
+        S = self.streams
+
+        def embeddings(name: str, tokens: list[int]):
+            out = self._buffer(name, (1, 1, T, H))
+            out[0, 0, :n] = torch.from_numpy(self.embedding_rows[tokens]).view(
+                torch.bfloat16
+            )
+            out[0, 0, n:] = 0
+            return out
+
+        self._write(buf.emb, embeddings("pass_emb", rows))
+        if after is not None:
+            self._write(buf.after, embeddings("pass_after", after))
+        e = self._buffer("pass_ple", (1, 1, T, self.cfg.ple_embed_dim or 0))
+        e[0, 0, :n] = self.ple_rows(rows, lane=lane)
+        e[0, 0, n:] = 0
+        self._write(buf.ple, e, layout=ttnn.TILE_LAYOUT)
+        if buf.written.get("active") != n:
+            mask = torch.zeros(1, 1, T, 1)
+            mask[0, 0, :n] = 1.0
+            tail = torch.zeros(1, 1, TILE, T)
+            for i in range(3):
+                tail[0, 0, i, n - 3 + i] = 1.0
+            tile = ttnn.TILE_LAYOUT
+            self._write(buf.mask, mask, layout=tile)
+            self._write(buf.tail, tail, layout=tile)
+            self._write(buf.ple_last, history_selector(S, T, n), layout=tile)
+            buf.written["active"] = n
+        return self._pass_rows(buf, lane, self.lanes[lane].position, n)
+
+    def _segment(self, k: int, buf: Pass, drafts: bool):
+        """Segment k of a prefill pass, which a trace can hold: the layers from the MoE half of
+        attention layer k - 1 (or from the embeddings) to the mix into attention layer k, whose
+        input it leaves in buf.mixed and residual in buf.x and buf.w; the last one ends with the
+        drafter's block input in buf.mixed if `drafts`. Reads and writes only buf's tensors and the
+        pass state."""
+        layers, attention = self.layers, self.attention_at
+        if k == 0:
+            emb = ttnn.to_layout(buf.emb, ttnn.TILE_LAYOUT)
+            x = ttnn.concat([emb] * self.streams, dim=1)
+            emb.deallocate(True)
+            y = w = None
+            start = 0
+        else:
+            a = attention[k - 1]
+            w1 = None if buf.w is None else ttnn.clone(buf.w)
+            x, y, w = layers[a].prefill_moe(
+                ttnn.clone(buf.x), ttnn.clone(buf.mixed), w1
+            )
+            start = a + 1
+        end = attention[k] if k < len(attention) else len(layers)
+        for i in range(start, end):
+            x, y, w = layers[i].prefill(x, y, w, buf, self.pass_state[i])
+        if k < len(attention):
+            mixed, x2, w1 = layers[end].prefill_mix(x, y, w, buf, self.pass_state[end])
+            ttnn.copy(mixed, buf.mixed)
+            ttnn.copy(x2, buf.x)
+            if w1 is not None:
+                assert buf.w is not None
+                ttnn.copy(w1, buf.w)
+            _free(mixed, x2, w1)
+            return
+        if drafts:
+            assert self.drafter is not None
+            yw = ttnn.multiply(y, w)
+            streams = ttnn.add(x, yw)
+            yw.deallocate(True)
+            embed = ttnn.to_layout(buf.after, ttnn.TILE_LAYOUT)
+            mixed = self.drafter.prefill_mix(streams, embed)
+            embed.deallocate(True)
+            ttnn.copy(mixed, buf.mixed)
+            mixed.deallocate(True)
+        _free(x, y, w)
+
+    def _attend(self, k: int, buf: Pass, rows: PrefillRows, lane: int):
+        """The attention block of attention layer k of a pass, outside the traces: its input and
+        output are buf.mixed."""
+        i = self.attention_at[k]
+        attention = self.layers[i].self_attn
+        assert attention is not None
+        out = attention.prefill(buf.mixed, self.kv[i], rows, self.states[lane][i][0])
+        ttnn.copy(out, buf.mixed)
+        out.deallocate(True)
+
+    def _copy_state(self, src: list, dst: list):
+        for a, b in zip(src, dst, strict=True):
+            for t, u in zip(a, b, strict=True):
+                ttnn.copy(t, u)
+
+    def prefill_pass(
+        self, rows: list[int], after: list[int] | None = None, lane: int = 0
+    ):
+        """Commit `rows`, the tokens of a lane from its position on, in one pass of T rows; needs
+        `keep` 0 (see `rewind`). With `after`, the token after each row, the drafter's KV cache
+        covers the rows too.
+
+        The pass runs its segments (`_segment`) as traces once `capture_passes` captured them,
+        and the attention blocks between them, whose shapes depend on the position, as ops. The
+        segments run on the pass state, which holds a copy of the lane's GDN and PLE states."""
+        s = self.lanes[lane]
+        assert s.keep == 0
+        first, n = s.position, len(rows)
+        T = next(t for t in PREFILL_ROWS if t >= n)
+        assert first + T <= self.max_seq_len + MARGIN - GRID
+        buf = self.passes[T]
+        drafts = after is not None and self.drafter is not None
+        if drafts:
+            assert after is not None
+            assert len(after) == n
+        attention = self._write_pass(buf, lane, rows, after if drafts else None)
+        mine = [
+            _pass_tensors(*ls)
+            for ls in zip(self.layers, self.states[lane], strict=True)
+        ]
+        ours = [
+            _pass_tensors(*ls) for ls in zip(self.layers, self.pass_state, strict=True)
+        ]
+        self._copy_state(mine, ours)
+        self.place.split_grid(False)
+        traced = bool(buf.traces) and drafts == (self.drafter is not None)
+        for k in range(len(self.attention_at) + 1):
+            if traced:
+                ttnn.execute_trace(self.mesh, buf.traces[k], cq_id=0, blocking=False)
+            else:
+                self._segment(k, buf, drafts)
+            if k < len(self.attention_at):
+                self._attend(k, buf, attention, lane)
+        if drafts:
+            assert self.drafter is not None
+            fill = self.drafter.layer.self_attn
+            assert fill is not None
+            fill.fill(buf.mixed, self.draft_kv, attention, self.drafter.rings[lane])
+        self._copy_state(ours, mine)
+        s.tokens += rows
+
+    def capture_passes(self):
+        """Capture the segments of a pass of every size as traces, each after a run of the pass
+        that compiles its programs. A pass's traces write intermediates wherever the allocator put
+        them at the capture, so the capture comes after every other persistent tensor."""
+        drafts = self.drafter is not None
+        for T, buf in self.passes.items():
+            if self.max_seq_len < T:
+                continue
+            self.reset(0)
+            rows = [0] * T
+            self.prefill_pass(rows, rows if drafts else None)
+            self.reset(0)
+            attention = self._write_pass(buf, 0, rows, rows if drafts else None)
+            traces = []
+            for k in range(len(self.attention_at) + 1):
+                trace = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                self._segment(k, buf, drafts)
+                ttnn.end_trace_capture(self.mesh, trace, cq_id=0)
+                traces.append(trace)
+                if k < len(self.attention_at):
+                    self._attend(k, buf, attention, 0)
+            buf.traces = traces
+        self.reset(0)
+        ttnn.synchronize_device(self.mesh)
 
     def _layers(self, first: int, end: int, step: Step, x, y=None, w=None):
         lanes = self.states[: step.lanes]
@@ -1234,25 +1444,21 @@ class Qwen4TT:
     def _compile_sparse_prefill(self):
         """Run one attention layer's sparse prefill at every pass size: the other layers share its
         programs. It writes junk K and V to lane 0's blocks, which a reset drops."""
-        i, attention = next(
-            (i, layer.self_attn)
-            for i, layer in enumerate(self.layers)
-            if layer.self_attn is not None
-        )
+        i = self.attention_at[0]
+        attention = self.layers[i].self_attn
+        assert attention is not None
         for rows in PREFILL_ROWS:
             first = DENSE_TOKENS + 1 - rows // 2
             if first + rows > self.max_seq_len + MARGIN - GRID:
                 continue
-            x = self._replicated(
-                torch.zeros(1, 1, rows, self.hidden), ttnn.TILE_LAYOUT, ttnn.bfloat16
-            )
+            buf = self.passes[rows]
             out = attention.prefill(
-                x,
+                buf.mixed,
                 self.kv[i],
-                self._prefill_rows(0, first, rows, rows),
+                self._pass_rows(buf, 0, first, rows),
                 self.states[0][i][0],
             )
-            _free(out, x)
+            out.deallocate(True)
         self.reset(0)
 
     def _draft_steps(self, configs, depth: int) -> dict:
