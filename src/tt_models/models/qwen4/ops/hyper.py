@@ -29,6 +29,7 @@ from tt_models.models.gemma4.ops.program import (
 )
 from tt_models.models.gemma4.ops.router import CB_X as ROUTER_X
 from tt_models.models.gemma4.ops.router import SEM_X, DecodeRouter
+from tt_models.models.qwen4.ops.mix_prefill import mix_gate, mix_norm, selector
 from tt_models.models.qwen4.ops.pages import PageGather
 
 KERNELS = Path(__file__).with_name("kernels")
@@ -120,7 +121,7 @@ def hyper_pages(
     streams: int, h_t: int, low_t: int, combine: bool, workers: int = WORKERS
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The tiles of the plain prefill weights in the blocks of `pack_hyper`, as pages of the blocks
-    tensor: Wd (with the injection column tile) as [1, S, H, L (+ 32)] and Wu as [1, S, L, H]."""
+    tensor: Wd (with the injection column tile) as [S * H, L (+ 32)] and Wu as [L, S * H]."""
     ncol = h_t // workers
     k_t = streams * ncol
     wd_slots = -(-k_t // SLOT_ROWS)
@@ -140,8 +141,8 @@ def hyper_pages(
             down += range(at, at + low_t)
             if combine:
                 down.append(base + (wd_slots - 1) * SLOT + inject_at + k)
-    for s in range(streams):
-        for low in range(low_t):
+    for low in range(low_t):
+        for s in range(streams):
             for h in range(h_t):
                 base, k = owner(s, h)
                 up.append(
@@ -243,9 +244,10 @@ class HyperMix:
             down, up = hyper_pages(S, self.h_t, self.low_t, combine, workers)
             width = L + (TILE if combine else 0)
             self.gathers[combine] = (
-                PageGather(place.mesh, down, shape=[1, S, H, width]),
-                PageGather(place.mesh, up, shape=[1, S, L, H]),
+                PageGather(place.mesh, down, shape=[1, 1, S * H, width]),
+                PageGather(place.mesh, up, shape=[1, 1, L, S * H]),
             )
+        self.row_sum = selector(place.mesh)  # mix_norm's row-sum tile
 
     def block_tiles(self) -> int:
         slots = -(-self.k_t // SLOT_ROWS) + -(-self.low_t // SLOT_ROWS)
@@ -361,7 +363,8 @@ class HyperMix:
         return (mixed, (x if x_out is None else x_out), w_out), r
 
     def plain(self, weights: HyperWeights) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """Plain copies of a mix's blocks for prefill: Wd [1, S, H, L (+ 32)] and Wu [1, S, L, H]."""
+        """Plain copies of a mix's blocks for prefill: Wd [1, 1, S * H, L (+ 32)] and
+        Wu [1, 1, L, S * H]."""
         down, up = self.gathers[weights.combine]
         return down(weights.blocks), up(weights.blocks)
 
@@ -374,41 +377,31 @@ class HyperMix:
         """
         S, L = self.streams, self.low_t * TILE
         T = x.shape[2]
-        if y is not None:
-            yw = ttnn.multiply(y, w)
-            x2 = ttnn.add(x, yw)
-            yw.deallocate(True)
-            x.deallocate(True)
-            x = x2
-        down, up = self.plain(weights)
         gamma = ttnn.to_layout(weights.norm, ttnn.TILE_LAYOUT)
-        normed = ttnn.rms_norm(x, epsilon=self.eps, compute_kernel_config=HIFI3)
-        xn = ttnn.multiply(
-            normed, gamma
-        )  # the decode kernel's inputs: gamma / S applied
-        normed.deallocate(True)
+        injection = () if y is None else (y, w)
+        xn, residual = mix_norm(x, gamma, self.row_sum, self.eps, *injection)
+        gamma.deallocate(True)
+        if y is not None:
+            x.deallocate(True)
+        down, up = self.plain(weights)
         d = ttnn.matmul(xn, down, compute_kernel_config=HIFI3, dtype=ttnn.float32)
         down.deallocate(True)
-        d = ttnn.sum(d, dim=1, keepdim=True)
         low = ttnn.silu(ttnn.slice(d, [0, 0, 0, 0], [1, 1, T, L]))
-        low = ttnn.repeat(ttnn.typecast(low, ttnn.bfloat16), ttnn.Shape([1, S, 1, 1]))
-        u = ttnn.matmul(low, up, compute_kernel_config=HIFI3)
-        up.deallocate(True)
+        low16 = ttnn.typecast(low, ttnn.bfloat16)
         low.deallocate(True)
-        gates = ttnn.sigmoid(u)
+        u = ttnn.matmul(low16, up, compute_kernel_config=HIFI3)
+        up.deallocate(True)
+        low16.deallocate(True)
+        mixed = mix_gate(u, xn, S)
         u.deallocate(True)
-        prod = ttnn.multiply(gates, xn)
-        gates.deallocate(True)
         xn.deallocate(True)
-        mixed = ttnn.sum(prod, dim=1, keepdim=True)
-        prod.deallocate(True)
         w_out = None
         if weights.combine:
             wi = ttnn.slice(d, [0, 0, 0, L], [1, 1, T, L + S])
             wi = ttnn.multiply(ttnn.sigmoid(wi), 2.0)
             w_out = ttnn.typecast(ttnn.permute(wi, [0, 3, 2, 1]), ttnn.bfloat16)
         d.deallocate(True)
-        return mixed, x, w_out
+        return mixed, residual, w_out
 
     def _program(
         self, chip, rows, x, weights, y, w_in, x_out, mixed, w_out, fetch, router
