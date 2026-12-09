@@ -571,3 +571,44 @@ def copy_pages(place: Placement, src: ttnn.Tensor, dst: ttnn.Tensor):
         )
 
     place.run([src, dst], build)
+
+
+def pick_rows(
+    place: Placement, src: ttnn.Tensor, index: ttnn.Tensor, lanes: int
+) -> ttnn.Tensor:
+    """Row b of a new `row_tiles` tensor of `lanes` rows takes row index[b] of the `row_tiles` src,
+    on the hub of each chip (see pick_rows.cpp). index: uint32 [1, 1, 1, 32]. The output lies where
+    src does: in the hub's L1 when src is sharded there."""
+    pages, rows = src.shape[2], src.shape[3] // TILE
+    if src.memory_config().is_sharded():
+        dst = place.row_tiles(pages, lanes)
+    else:
+        dst = row_tiles(place.mesh, pages, lanes)
+    ct = [rows, lanes] + accessor_args(src, dst, index)
+
+    def build(_chip, _workers, hub):
+        where = core_set([hub])
+        rt = {
+            hub: [
+                src.buffer_address(),
+                dst.buffer_address(),
+                index.buffer_address(),
+                pages,
+            ]
+        }
+        return ttnn.ProgramDescriptor(
+            kernels=[
+                kernel(
+                    str(KERNELS / "pick_rows.cpp"),
+                    where,
+                    ttnn.ReaderConfigDescriptor(),
+                    ct,
+                    rt,
+                )
+            ],
+            semaphores=[],
+            cbs=[cb(0, 1, ttnn.uint32, where, page_size=128 + 16 * 64 * lanes)],
+        )
+
+    place.run([src, index, dst], build)
+    return dst

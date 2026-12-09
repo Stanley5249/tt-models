@@ -66,6 +66,7 @@ from tt_models.models.qwen4.ops.hyper import (
     HyperMix,
     HyperWeights,
     copy_pages,
+    pick_rows,
     to_row_tiles,
 )
 from tt_models.models.qwen4.ops.qsa import GROUP, KEY_DIM
@@ -78,14 +79,6 @@ GREEDY = Sampling(0.0, 0, 1.0, 0)
 PREFIX = "model.language_model."
 STEP_ROWS = (1, 2, 4, 8)  # tokens per lane of a step: tile heights
 LANE_COUNTS = (1, 2, 4, 8)  # lanes of a step: L * T rows must fit a tile
-HIFI4 = ttnn.WormholeComputeKernelConfig(
-    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False
-)  # exact 0/1 matmuls
-
-
-def step_rows(tokens: int) -> int:
-    """The rows of the smallest step that holds `tokens`."""
-    return next(r for r in STEP_ROWS if r >= tokens)
 
 
 # DRAM per chip that snapshot buffers and the KV cache leave for the step inputs, the graphs'
@@ -162,7 +155,7 @@ class Step:
     ple_keep: (
         ttnn.Tensor
     )  # PLE, per lane: the history after its last step (`keep_host`)
-    pick: ttnn.Tensor  # drafter: [1, S, 32, 32], row b picks lane b's last kept row
+    pick: ttnn.Tensor  # drafter: uint32 [1, 1, 1, 32], lane b's last kept row
     lanes: int
     rows: int  # per lane
     blocks: int  # cache blocks of a sequence
@@ -419,8 +412,9 @@ class Drafter:
     def forward(self, streams, step: Step, kv, pick: bool):
         """streams: the target's residual `row_tiles` of the step's rows, or None to chain from the
         last drafts (`h`, one row per lane); step: the drafter's step of those rows, with the next
-        tokens' embeddings. Keeps the residual streams of the lanes' last rows in `h`: with `pick`
-        the rows `step.pick` selects, else all. Returns the final mix `row_tiles` for the LM head."""
+        tokens' embeddings. With `pick`, only the row `step.pick` selects of each lane goes on after
+        the layer. Keeps the residual streams of those rows, one per lane, in `h`, and returns their
+        final mix `row_tiles` for the LM head."""
         S, H = self.streams, self.hidden
         rows = step.lanes * step.rows
         hs = self.h if streams is None else to_streams(streams, S, H, rows)
@@ -438,14 +432,16 @@ class Drafter:
         emb = ttnn.matmul(en, self.fc_embedding, compute_kernel_config=HIFI3)
         x = from_streams(ttnn.add(branch, emb), S, H, rows)
         x, y, w = self.layer.decode(x, None, None, step, [[]] * step.lanes, kv)
+        if pick:
+            picked = [
+                pick_rows(self.ops.place, t, step.pick, step.lanes) for t in (x, y, w)
+            ]
+            _free(x, y, w)
+            x, y, w = picked
         mixed, out, _ = self.ops.hyper(x, self.final_hyper, y, w)
         _free(x, y, w)
-        hs = to_streams(out, S, H, rows)
+        hs = to_streams(out, S, H, step.lanes)
         out.deallocate(True)
-        if pick:
-            row = ttnn.matmul(step.pick, hs, compute_kernel_config=HIFI4)
-            hs.deallocate(True)
-            hs = row
         ttnn.copy(hs, self.h)
         hs.deallocate(True)
         return mixed
@@ -752,7 +748,9 @@ class Qwen4TT:
             meta=zeros((1, 1, lanes, 8), ttnn.uint32),
             ple=zeros((1, 1, TILE, self.cfg.ple_embed_dim or 0), layout=tile),
             ple_keep=zeros((lanes, S, TILE, 2 * TILE), layout=tile),
-            pick=zeros((1, S, TILE, TILE), layout=tile),
+            pick=self._replicated(
+                torch.zeros(1, 1, 1, TILE, dtype=torch.int32), dtype=ttnn.uint32
+            ),
             idx_rope=(zeros((1, 1, TILE, KEY_DIM)), zeros((1, 1, TILE, KEY_DIM))),
             group_rope=(zeros((1, 1, TILE, KEY_DIM)), zeros((1, 1, TILE, KEY_DIM))),
             lanes=lanes,
@@ -887,11 +885,11 @@ class Qwen4TT:
         self._write(step.ple, e, layout=ttnn.TILE_LAYOUT)
 
     def load_pick(self, step: Step, rows: dict[int, int]):
-        """Write the drafter's pick: row b of `h` takes row `rows[b]` of the step."""
-        m = torch.zeros(1, self.streams, TILE, TILE)
+        """Write the drafter's pick: lane b drafts from row `rows[b]` of the step."""
+        m = torch.zeros(1, 1, 1, TILE, dtype=torch.int32)
         for b, r in rows.items():
-            m[:, :, b, r] = 1.0
-        self._write(step.pick, m, layout=ttnn.TILE_LAYOUT)
+            m[..., b] = r
+        self._write(step.pick, m, dtype=ttnn.uint32)
 
     # -- prefill -------------------------------------------------------------
 
@@ -1445,12 +1443,11 @@ class Qwen4TT:
         """The drafts after the kept rows of the lanes that sample: the drafter on the rows
         (`_draft`), then chained drafts. While the first draft runs, the host writes the inputs of
         the next graph."""
-        L, T = config
+        L = config[0]
         lists = self._draft(config, firsts, after)
         samplings = {
             b: e.sampling or GREEDY for b, e in entries.items() if e.next_token is None
         }
-        picks = {b: b * T + len(after[b]) - 1 for b in samplings}
         for b in samplings:
             self.proposals[b] = []
         goals = {b: self._goal(b, depth) for b in samplings}
@@ -1459,7 +1456,7 @@ class Qwen4TT:
             self._chain_positions(L, dict.fromkeys(samplings, 0), goals)
         elif follow:
             self._next_target(goals)
-        first = self._propose(lists, L * T, picks, samplings)
+        first = self._propose(lists, L, {b: b for b in samplings}, samplings)
         drafting = {b: [t] for b, t in first.items()}
         return self.chain(drafting, depth, L, samplings, follow)
 
