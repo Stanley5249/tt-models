@@ -17,8 +17,11 @@ cached blocks with the same values.
 With `--speculative-config '{"method":"mtp","num_speculative_tokens":N}'` (N = 1, 3 or 7) a step
 verifies the last token and N drafts of the MTP layer per lane. The target head keeps each row's 64
 largest logits, so the model samples requests with top-k up to 64 itself, by rejection sampling of
-the drafts (`sampling.py`). Without MTP the model returns the logits of each sampled row to the
-backend's sampler, so every sampling option works.
+the drafts (`sampling.py`). The rows of other requests, such as those with logprobs, penalties or
+structured output, run in a step of their own, which returns their logits to the backend's
+sampler; `finish_speculative` then commits its tokens and drafts the next ones by the drafter's
+argmax. Without MTP the model returns the logits of each sampled row, so every sampling option
+works.
 """
 
 import time
@@ -136,6 +139,8 @@ class Qwen4:
         self.marks: dict[int, Snapshot] = {}
         self.mark_slots = 0  # the snapshot slots of the marks, the others hold `saved`
         self.lane_of: dict[int, int] = {}  # vLLM slot -> lane
+        # batch row -> lane of the rows the host verifies, until `finish_speculative`
+        self.held_rows: dict[int, int] = {}
         self.last_end = 0.0  # when the last step ended, for `_log`
         self.sampling: dict[
             int, Sampling | None
@@ -342,11 +347,19 @@ class Qwen4:
                 best = len(t)
         return best
 
-    def _run(self, step: dict[int, Entry], depth: int = 0) -> dict:
+    def _run(
+        self, step: dict[int, Entry], depth: int = 0, host: frozenset[int] = frozenset()
+    ) -> dict:
         """`Qwen4TT.run`, then mark the lanes that crossed a block boundary (see `marks`)."""
         m = self.model
         before = {b: m.lanes[b].position for b in step}
-        out = m.run(step, depth)
+        out = m.run(step, depth, host)
+        self._mark(before)
+        return out
+
+    def _mark(self, before: dict[int, int]) -> None:
+        """Mark the lanes that crossed a block boundary since they stood at `before`."""
+        m = self.model
         for b, first in before.items():
             s = m.lanes[b]
             end = s.position // BLOCK_SIZE * BLOCK_SIZE
@@ -356,7 +369,6 @@ class Qwen4:
                 cut = s.position - end
                 snap.tokens, snap.keep = snap.tokens[:end], snap.keep - cut
                 self.marks[b] = snap
-        return out
 
     def _log(self, batch: Batch, t0: float) -> None:
         if self.settings.timing:
@@ -425,11 +437,21 @@ class Qwen4:
             prompts[lane] = (i, tokens, stop, sample)
         return entries, prompts
 
-    def _steps(self, entries: dict[int, Entry], prompts: dict, depth: int):
+    def _steps(
+        self,
+        entries: dict[int, Entry],
+        prompts: dict,
+        depth: int,
+        host: frozenset[int] = frozenset(),
+    ):
         """Run the steps of the rows: the first carries the verified rows, and every step up to
-        `width` tokens of each prompt. Returns each lane's result of its last step."""
+        `width` tokens of each prompt. The rows that the host samples, of the lanes in `host`, run
+        in a last step of their own, whose lanes wait for `finish_speculative`. Returns each other
+        lane's result of its last step."""
         m = self.model
         results = {}
+        last = {b: e for b, e in entries.items() if b in host}
+        entries = {b: e for b, e in entries.items() if b not in host}
         first = True
         while first or prompts:
             step = dict(entries) if first else {}
@@ -442,6 +464,10 @@ class Qwen4:
                     continue
                 end = min(stop, s.position + width)
                 nxt = tokens[end] if end < len(tokens) else None
+                if nxt is None and lane in host:
+                    last[lane] = Entry(tokens[s.position : end])
+                    del prompts[lane]
+                    continue
                 step[lane] = Entry(
                     tokens[s.position : end],
                     next_token=nxt,
@@ -456,6 +482,8 @@ class Qwen4:
             for lane in list(prompts):
                 if m.lanes[lane].position >= prompts[lane][2]:
                     del prompts[lane]
+        if last:
+            self._run(last, depth, frozenset(last))
         return results
 
     def execute(self, batch: Batch) -> StepOutput:
@@ -494,18 +522,41 @@ class Qwen4:
         """Verify the drafts of the decode rows and commit the prompt chunks, in steps of every
         lane; draft the next tokens of the sampled rows."""
         t0 = time.perf_counter()
-        if batch.host_logits.any():
-            raise RuntimeError(f"Qwen4 MTP samples only with top-k up to {MAX_TOP_K}")
         entries, prompts = self._rows(batch, draft_tokens)
         rows = {self.lane_of[int(b)]: i for i, b in enumerate(batch.slots)}
+        host = frozenset(
+            self.lane_of[int(b)]
+            for b, on in zip(batch.slots, batch.host_logits, strict=True)
+            if on
+        )
         sampled = {lane for lane, p in prompts.items() if p[3]} | set(entries)
-        results = self._steps(entries, prompts, self.depth)
+        results = self._steps(entries, prompts, self.depth, host)
         got: list[list[int]] = [[] for _ in range(batch.num_rows)]
         nxt: list[list[int]] = [[] for _ in range(batch.num_rows)]
-        for lane in sampled:
+        for lane in sampled - host:
             tokens, drafts = results[lane]
             i = rows[lane]
             got[i] = tokens if lane in entries else tokens[-1:]
             nxt[i] = drafts
+        held = sorted(self.model.host_rows, key=lambda lane: rows[lane])
+        self.held_rows = {rows[lane]: lane for lane in held}
         self._log(batch, t0)
-        return SpecStepOutput(got, nxt)
+        return SpecStepOutput(
+            got,
+            nxt,
+            [rows[lane] for lane in held],
+            [self.model.host_rows[lane] for lane in held],
+        )
+
+    def finish_speculative(
+        self, rows: list[int], tokens: list[list[int]]
+    ) -> list[list[int]]:
+        """Commit the tokens the host sampled for the rows of the last step it verifies, and
+        return their next drafts."""
+        m = self.model
+        lanes = [self.held_rows[i] for i in rows]
+        before = {b: m.lanes[b].position for b in lanes}
+        drafts = m.finish(dict(zip(lanes, tokens, strict=True)), self.depth)
+        self._mark(before)
+        self.held_rows = {}
+        return [drafts[b] for b in lanes]

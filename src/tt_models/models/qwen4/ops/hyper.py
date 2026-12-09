@@ -543,3 +543,31 @@ def from_row_tiles(t: torch.Tensor, rows: int) -> torch.Tensor:
     if rows == TILE:
         return t.reshape(cols, 2, 2, 16, 16).permute(1, 3, 0, 2, 4).reshape(rows, -1)
     return t.reshape(cols, 2, rows, 16).permute(2, 0, 1, 3).reshape(rows, -1)
+
+
+def copy_pages(place: Placement, src: ttnn.Tensor, dst: ttnn.Tensor):
+    """Copy the row-major `row_tiles` src to dst of the same shape, in any memory, on the hub of
+    each chip (see copy_pages.cpp), so that it runs while the grid is split."""
+    pages, page = src.shape[2], src.shape[3] * 2  # bf16 rows
+    assert tuple(src.shape) == tuple(dst.shape)
+    ct = accessor_args(src, dst)
+    stage = min(pages, 8) * page
+
+    def build(_chip, _workers, hub):
+        where = core_set([hub])
+        rt = {hub: [src.buffer_address(), dst.buffer_address(), pages, page]}
+        return ttnn.ProgramDescriptor(
+            kernels=[
+                kernel(
+                    str(KERNELS / "copy_pages.cpp"),
+                    where,
+                    ttnn.ReaderConfigDescriptor(),
+                    ct,
+                    rt,
+                )
+            ],
+            semaphores=[],
+            cbs=[cb(0, 1, ttnn.uint32, where, page_size=stage)],
+        )
+
+    place.run([src, dst], build)

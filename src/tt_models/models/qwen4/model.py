@@ -38,6 +38,7 @@ from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextCo
 from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
 from tt_models.models.gemma4.ops.placement import Placement
 from tt_models.models.gemma4.ops.prefetch import RING_SLOTS, Item, Prefetcher
+from tt_models.models.gemma4.ops.program import row_tiles
 from tt_models.models.qwen4 import sampling
 from tt_models.models.qwen4.attention import (
     BLOCK as KEY_BLOCK,
@@ -61,7 +62,12 @@ from tt_models.models.qwen4.linear_attention import (
 )
 from tt_models.models.qwen4.moe import Moe, MoeOps
 from tt_models.models.qwen4.ops.gdn import GdnCache
-from tt_models.models.qwen4.ops.hyper import HyperMix, HyperWeights, to_row_tiles
+from tt_models.models.qwen4.ops.hyper import (
+    HyperMix,
+    HyperWeights,
+    copy_pages,
+    to_row_tiles,
+)
 from tt_models.models.qwen4.ops.qsa import GROUP, KEY_DIM
 from tt_models.models.qwen4.ple import HostPLE
 from tt_models.models.qwen4.ple_block import PARKED, PleBlock, from_streams, to_streams
@@ -570,6 +576,9 @@ class Qwen4TT:
         self.write_logits = False
         self.sparse = False  # the graphs of the last `run`, see `variants`
         self.pending = None  # the logits buffer of the last step and its lanes' rows
+        # the lanes of the last step that wait for `finish`: (their entries, config, positions)
+        self.held: tuple | None = None
+        self.host_rows: dict[int, torch.Tensor] = {}  # their logits rows
         # each lane's last drafts with their proposals (`sampling.draw`), for the next verification
         self.proposals: dict[int, list[tuple[int, sampling.Proposal | None]]] = {}
         self.saved: list[
@@ -1002,7 +1011,15 @@ class Qwen4TT:
         self.prefetcher.stop()
         mixed, streams, _ = self.ops.hyper(x, self.final_hyper, y, w)
         _free(x, y, w)
-        return streams, self._head(mixed, step.lanes * step.rows, logits)
+        # the drafter's steps keep a DRAM copy of the final mix, so that a lane the host verifies
+        # gets its logits; one in L1 per graph would crowd the hub
+        final = None
+        if self.drafter is not None and not logits:
+            final = row_tiles(
+                self.mesh, mixed.shape[2], rows, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            copy_pages(self.place, mixed, final)
+        return streams, self._head(mixed, rows, logits), final
 
     def _head(self, mixed, rows: int, logits: bool) -> ttnn.Tensor:
         """The lists of every row's largest logits (`Head.candidates`), or with `logits` the
@@ -1019,6 +1036,16 @@ class Qwen4TT:
         mixed.deallocate(True)
         best.deallocate(True)
         return buffer
+
+    def _full_logits(self, final, rows: int) -> torch.Tensor:
+        """The logits [rows, vocab] of a step's kept final mix, by the head that writes them."""
+        buffer = self.logit_buffers[rows]
+        mixed = self.place.row_tiles(final.shape[2], rows)
+        copy_pages(self.place, final, mixed)
+        best = self.head.program(mixed, self.head.weight, buffer)
+        mixed.deallocate(True)
+        best.deallocate(True)
+        return self.host_logits(buffer, rows)
 
     def greedy(self, best, rows: int) -> list[int]:
         """The most likely token of every row from the draft head's best pairs of both chips."""
@@ -1106,12 +1133,15 @@ class Qwen4TT:
                 step = self.steps[c]
                 head = self.forward_head(step, *self.forward_embed(step))  # compiles
                 place.split_grid(True)
-                streams_out, head_out = self.forward_tail(
+                streams_out, head_out, final = self.forward_tail(
                     step, *head, logits=write_logits
                 )
                 streams_out.deallocate(True)
                 if not write_logits:
                     head_out.deallocate(True)
+                if final is not None:  # compiles the head that writes the logits
+                    self._full_logits(final, c[0] * c[1])
+                    final.deallocate(True)
                 place.split_grid(False)
                 # A graph frees the outputs of the one before, whose addresses later graphs may
                 # take. Only the next graph reads them, right after.
@@ -1234,7 +1264,7 @@ class Qwen4TT:
         return out
 
     def launch_target(self, config: tuple[int, int], ple=None, sparse: bool = False):
-        """Start a target step: returns its (streams, best pairs). ple: a function that writes the
+        """Start a target step: returns its (streams, lists, final mix). ple: a function that writes the
         n-gram rows, which runs while the layers before the PLE layer run. sparse: the graphs that
         select the tokens of long contexts."""
         self.launch(("embed", *config, sparse))
@@ -1271,7 +1301,10 @@ class Qwen4TT:
         return buffer[first : first + rows]
 
     def run(
-        self, entries: dict[int, Entry], depth: int = 0
+        self,
+        entries: dict[int, Entry],
+        depth: int = 0,
+        host: frozenset[int] = frozenset(),
     ) -> dict[int, tuple[list[int], list[int]]]:
         """Run one target step of the lanes of `entries`, and commit each lane's rows up to its
         first wrong draft when it verifies drafts.
@@ -1312,7 +1345,7 @@ class Qwen4TT:
                 )
             self.load_ple(step, torch.cat(parts))
 
-        _, out = self.launch_target(config, ple, self.sparse)
+        _, out, final = self.launch_target(config, ple, self.sparse)
         for b in range(L):
             if b not in entries:  # see `keep_matrix`
                 self.lanes[b].ple_where = PARKED
@@ -1326,22 +1359,20 @@ class Qwen4TT:
             )
             return {}
         firsts = {b: self.lanes[b].position for b in entries}
-        if (
-            depth
-        ):  # while the target runs: the drafter's positions, if it keeps every row
+        held = {b: e for b, e in entries.items() if b in host and e.next_token is None}
+        if held:
+            self._hold(held, config, firsts, final)
+            entries = {b: e for b, e in entries.items() if b not in held}
+            if not entries:
+                return {}
+        # while the target runs: the drafter's positions, if it keeps every row
+        if depth:
             self.load_positions(
                 self.draft_steps[config],
                 {b: (firsts[b], len(e.tokens)) for b, e in entries.items()},
             )
         if all(e.next_token is not None for e in entries.values()):
-            for b, e in entries.items():
-                assert not e.verify
-                self.accept(b, e.tokens, len(e.tokens), T)
-            if depth:  # only for the drafter's KV cache
-                after = {
-                    b: [*e.tokens[1:], e.next_token or 0] for b, e in entries.items()
-                }
-                self._draft(config, firsts, after)
+            self._commit_known(entries, config, firsts, depth)
             return {}
         result, after = self._pick(entries, out, firsts, config)
         if depth:
@@ -1350,6 +1381,50 @@ class Qwen4TT:
             ).items():
                 result[b] = (result[b][0], drafts)
         return result
+
+    def _commit_known(self, entries: dict[int, Entry], config, firsts, depth: int):
+        """Commit the rows of lanes that all know their next token, and run the drafter on them
+        only for its KV cache."""
+        for b, e in entries.items():
+            assert not e.verify
+            self.accept(b, e.tokens, len(e.tokens), config[1])
+        if depth:
+            after = {b: [*e.tokens[1:], e.next_token or 0] for b, e in entries.items()}
+            self._draft(config, firsts, after)
+
+    def _hold(self, held: dict[int, Entry], config, firsts: dict[int, int], final):
+        """Keep the lanes the host verifies for `finish`, with the logits of their rows: every
+        row of a verifying lane, the last one of a prompt."""
+        assert self.held is None
+        L, T = config
+        logits = self._full_logits(final, L * T)
+        self.host_rows = {
+            b: logits[
+                b * T + (0 if e.verify else len(e.tokens) - 1) : b * T + len(e.tokens)
+            ]
+            for b, e in held.items()
+        }
+        self.held = (held, config, {b: firsts[b] for b in held})
+
+    def finish(self, picked: dict[int, list[int]], depth: int) -> dict[int, list[int]]:
+        """Commit the tokens the host picked for the lanes of the last `run` it verifies: a
+        verifying lane's accepted drafts and next token, a prompt's next token. Returns their next
+        drafts, the drafter's argmax: the host verifies them as a deterministic proposal."""
+        assert self.held is not None
+        held, config, firsts = self.held
+        self.held = None
+        self.host_rows = {}
+        T = config[1]
+        after = {}
+        for b, e in held.items():
+            tokens = picked[b]
+            keep = len(tokens) if e.verify else len(e.tokens)
+            self.accept(b, e.tokens, keep, T)
+            after[b] = e.tokens[1:keep] + tokens[-1:]
+        if not depth:
+            return {b: [] for b in held}
+        greedy = {b: replace(e, sampling=None) for b, e in held.items()}
+        return self._drafts(greedy, config, firsts, after, depth)
 
     def _drafts(
         self,
