@@ -38,7 +38,7 @@ from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextCo
 from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
 from tt_models.models.gemma4.ops.placement import Placement
 from tt_models.models.gemma4.ops.prefetch import RING_SLOTS, Item, Prefetcher
-from tt_models.models.gemma4.ops.program import row_tiles
+from tt_models.models.gemma4.ops.program import row_tiles, tile_rows
 from tt_models.models.qwen4 import sampling
 from tt_models.models.qwen4.attention import (
     BLOCK as KEY_BLOCK,
@@ -294,9 +294,16 @@ class DecoderLayer:
             out = self.self_attn.decode(mixed, step, kv)
         mixed.deallocate(True)
         fetch = fetched(self.prefetcher, self.mlp_item)
-        mixed, x3, w2 = hyper(x2, self.mlp_hyper, out, w1, **fetch)
+        if hyper.can_route(tile_rows(x2)):
+            route = partial(self.moe.router, cur_pos=step.cur_pos)
+            mixed, x3, w2, router = hyper.route(
+                route, x2, self.mlp_hyper, out, w1, **fetch
+            )
+        else:
+            mixed, x3, w2 = hyper(x2, self.mlp_hyper, out, w1, **fetch)
+            router = self.moe.route(mixed, step.cur_pos)
         _free(x2, out, w1)
-        y = self.moe.decode(mixed, step.cur_pos)
+        y = self.moe.decode(mixed, router)
         mixed.deallocate(True)
         return x3, y, w2
 

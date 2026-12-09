@@ -5,6 +5,7 @@ no chip exchange is needed. Worker q owns column tiles q * NCOL .. q * NCOL + NC
 stream and streams its own block of the down and up projections from DRAM.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -26,6 +27,8 @@ from tt_models.models.gemma4.ops.program import (
     row_tiles,
     writer_config,
 )
+from tt_models.models.gemma4.ops.router import CB_X as ROUTER_X
+from tt_models.models.gemma4.ops.router import SEM_X, DecodeRouter
 from tt_models.models.qwen4.ops.pages import PageGather
 
 KERNELS = Path(__file__).with_name("kernels")
@@ -36,6 +39,9 @@ SLOT_ROWS = SLOT // ROW
 RING_CB = 24  # CB_RING of kernels/hyper.hpp
 # Token counts with gamma pages on the device; the reducer's input buffers grow with the rows.
 GAMMA_ROWS = (1, 2, 4, 8, 16, 32)
+# The most rows of a mix that runs a router as well (`route`): above them, the reducer's input
+# buffers, which lie on every core, leave the router's buffers too little L1.
+ROUTE_ROWS = 8
 
 
 @dataclass
@@ -206,13 +212,15 @@ class HyperMix:
         self.ncol = self.h_t // workers
         self.k_t = streams * self.ncol
         # Workers first next to the banks that hold their blocks, the reducer on a spare core.
-        self.cores, self._reducer = [], []
+        # The cores left over run a router after the mix (see `__call__`).
+        self.cores, self._reducer, self.spare = [], [], []
         for chip, (bank_workers, _hub) in enumerate(place.chips):
             pool = [c for _, _, c in bank_workers]
             pool += place.idle[chip] + [place.gateways[chip]]
             assert len(pool) > workers
             self.cores.append(pool[:workers])
             self._reducer.append(pool[workers])
+            self.spare.append(pool[workers + 1 :])
         # The stream selectors (ones in column s) as one page per worker, read with gamma before the
         # weight streams fill the banks; building them with stores takes a few microseconds.
         sel = torch.zeros(streams, TILE, TILE)
@@ -299,6 +307,30 @@ class HyperMix:
 
         Returns (mixed [H_T] on the hub, residual after injection or x, injection weights [S] or None).
         """
+        out, _ = self._mix(x, weights, y, w_in, item, prefetcher, None)
+        return out
+
+    def can_route(self, rows: int) -> bool:
+        return rows <= ROUTE_ROWS
+
+    def route(
+        self,
+        router: Callable[..., DecodeRouter],
+        x,
+        weights: HyperWeights,
+        y=None,
+        w_in=None,
+        item: Item | None = None,
+        prefetcher: Prefetcher | None = None,
+    ):
+        """`__call__`, and the routing of the mixed rows in the same program: router(mixed, cores=,
+        after=) builds a `DecodeRouter` that runs on the cores the mix leaves spare, whose matmul cores
+        read their weights during the mix. Returns the outputs of `__call__` and the router."""
+        out, r = self._mix(x, weights, y, w_in, item, prefetcher, router)
+        assert r is not None
+        return *out, r
+
+    def _mix(self, x, weights, y, w_in, item, prefetcher, router):
         mesh = self.place.mesh
         rows = x.shape[3] // TILE
         assert rows in weights.gamma, rows
@@ -310,6 +342,11 @@ class HyperMix:
             [y, w_in] if inject else []
         )
         outs = [t for t in (x_out, w_out) if t is not None] + [mixed]
+        r = None
+        if router is not None:
+            r = router(mixed, cores=self.spare, after=self.workers, pushed=True)
+            ins += r.io()[1:]
+            outs.append(r.out)
         if item is not None:
             assert prefetcher is not None
             assert prefetcher.ring is not None
@@ -318,10 +355,10 @@ class HyperMix:
         self.place.run(
             ins + outs,
             lambda chip, _w, _h: self._program(
-                chip, rows, x, weights, y, w_in, x_out, mixed, w_out, fetch
+                chip, rows, x, weights, y, w_in, x_out, mixed, w_out, fetch, r
             ),
         )
-        return mixed, (x if x_out is None else x_out), w_out
+        return (mixed, (x if x_out is None else x_out), w_out), r
 
     def plain(self, weights: HyperWeights) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Plain copies of a mix's blocks for prefill: Wd [1, S, H, L (+ 32)] and Wu [1, S, L, H]."""
@@ -373,7 +410,9 @@ class HyperMix:
         d.deallocate(True)
         return mixed, x, w_out
 
-    def _program(self, chip, rows, x, weights, y, w_in, x_out, mixed, w_out, fetch):
+    def _program(
+        self, chip, rows, x, weights, y, w_in, x_out, mixed, w_out, fetch, router
+    ):
         place, cbi = self.place, self.CB
         everywhere = place.everywhere
         workers = self.cores[chip]
@@ -440,6 +479,13 @@ class HyperMix:
         reader_ct = common + accessor_args(x, y_t, wi_t, gamma, self.sel) + [self.h_t]
         writer_ct = common + accessor_args(xo_t, mixed) + [self.h_t]
         red_xy = list(_xy(place.noc(red)))
+        signal = []
+        if router is not None:
+            targets = router.signal_cores(place, chip)
+            signal = [len(targets)] + [v for c in targets for v in _xy(place.noc(c))]
+        writer_defines = defines
+        if router is not None:
+            writer_defines += [("SIGNAL", str(SEM_X)), ("ROUTER_X", str(ROUTER_X))]
         reader_rt, writer_rt, ring_rt = {}, {}, {}
         for q, core in enumerate(workers):
             bank = q % place.banks
@@ -459,11 +505,15 @@ class HyperMix:
                 item, prefetcher = fetch
                 reader_rt[core] += prefetcher.reader_args(item, chip, q)
                 ring_rt[core] = [item.first[q] % prefetcher.slots * SLOT]
-            writer_rt[core] = [
-                xo_t.buffer_address(),
-                mixed.buffer_address(),
-                q,
-            ] + red_xy
+            writer_rt[core] = (
+                [
+                    xo_t.buffer_address(),
+                    mixed.buffer_address(),
+                    q,
+                ]
+                + red_xy
+                + signal
+            )
         red_rt = {red: [wo_t.buffer_address()]}
         red_compute_rt = {red: [f32_bits(self.eps), f32_bits(1.0 / (self.h_t * TILE))]}
         work_set, red_set = core_set(workers), core_set([red])
@@ -477,7 +527,7 @@ class HyperMix:
                 ttnn.WriterConfigDescriptor(),
                 writer_ct,
                 writer_rt,
-                defines,
+                writer_defines,
             ),
         ]
         for group, group_defines in groups:
@@ -519,6 +569,10 @@ class HyperMix:
                 defines,
             ),
         ]
+        if router is not None:
+            kernels += router.kernels(place, chip)
+            sems += router.semaphores(place)
+            cbs += router.buffers(place, chip)
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
 

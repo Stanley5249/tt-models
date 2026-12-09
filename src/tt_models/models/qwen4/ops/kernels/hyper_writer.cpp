@@ -59,7 +59,25 @@ void kernel_main() {
     for (uint32_t j = 0; j < NCOL; ++j, p += BF16_TILE) {
         noc_async_write(p, mix.get_noc_addr(q * NCOL + j), BF16_TILE);
     }
+#ifdef SIGNAL
+    // the router of this program: with ROUTER_X, this worker's columns of its input go to the router's
+    // CB ROUTER_X, at the same address on every core; then each of its cores counts this worker
+    const uint32_t n_router = get_arg_val<uint32_t>(5);
+#ifdef ROUTER_X
+    const uint32_t router_x = get_write_ptr(ROUTER_X) + q * NCOL * BF16_TILE;
+    for (uint32_t i = 0; i < n_router; ++i) {
+        const uint32_t x = get_arg_val<uint32_t>(6 + 2 * i), y = get_arg_val<uint32_t>(7 + 2 * i);
+        noc_async_write(get_read_ptr(CB_MIX), get_noc_addr(x, y, router_x), NCOL * BF16_TILE);
+    }
+#endif
     noc_async_write_barrier();
+    for (uint32_t i = 0; i < n_router; ++i) {
+        const uint32_t x = get_arg_val<uint32_t>(6 + 2 * i), y = get_arg_val<uint32_t>(7 + 2 * i);
+        noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(SIGNAL)), 1);
+    }
+#else
+    noc_async_write_barrier();
+#endif
     cb_pop_front(CB_MIX, NCOL);
     cb_pop_front(CB_U, WD_COLS);
     noc_async_atomic_barrier();

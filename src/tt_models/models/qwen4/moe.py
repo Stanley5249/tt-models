@@ -120,7 +120,7 @@ class Moe:
 
         self.gate_up = put("moe_gu", gate_up, op.dtype, op.gu_tiles)
         self.down = put("moe_dc", down, op.dtype, op.d_tiles)
-        self.router = put(
+        self.router_weight = put(
             "moe_router",
             router,
             ttnn.bfloat16,
@@ -131,21 +131,38 @@ class Moe:
         """The experts read their weights themselves: a running prefetcher leaves them the banks."""
         self.prefetcher = prefetcher
 
-    def decode(self, x: ttnn.Tensor, cur_pos: ttnn.Tensor) -> ttnn.Tensor:
-        """x: the mixed block input as `row_tiles` -> the block output as `row_tiles`, on both chips."""
+    def router(self, x: ttnn.Tensor, cur_pos: ttnn.Tensor, **where) -> DecodeRouter:
+        """The routing of the mixed block input `row_tiles` x; `where`: see `DecodeRouter`."""
         ops = self.ops
-        place = ops.place
-        router = DecodeRouter(
-            x, self.router, ops.scale, cur_pos, ops.top_k, ranked=ops.routed, gate=True
+        return DecodeRouter(
+            x,
+            self.router_weight,
+            ops.scale,
+            cur_pos,
+            ops.top_k,
+            ranked=ops.routed,
+            gate=True,
+            lists=True,
+            **where,
         )
+
+    def route(self, x: ttnn.Tensor, cur_pos: ttnn.Tensor) -> DecodeRouter:
+        """`router` as a program of its own."""
+        router = self.router(x, cur_pos)
+        place = self.ops.place
         place.run(
             router.io() + [router.out],
             lambda chip, _w, _h: router.program(place, chip),
         )
+        return router
+
+    def decode(self, x: ttnn.Tensor, router: DecodeRouter) -> ttnn.Tensor:
+        """x: the mixed block input as `row_tiles`, routed by `router` -> the block output as
+        `row_tiles`, on both chips."""
         claim = self.prefetcher
         if claim is not None and claim.ring is None:
             claim = None
-        out = ops.experts(
+        out = self.ops.experts(
             x, router.out, self.gate_up, self.down, claim=claim, exchange=True
         )
         router.out.deallocate(True)
@@ -154,7 +171,7 @@ class Moe:
     def prefill(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """x: the mixed block input [1, 1, T, H] -> the block output, the same on both chips."""
         ops = self.ops
-        router = ops.plain_router(self.router)
+        router = ops.plain_router(self.router_weight)
         logits = ttnn.linear(x, router, compute_kernel_config=HIFI3, dtype=ttnn.float32)
         router.deallocate(True)
         routes = route(
