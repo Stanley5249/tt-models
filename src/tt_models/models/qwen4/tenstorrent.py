@@ -44,6 +44,7 @@ from vllm_tenstorrent.model import (
 )
 
 from tt_models.common.mesh import KERNEL_CONFIG
+from tt_models.models.gemma4.common import TILE
 from tt_models.models.gemma4.ops.sampling import MAX_TOP_K
 from tt_models.models.qwen4.checkpoint import cache_revision, snapshot_path
 from tt_models.models.qwen4.model import (
@@ -56,9 +57,10 @@ from tt_models.models.qwen4.model import (
 )
 from tt_models.models.qwen4.sampling import Sampling
 
-TRACE_REGION_BYTES = 160_000_000
-# one lane captures 4 of the 6 target configs of four lanes; the rest goes to a 128K KV cache
-ONE_LANE_TRACE_BYTES = 80_000_000
+# The traces of a target step config with its draft graphs take about 8 MiB at 128K (31 MiB for
+# the 4 configs of one lane, 48 MiB for the 6 of four lanes); the rest of the region is lost to
+# the KV cache.
+TRACE_BYTES_PER_CONFIG = 12_000_000
 FIRST_SNAPSHOT = 1024  # then every power of two
 PROMPT_ENDS = 4  # prompt-end snapshots kept
 BLOCK_SIZE = 64
@@ -90,6 +92,10 @@ class Qwen4Config(BaseModel):
     # weights, lanes and a minimal KV cache does not hold them. None by default: the KV cache
     # gets the DRAM.
     snapshots: int = Field(default=0, ge=0)
+    # Lanes whose block-boundary mark (see `Qwen4.marks`) stays in a device slot, 58 MiB per chip
+    # each. The other lanes keep theirs in host memory, 112 MB each: saving one stalls the device
+    # for about 20 ms, once every 64 tokens of a lane.
+    device_marks: int = Field(default=1, ge=0)
     # Most sequence states kept in host memory besides those, 112 MB each. Saving one takes about
     # 1 ms and restoring one 9 ms, which beats computing a long prompt again.
     host_snapshots: int = Field(default=8, ge=0)
@@ -114,6 +120,12 @@ def _sampling(batch: Batch, i: int) -> Sampling | None:
 
 def _lanes_for(depth: int, seqs: int) -> bool:
     return seqs in LANE_COUNTS and seqs * (depth + 1) <= MAX_STEP_ROWS
+
+
+def _configs(depth: int, seqs: int) -> int:
+    """The target step configs that `Qwen4TT.prepare` captures (`Qwen4TT.configs`)."""
+    lanes = [n for n in LANE_COUNTS[1:] if n <= seqs and n * (depth + 1) <= TILE]
+    return len(STEP_ROWS) + len(lanes)
 
 
 class Qwen4:
@@ -167,7 +179,7 @@ class Qwen4:
         return MeshSpec(
             shape=(1, 2),
             fabric="FABRIC_1D",
-            trace_region_size=TRACE_REGION_BYTES if seqs > 1 else ONE_LANE_TRACE_BYTES,
+            trace_region_size=TRACE_BYTES_PER_CONFIG * _configs(depth, seqs),
             worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size()
             - KERNEL_CONFIG,
         )
@@ -229,8 +241,9 @@ class Qwen4:
         # a lane's page table spans `table_width` blocks, which the caches must hold
         blocks = max(m.table_width, -(-lanes * KV_TOKENS_PER_LANE // BLOCK_SIZE))
         kv_min = blocks * m.kv_bytes_per_block()
-        m.allocate_snapshots(lanes + self.settings.snapshots, SPARE_DRAM + kv_min)
-        self.mark_slots = min(lanes, len(m.saved))
+        marks = min(lanes, self.settings.device_marks)
+        m.allocate_snapshots(marks + self.settings.snapshots, SPARE_DRAM + kv_min)
+        self.mark_slots = min(marks, len(m.saved))
         free = m._dram_free() - SPARE_DRAM  # noqa: SLF001 - one free-memory probe
         logger.info(
             f"Qwen4 N300: {len(m.saved)} snapshot buffers, {free / 2**20:.0f} MiB for KV"
@@ -364,8 +377,11 @@ class Qwen4:
             s = m.lanes[b]
             end = s.position // BLOCK_SIZE * BLOCK_SIZE
             # the step's rows are not folded in yet: dropping some gives the state at `end`
-            if first < end and b < self.mark_slots:
-                snap = m.snapshot(b, b)
+            if first < end:
+                old = self.marks.pop(b, None)
+                if old is not None:
+                    m.release(old)  # its host buffers take the new one
+                snap = m.snapshot(b if b < self.mark_slots else None, b)
                 cut = s.position - end
                 snap.tokens, snap.keep = snap.tokens[:end], snap.keep - cut
                 self.marks[b] = snap
