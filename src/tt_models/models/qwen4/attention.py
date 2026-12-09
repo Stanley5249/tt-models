@@ -760,15 +760,17 @@ class Attention:
             mesh,
             dram,
         )
-        # a core per row: every core of the grid takes a row of each program
-        for t in range(0, r, len(cores)):
+        # a core per row, or two (one per data-movement processor): every core of the grid takes
+        # a row or two of each program
+        step = 2 * len(cores)
+        for t in range(0, r, step):
             qsa.select(
                 mesh,
                 cores[: min(len(cores), r - t)],
                 sums,
                 pos,
                 sel,
-                min(len(cores), r - t),
+                min(step, r - t),
                 r,
                 blocks,
                 ops.topk,

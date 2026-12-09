@@ -102,19 +102,28 @@ def select(
     """Per row r of `first_row` .. + `rows` of `scores` (see qsa_select.cpp), the `topk` best visible
     groups into row r of `sel` (int32 [rows, C * seg_ints]), from the scores of the lane of r
     (`r // rows_per_lane`), whose blocks are tile columns `lane * blocks` on. Every row gets
-    C = len(cores) // rows cores."""
-    per_row = len(cores) // rows
-    assert per_row >= 1
+    C = len(cores) // rows cores; with more rows than cores, up to twice as many, each core runs
+    two rows, one on each data-movement processor."""
+    per_row = max(1, len(cores) // rows)
+    assert rows <= 2 * len(cores)
     assert sel.shape[-1] == per_row * seg_ints(topk)
     s_cols = scores.shape[-1] // TILE
     keys = -(-blocks // per_row) * SLOTS
     pos_bytes = pos.shape[-1] * 4
-    where = core_set(cores[: per_row * rows])
+    first = min(rows, len(cores))  # rows on the first processor
+    where = core_set(cores[: per_row * first])
     ct = [topk, per_row, seg_ints(topk), SLOTS] + accessor_args(scores, pos, sel)
     sizes = [s_cols, blocks, pos_bytes, keys]
     addr = [t.buffer_address() for t in (scores, pos, sel)]
-    rt = {}
+    rt, rt2 = {}, {}
     for r in range(rows):
+        if r >= first:  # a second row of a core, which has no other cores
+            n = mesh.worker_core_from_logical_core(cores[r - first])
+            row = first_row + r
+            rt2[cores[r - first]] = (
+                addr + [row, row // rows_per_lane, 0, n.x, n.y] + sizes + [n.x, n.y]
+            )
+            continue
         group = cores[r * per_row : (r + 1) * per_row]
         lead = mesh.worker_core_from_logical_core(group[0])
         coords = []
@@ -126,21 +135,37 @@ def select(
             rt[c] = (
                 addr + [row, row // rows_per_lane, j, lead.x, lead.y] + sizes + coords
             )
-    work = -(-pos_bytes // 32) * 32 + 64 * 64 + keys * 4 + seg_ints(topk) * 4
+    work = -(-pos_bytes // 32) * 32 + 64 * 64 + 2 * keys * 4 + seg_ints(topk) * 4
     bins = per_row * ((-(-256 // per_row) + 3) // 4 * 4)  # see qsa_select.cpp
     comm = 3 * bins * 4 + 16 * per_row + 32 + 16 * per_row
+    kernels = [_kernel("qsa_select.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)]
+    cbs = [
+        cb(0, 1, ttnn.uint32, where, page_size=work),
+        cb(1, 1, ttnn.uint32, where, page_size=comm),
+    ]
+    if rt2:
+        second = core_set(cores[: rows - first])
+        kernels.append(
+            _kernel(
+                "qsa_select.cpp",
+                second,
+                ttnn.WriterConfigDescriptor(),
+                ct,
+                rt2,
+                defines=[("CB_BASE", "2")],
+            )
+        )
+        cbs += [
+            cb(2, 1, ttnn.uint32, second, page_size=work),
+            cb(3, 1, ttnn.uint32, second, page_size=comm),
+        ]
     program = ttnn.ProgramDescriptor(
-        kernels=[
-            _kernel("qsa_select.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)
-        ],
+        kernels=kernels,
         semaphores=[
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, where, 0)
             for i in (0, 1, 2)
         ],
-        cbs=[
-            cb(0, 1, ttnn.uint32, where, page_size=work),
-            cb(1, 1, ttnn.uint32, where, page_size=comm),
-        ],
+        cbs=cbs,
     )
     return ttnn.generic_op([scores, pos, sel], program)
 

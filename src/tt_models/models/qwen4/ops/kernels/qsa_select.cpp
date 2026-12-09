@@ -6,7 +6,10 @@
 // the row's blocks and select the TOPK largest scores by a radix select on their bits (non-negative floats order as
 // unsigned integers), 8 bits per pass. Core k sums bins [k B, k B + B) of every core's histogram and sends the sums to
 // the row's first core (the leader), which picks the digit: no core adds more than 256 + C counts. Ties at the
-// threshold go to the lower cores first.
+// threshold go to the lower cores first. After each pass, only the keys with the chosen digits can still be at the
+// threshold, so each core keeps those and the next pass reads only them.
+//
+// With C = 1 a core runs two rows, one on each data-movement processor (the second with CB_BASE 2, see qsa.py).
 //
 // Output: row r of `sel` (int32, row-major) holds C segments of SEG ints: core j's count, then its group ids.
 // compile-time args: [TOPK, C, SEG, SLOTS] + accessors (S, pos, sel)
@@ -22,8 +25,11 @@ constexpr auto s_args = TensorAccessorArgs<4>();
 constexpr uint32_t CORES = 12;  // the runtime arg of the row's first core
 constexpr auto pos_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
 constexpr auto sel_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
-constexpr uint32_t CB_WORK = 0;  // positions, score staging, keys, the output segment
-constexpr uint32_t CB_COMM = 1;  // see `Comm`
+#ifndef CB_BASE
+#define CB_BASE 0
+#endif
+constexpr uint32_t CB_WORK = CB_BASE;  // positions, score staging, keys, the output segment
+constexpr uint32_t CB_COMM = CB_BASE + 1;  // see `Comm`
 constexpr uint32_t SEM_UP = 0;
 constexpr uint32_t SEM_DOWN = 1;
 constexpr uint32_t SEM_SWAP = 2;
@@ -133,8 +139,11 @@ void kernel_main() {
     const uint32_t work = get_write_ptr(CB_WORK);
     const uint32_t stage = work + ((POS_BYTES + 31) & ~31u);
     const uint32_t keys_addr = stage + STAGE_BLOCKS * 64;
-    const uint32_t out_addr = keys_addr + KEYS * 4;
-    volatile tt_l1_ptr uint32_t* keys = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(keys_addr);
+    const uint32_t cand_addr = keys_addr + KEYS * 4;
+    const uint32_t out_addr = cand_addr + KEYS * 4;
+    // only this core reads and writes its keys and candidates: plain pointers let the loops keep values in registers
+    uint32_t* keys = reinterpret_cast<uint32_t*>(keys_addr);
+    uint32_t* cand = reinterpret_cast<uint32_t*>(cand_addr);
     volatile tt_l1_ptr int32_t* out = reinterpret_cast<volatile tt_l1_ptr int32_t*>(out_addr);
     const uint64_t seg_dst = sel.get_noc_addr(row) + j * SEG * 4;
 
@@ -177,23 +186,23 @@ void kernel_main() {
     }
 
     // radix select: `prefix` holds the chosen digits above bit `sh`, `want` how many of the keys with that
-    // prefix are still to take
+    // prefix are still to take. Each pass counts the keys `src[0 .. live)` with the prefix (all of them at first), then
+    // keeps those with the new digit in `cand`, in place after the first pass.
     uint32_t prefix = 0, want = TOPK, sh = 32;
-    volatile tt_l1_ptr uint32_t* hist = comm.at(HIST);
+    uint32_t* hist = reinterpret_cast<uint32_t*>(comm.base + HIST);
     volatile tt_l1_ptr uint32_t* merged = comm.at(MERGED);
     volatile tt_l1_ptr uint32_t* ctrl = comm.ctrl();
+    const uint32_t* src = keys;
+    uint32_t live = m;
     for (uint32_t pass = 0; pass < 4; ++pass) {
-        const uint32_t hi = sh;  // keys whose bits from `hi` up equal `prefix` compete
         sh -= 8;
         for (uint32_t d = 0; d < BINS; ++d) {
             hist[d] = 0;
         }
-        for (uint32_t k = 0; k < m; ++k) {
-            const uint32_t key = keys[k];
-            if (hi == 32 || (key >> hi) == prefix) {
-                ++hist[(key >> sh) & 255];
-            }
+        for (uint32_t k = 0; k < live; ++k) {
+            ++hist[(src[k] >> sh) & 255];
         }
+        __asm__ volatile("" ::: "memory");  // the histogram is in L1 before the NoC reads it
         comm.merge();
         if (j == 0) {
             uint32_t above = 0, d = 255;
@@ -208,20 +217,24 @@ void kernel_main() {
             ctrl[2] = merged[d] == want - above;  // every key with this prefix is taken
         }
         comm.down();
-        prefix = (prefix << 8) | ctrl[0];
+        const uint32_t digit = ctrl[0];
+        prefix = (prefix << 8) | digit;
         want = ctrl[1];
+        uint32_t kept = 0;
+        for (uint32_t k = 0; k < live; ++k) {
+            const uint32_t key = src[k];
+            cand[kept] = key;
+            kept += ((key >> sh) & 255) == digit;
+        }
+        src = cand;
+        live = kept;
         if (ctrl[2]) {
             break;
         }
     }
 
     // keys above the threshold prefix are taken; of those equal to it, `want` in core order
-    uint32_t above = 0, equal = 0;
-    for (uint32_t k = 0; k < m; ++k) {
-        const uint32_t key = keys[k] >> sh;
-        above += key > prefix;
-        equal += key == prefix;
-    }
+    const uint32_t equal = live;
     volatile tt_l1_ptr uint32_t* slots = comm.at(SLOTS16);
     slots[4 * j] = equal;
     comm.up(SLOTS16 + 16 * j, SLOTS16 + 16 * j, 16);
