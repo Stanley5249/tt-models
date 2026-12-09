@@ -3,7 +3,10 @@
 // with blk = table[i]. Only the blocks up to the lane's last position are copied: the others are not read.
 // With ZERO, the blocks after the lane's last position, up to WB, get zero tiles, so that a masked SDPA over a
 // padded width reads no stale NaN.
-// compile-time args: [TPB, PAGE, ROWS_PER_LANE, BLOCK, ZERO] + accessors (src, table, pos, out)
+// With HALF, the source is the paired indexer cache (see qsa.py): block blk is the upper half (two faces) of tiles
+// (blk / 2) * TPB .. + TPB if blk is even, else their lower half, and goes to the upper half of its output tiles,
+// whose lower half is zero.
+// compile-time args: [TPB, PAGE, ROWS_PER_LANE, BLOCK, ZERO, HALF] + accessors (src, table, pos, out)
 // runtime args: [src, table, pos, out, lane, first block, blocks, TABLE_BYTES, POS_BYTES, WB]
 #include "api/dataflow/dataflow_api.h"
 
@@ -12,7 +15,8 @@ constexpr uint32_t PAGE = get_compile_time_arg_val(1);
 constexpr uint32_t ROWS = get_compile_time_arg_val(2);  // rows per lane: the lane's rows share its table
 constexpr uint32_t BLOCK = get_compile_time_arg_val(3);  // positions per block
 constexpr uint32_t ZERO = get_compile_time_arg_val(4);
-constexpr auto src_args = TensorAccessorArgs<5>();
+constexpr uint32_t HALF = get_compile_time_arg_val(5);
+constexpr auto src_args = TensorAccessorArgs<6>();
 constexpr auto table_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
 constexpr auto pos_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
 constexpr auto out_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
@@ -49,6 +53,12 @@ void kernel_main() {
     if (last < 0) {
         return;
     }
+    if (HALF) {  // the lower halves of the staged tiles stay zero
+        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tiles);
+        for (uint32_t w = 0; w < BATCH * PAGE / 4; ++w) {
+            z[w] = 0;
+        }
+    }
     const uint32_t blocks = uint32_t(last) / BLOCK + 1;
     const uint32_t end = first + count < blocks ? first + count : blocks;
     volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rows_addr);
@@ -56,7 +66,11 @@ void kernel_main() {
     for (uint32_t i = first; i < end; ++i) {
         const uint32_t blk = ids[i];
         for (uint32_t k = 0; k < TPB; ++k) {
-            noc_async_read(src.get_noc_addr(blk * TPB + k), tiles + n * PAGE, PAGE);
+            if (HALF) {
+                noc_async_read(src.get_noc_addr((blk >> 1) * TPB + k) + (blk & 1) * (PAGE / 2), tiles + n * PAGE, PAGE / 2);
+            } else {
+                noc_async_read(src.get_noc_addr(blk * TPB + k), tiles + n * PAGE, PAGE);
+            }
             if (++n == BATCH) {
                 noc_async_read_barrier();
                 const uint32_t base = (lane * WB + i) * TPB + k + 1 - BATCH;

@@ -7,7 +7,8 @@ chip's partial sum, so the block output is whole on both chips.
 The QSA indexer keeps the top 2048 tokens of a context in groups of four, plus the tokens of the
 last, partial group, so up to 2051 tokens it keeps all of them and the attention is dense. Its
 projection shares the QKV program (both chips compute all of it), and its keys live in a paged cache
-next to the KV cache (`ops/qsa.py`). Every step updates that cache; a step whose rows reach past
+next to the KV cache, two blocks to a tile row, with each lane's raw keys in a ring of its own
+(`ops/qsa.py`). Every step updates that cache; a step whose rows reach past
 `DENSE_TOKENS` positions (`AttentionOps.sparse`) scores the groups, gathers the K and V of the
 selected ones into compact caches and attends to those.
 
@@ -275,19 +276,29 @@ class Attention:
         self.idx_gq = gamma("indexer.q_layernorm", idx_order)
         self.idx_gk = gamma("indexer.k_layernorm", idx_order)
 
+    def ring(self) -> ttnn.Tensor:
+        """A lane's raw-key ring of the indexer (see `qsa`)."""
+        return ttnn.zeros(
+            (1, 1, TILE, self.ops.idx_dim),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.ops.place.mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
     def plan(self, prefetcher: Prefetcher):
         """Add the prefetched weights to the plan, in the order of their use."""
         self.prefetcher = prefetcher
         self.qkv_item = self.ops.qkv.prefetch(self.qkv, prefetcher)
         self.wo_item = self.ops.wo.prefetch(self.wo, prefetcher)
 
-    def decode(self, x, step, kv) -> ttnn.Tensor:
+    def decode(self, x, step, kv, rings: list[ttnn.Tensor]) -> ttnn.Tensor:
         """x: the mixed block input as `row_tiles` of B rows -> the block output as `row_tiles`.
 
         step: the step's inputs (`model.Step`): the RoPE rows, the int32 positions `cur_pos` (-1 for
         inactive rows), the page table [B, width] of every row's lane and `lane_table`, that of
         every lane. kv: the paged (k, v, indexer) caches, k and v [blocks, KV heads per chip, block
-        size, head dim].
+        size, head dim]. rings: the raw-key ring of each lane (`ring`).
         """
         ops = self.ops
         place = ops.place
@@ -316,8 +327,8 @@ class Attention:
             self.idx_gq,
             step.idx_rope,
             cur_pos,
-            page_table,
-            idx_cache,
+            rings,
+            step.rows,
             iq,
             ops.idx_heads,
             ops.eps,
@@ -342,6 +353,8 @@ class Attention:
             cur_pos,
             page_table,
             idx_cache,
+            rings,
+            step.rows,
             ops.eps,
         )
         if ops.sparse:
@@ -475,10 +488,12 @@ class Attention:
 
         return norm_rope(q, self.gamma_q), norm_rope(k, self.gamma_k), v, gate, idx
 
-    def _index_fill(self, idx: ttnn.Tensor, cache: ttnn.Tensor, rows: PrefillRows):
-        """Write the keys of the groups the pass completes and the raw keys of its last,
-        incomplete group to the indexer cache (see `qsa`). A group that starts before the pass
-        takes its first raw keys from the cache's ring. idx: `project`'s indexer columns."""
+    def _index_fill(
+        self, idx: ttnn.Tensor, cache: ttnn.Tensor, ring: ttnn.Tensor, rows: PrefillRows
+    ):
+        """Write the keys of the groups the pass completes to the indexer cache and the raw keys
+        of its last, incomplete group to the lane's ring (see `qsa`). A group that starts before
+        the pass takes its first raw keys from the ring. idx: `project`'s indexer columns."""
         ops = self.ops
         mesh = ops.place.mesh
         D, group = ops.idx_dim, qsa.GROUP
@@ -499,11 +514,6 @@ class Attention:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
 
-        def slot(p: int, ring: bool) -> int:  # the cache row of group p (or raw key p)
-            if ring:
-                return rows.blocks[p // 64] * TILE + qsa.SLOTS + p % qsa.SLOTS
-            return rows.blocks[p // qsa.SLOTS] * TILE + p % qsa.SLOTS
-
         if stop > start:
             n = stop - start
             # the most groups a pass of T rows completes, so that the shapes depend on T only
@@ -520,11 +530,7 @@ class Attention:
                     pool[0, 0, i, col] = 1.0 / group
             src = raw
             if before:
-                b = rows.blocks[group * start // 64]
-                ring = ttnn.slice(cache, [b, 0, 0, 0], [b + 1, 1, TILE, D])
-                ring = ttnn.reshape(ring, [1, 1, TILE, D])
                 src = ttnn.concat([ring, raw], dim=2)
-                ring.deallocate(True)
             weights = put(pool)
             pooled = ttnn.matmul(
                 weights, src, dtype=ttnn.bfloat16, compute_kernel_config=HIFI4
@@ -543,16 +549,18 @@ class Attention:
             keys = apply_rope(normed, cos, sin)
             for t in (normed, cos, sin):
                 t.deallocate(True)
-            qsa.write_rows(
-                mesh, keys, [slot(g, False) for g in range(start, stop)], cache
-            )
+            slots = [
+                qsa.cache_row(rows.blocks[g // qsa.SLOTS], g % qsa.SLOTS)
+                for g in range(start, stop)
+            ]
+            qsa.write_rows(mesh, keys, slots, cache)
             keys.deallocate(True)
         tail = range(max(group * stop, first), end)
         if tail:
             targets = [-1] * (tail[-1] - first + 1)
             for p in tail:
-                targets[p - first] = slot(p, True)
-            qsa.write_rows(mesh, raw, targets, cache)
+                targets[p - first] = qsa.SLOTS + p % qsa.SLOTS
+            qsa.write_rows(mesh, raw, targets, ring)
         raw.deallocate(True)
 
     def _index_queries(self, idx: ttnn.Tensor, rows: PrefillRows) -> ttnn.Tensor:
@@ -629,6 +637,7 @@ class Attention:
             1,
             1,
             blocks,
+            half=True,
         )
         assert ops.n_kv == 1
         tiles_per_block = (BLOCK // TILE) * (dim // TILE)
@@ -785,7 +794,7 @@ class Attention:
         sel.deallocate(True)
         pos.deallocate(True)
 
-    def fill(self, x, kv, rows: PrefillRows):
+    def fill(self, x, kv, rows: PrefillRows, ring: ttnn.Tensor):
         """Only write the K and V of the rows of x [1, 1, T, H] to the caches."""
         k_cache, v_cache, idx_cache = kv
         q, k, v, gate, idx = self.project(x, rows)
@@ -793,12 +802,12 @@ class Attention:
         gate.deallocate(True)
         for t, cache in ((k, k_cache), (v, v_cache)):
             _fill(cache, _on_grid(t, rows, cache), rows)
-        self._index_fill(idx, idx_cache, rows)
+        self._index_fill(idx, idx_cache, ring, rows)
         idx.deallocate(True)
 
-    def prefill(self, x, kv, rows: PrefillRows) -> ttnn.Tensor:
+    def prefill(self, x, kv, rows: PrefillRows, ring: ttnn.Tensor) -> ttnn.Tensor:
         """x: the mixed block input [1, 1, T, H] -> the block output, on both chips. Writes the K
-        and V of the rows to the caches."""
+        and V of the rows to the caches; ring: the lane's raw-key ring."""
         k_cache, v_cache, idx_cache = kv
         ops = self.ops
         T, lead = x.shape[2], rows.lead
@@ -806,7 +815,7 @@ class Attention:
         k, v = (_on_grid(t, rows, c) for t, c in ((k, k_cache), (v, v_cache)))
         for t, cache in ((k, k_cache), (v, v_cache)):
             _fill(cache, t, rows)
-        self._index_fill(idx, idx_cache, rows)
+        self._index_fill(idx, idx_cache, ring, rows)
         if rows.first + rows.count > DENSE_TOKENS:
             iq = self._index_queries(idx, rows)
             idx.deallocate(True)

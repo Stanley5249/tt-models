@@ -63,11 +63,15 @@ void kernel_main() {
         noc_async_read(table.get_noc_addr(b * PER_LANE), table_l1, TABLE_BYTES);
         noc_async_read_barrier();
         for (uint32_t i = j; i < nb; i += NCORES) {
-            const uint32_t first = blocks[i] * qsa_score::KT;
+            // the block's 16 keys are one half (two faces) of each tile of its tile row; the other half of the
+            // CB tiles keeps whatever it holds, whose scores the select ignores
+            const uint32_t first = (blocks[i] >> 1) * qsa_score::KT;
+            const uint32_t half = (blocks[i] & 1) * (qsa_score::BF16_TILE / 2);
             cb_reserve_back(qsa_score::CB_K, qsa_score::KT);
             const uint32_t k_l1 = get_write_ptr(qsa_score::CB_K);
             for (uint32_t c = 0; c < qsa_score::KT; ++c) {
-                noc_async_read(cache.get_noc_addr(first + c), k_l1 + c * qsa_score::BF16_TILE, qsa_score::BF16_TILE);
+                noc_async_read(
+                    cache.get_noc_addr(first + c) + half, k_l1 + c * qsa_score::BF16_TILE, qsa_score::BF16_TILE / 2);
             }
             noc_async_read_barrier();
             cb_push_back(qsa_score::CB_K, qsa_score::KT);

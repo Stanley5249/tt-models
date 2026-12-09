@@ -1,5 +1,6 @@
 // QSA compression, writer: the key of the group a row completes (row 0 of the output tiles) goes to row g % 16 of
-// the block's indexer cache tile row; the outputs of rows that complete no group are dropped.
+// the block's half of its indexer cache tile row (see qsa.py); the outputs of rows that complete no group are
+// dropped.
 // compile-time args: [cb_out, cols_t, POS_BYTES, TABLE_BYTES] + accessors (pos, table, cache)
 // runtime args: [pos, table, cache, user]
 #include "api/dataflow/dataflow_api.h"
@@ -41,9 +42,9 @@ void kernel_main() {
     co.wait_front(cols_t);
     if (write) {
         const uint32_t src = get_read_ptr(cb_out);
-        const uint32_t off = ((uint32_t(p) / 4) & 15) * 32;
+        const uint32_t off = (block & 1) * 2 * face_bytes + ((uint32_t(p) / 4) & 15) * 32;
         for (uint32_t c = 0; c < cols_t; ++c) {
-            const uint64_t dst = cache.get_noc_addr(block * cols_t + c) + off;
+            const uint64_t dst = cache.get_noc_addr((block >> 1) * cols_t + c) + off;
             noc_async_write(src + c * tile_bytes, dst, 32);
             noc_async_write(src + c * tile_bytes + face_bytes, dst + face_bytes, 32);
         }

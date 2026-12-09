@@ -61,6 +61,7 @@ from tt_models.models.qwen4.linear_attention import (
     fetched,
 )
 from tt_models.models.qwen4.moe import Moe, MoeOps
+from tt_models.models.qwen4.ops import qsa
 from tt_models.models.qwen4.ops.gdn import GdnCache
 from tt_models.models.qwen4.ops.hyper import (
     HyperMix,
@@ -242,10 +243,13 @@ class DecoderLayer:
         self.moe.plan(prefetcher)
 
     def new_state(self) -> list:
-        """A lane's recurrent state of the layer: the GdnCache if any, then the PLE history if any."""
+        """A lane's state of the layer: the GdnCache or the indexer's raw-key ring, then the PLE
+        history if any."""
         state = []
         if self.linear_attn is not None:
             state.append(self.linear_attn.cache())
+        if self.self_attn is not None:
+            state.append(self.self_attn.ring())
         if self.ple is not None:
             state.append(self.ple.history())
         return state
@@ -256,7 +260,7 @@ class DecoderLayer:
             return None
         ops = self.ops.attention
         shapes = [(blocks, ops.n_kv, block_size, ops.dim)] * 2
-        shapes.append((blocks, 1, TILE, ops.idx_dim))
+        shapes.append((qsa.cache_blocks(blocks), 1, TILE, ops.idx_dim))
         dtypes = [*ops.kv_dtypes, ttnn.bfloat16]
         return tuple(
             ttnn.zeros(
@@ -291,7 +295,7 @@ class DecoderLayer:
             out = self.linear_attn.decode(mixed, [s[0] for s in states], step.meta)
         else:
             assert self.self_attn is not None
-            out = self.self_attn.decode(mixed, step, kv)
+            out = self.self_attn.decode(mixed, step, kv, [s[0] for s in states])
         mixed.deallocate(True)
         fetch = fetched(self.prefetcher, self.mlp_item)
         if hyper.can_route(tile_rows(x2)):
@@ -324,7 +328,7 @@ class DecoderLayer:
             out = self.linear_attn.prefill(mixed, state[0], batch.mask, batch.tail)
         else:
             assert self.self_attn is not None
-            out = self.self_attn.prefill(mixed, kv, batch.rows)
+            out = self.self_attn.prefill(mixed, kv, batch.rows, state[0])
         mixed.deallocate(True)
         mixed, x3, w2 = hyper.prefill(x2, self.mlp_hyper, out, w1)
         _free(out, w1)
@@ -380,6 +384,7 @@ class Drafter:
     def __init__(self, loader, weights: Weights, cfg, ops: Ops):
         self.ops = ops
         self.mesh = loader.mesh
+        self.rings: list[ttnn.Tensor] = []  # each lane's raw-key ring of the indexer
         self.streams, self.hidden = cfg.hc_count, cfg.hidden_size
         self.eps = cfg.rms_norm_eps
         S, H = self.streams, self.hidden
@@ -438,7 +443,8 @@ class Drafter:
         )
         emb = ttnn.matmul(en, self.fc_embedding, compute_kernel_config=HIFI3)
         x = from_streams(ttnn.add(branch, emb), S, H, rows)
-        x, y, w = self.layer.decode(x, None, None, step, [[]] * step.lanes, kv)
+        states = [[ring] for ring in self.rings[: step.lanes]]
+        x, y, w = self.layer.decode(x, None, None, step, states, kv)
         if pick:
             picked = [
                 pick_rows(self.ops.place, t, step.pick, step.lanes) for t in (x, y, w)
@@ -453,7 +459,7 @@ class Drafter:
         hs.deallocate(True)
         return mixed
 
-    def prefill(self, streams, embed, batch: Prefill, kv):
+    def prefill(self, streams, embed, batch: Prefill, kv, lane: int):
         """Write the KV cache of the rows of a prefill pass: streams, the target's residual
         [1, S, T, H] after the final mix; embed [1, 1, T, H], the embeddings of the next tokens.
         The drafts of these rows are not needed, so the layer stops at its attention's K and V."""
@@ -475,7 +481,7 @@ class Drafter:
         mixed, _, w = self.ops.hyper.prefill(x, layer.attn_hyper)
         _free(x, w)
         assert layer.self_attn is not None
-        layer.self_attn.fill(mixed, kv, batch.rows)
+        layer.self_attn.fill(mixed, kv, batch.rows, self.rings[lane])
         mixed.deallocate(True)
 
 
@@ -541,6 +547,10 @@ class Qwen4TT:
             layer.plan(self.prefetcher)
         self.final_hyper = ops.upload_hyper(weights, PREFIX + "hyper_connection_mixer.")
         self.drafter = Drafter(loader, weights, cfg, ops) if mtp else None
+        if self.drafter is not None:
+            attn = self.drafter.layer.self_attn
+            assert attn is not None
+            self.drafter.rings = [attn.ring() for _ in range(lanes)]
 
         table = weights.tensor("lm_head.weight")
         # the target head keeps each row's largest logits, for sampled verification
@@ -629,7 +639,9 @@ class Qwen4TT:
         layers += self.drafter is not None
         elements = layers * ops.n_kv * self.block_size * ops.dim
         kv = sum(elements * KV_BYTES[d] // 1024 for d in ops.kv_dtypes)
-        return kv + layers * TILE * ops.idx_dim * 2  # the indexer cache, BF16
+        return (
+            kv + layers * TILE * ops.idx_dim
+        )  # half a tile row of the indexer cache, BF16
 
     def _recurrent(self, lane: int) -> list[ttnn.Tensor]:
         """A lane's state besides the attention caches: GDN and PLE histories."""
@@ -637,6 +649,8 @@ class Qwen4TT:
         for state in self.states[lane]:
             for t in state:
                 out += vars(t).values() if isinstance(t, GdnCache) else [t]
+        if self.drafter is not None:
+            out.append(self.drafter.rings[lane])
         return out
 
     def reset(self, lane: int = 0):
@@ -957,7 +971,7 @@ class Qwen4TT:
             streams = ttnn.add(x, yw)
             yw.deallocate(True)
             embed = put(embeddings(after))
-            self.drafter.prefill(streams, embed, batch, self.draft_kv)
+            self.drafter.prefill(streams, embed, batch, self.draft_kv, lane)
             _free(streams, embed)
         _free(x, y, w)
         s.tokens += rows
@@ -1235,7 +1249,10 @@ class Qwen4TT:
                 if first < 0 or key_blocks(-(-end // KEY_BLOCK)) != blocks:
                     continue
                 out = attention.prefill(
-                    x, self.kv[i], self._prefill_rows(0, first, rows, rows)
+                    x,
+                    self.kv[i],
+                    self._prefill_rows(0, first, rows, rows),
+                    self.states[0][i][0],
                 )
                 out.deallocate(True)
             x.deallocate(True)

@@ -4,9 +4,11 @@ The indexer of an attention layer keeps one key per group of four tokens: the me
 normalized and rotated at the group's first position. A query scores every complete group before it and attends
 to the tokens of the `TOPK` best groups and of its own, incomplete group.
 
-The keys live in a paged cache next to the KV cache, with the same page tables: block i of a sequence (positions
-64 i .. 64 i + 63) holds the keys of its 16 groups in rows 0-15 of a [32, 128] tile row, and the raw keys of its
-positions p in rows 16 + p % 16, a ring that holds the raw keys of an incomplete group until it completes.
+The keys live in a paged cache next to the KV cache, with the same page tables. Cache block b (positions
+64 i .. 64 i + 63 of a sequence whose table entry i is b) holds the keys of its 16 groups in half of the [32, 128]
+tile row b // 2: rows 0-15 (the upper two faces of each tile) if b is even, else rows 16-31. Each lane keeps the raw
+keys of its positions p in rows 16 + p % 16 of a ring [1, 1, 32, 128] of its own, which holds the raw keys of an
+incomplete group until it completes.
 """
 
 from pathlib import Path
@@ -33,6 +35,16 @@ def _kernel(name: str, *args, **kwargs):
     return kernel(str(KERNELS / name), *args, **kwargs)
 
 
+def cache_blocks(blocks: int) -> int:
+    """The tile rows of an indexer cache of `blocks` blocks."""
+    return -(-blocks // 2)
+
+
+def cache_row(block: int, group: int) -> int:
+    """The cache row of a block's group (`write_rows`)."""
+    return (block // 2) * TILE + (block % 2) * SLOTS + group
+
+
 def seg_ints(topk: int = TOPK) -> int:
     """Ints per core segment of a `select` row: its count, then its group ids, to 32 bytes."""
     return -(-(topk + 1) // 8) * 8
@@ -50,18 +62,20 @@ def gather_pages(
     blocks: int,
     block: int = 64,
     zero_rest: bool = False,
+    half: bool = False,
 ):
     """Copy the blocks of every lane's table (row `lane * rows_per_lane` of `table`) up to the lane's
     last position in `pos` (int32 [rows]) from the paged `src` into `out`: lane b's block i to tiles
     (b * blocks + i) * tiles_per_block on. The cores split each lane's blocks. With `zero_rest`,
-    the lane's later blocks up to `blocks` are zeros."""
+    the lane's later blocks up to `blocks` are zeros. With `half`, src is an indexer cache, whose
+    blocks take half a tile row each: they go to the upper half of their output tiles."""
     page = TILE_BYTES[src.dtype]
     per_lane = max(1, len(cores) // lanes)
     split = -(-blocks // per_lane)
     where = core_set(cores[: per_lane * lanes])
     table_bytes = table.shape[-1] * 4
     pos_bytes = pos.shape[-1] * 4
-    ct = [tiles_per_block, page, rows_per_lane, block, int(zero_rest)]
+    ct = [tiles_per_block, page, rows_per_lane, block, int(zero_rest), int(half)]
     ct += accessor_args(src, table, pos, out)
     addr = [t.buffer_address() for t in (src, table, pos, out)]
     rt = {}
@@ -369,16 +383,17 @@ def indexer_heads(
     gamma: ttnn.Tensor,
     rope: tuple[ttnn.Tensor, ttnn.Tensor],
     pos: ttnn.Tensor,
-    table: ttnn.Tensor,
-    cache: ttnn.Tensor,
+    rings: list[ttnn.Tensor],
+    rows_per_lane: int,
     q: ttnn.Tensor,
     heads: int,
     eps: float,
 ):
     """From the `row_tiles` projection x of B rows, whose indexer columns start at column tile
     `col_base` (heads query heads, then the raw key, KEY_DIM each): the normalized, rotated query
-    heads into rows 4 b + h of q [rows, KEY_DIM] (bf16 TILE), and the raw keys into the indexer
-    cache's ring (see the module docstring). rope: the step's cos / sin rows [1, 1, 32, KEY_DIM]."""
+    heads into rows 4 b + h of q [rows, KEY_DIM] (bf16 TILE), and the raw keys into the rings of
+    their lanes (see the module docstring), `rows_per_lane` rows per lane. rope: the step's cos /
+    sin rows [1, 1, 32, KEY_DIM]."""
     from tt_models.models.gemma4.ops.program import compute_config, tile_rows
 
     batch = tile_rows(x)
@@ -392,18 +407,18 @@ def indexer_heads(
     cos, sin = rope
     reader_ct = [0, 3, 5, 6, 7, cols, heads, col_base]
     reader_ct += accessor_args(x, gamma, cos, sin)
-    pos_bytes, table_bytes = pos.shape[-1] * 4, table.shape[-1] * 4
-    writer_ct = [16, cols, heads, pos_bytes, table_bytes]
-    writer_ct += accessor_args(q, pos, table, cache)
+    pos_bytes = pos.shape[-1] * 4
+    writer_ct = [16, cols, heads, pos_bytes] + accessor_args(q, pos, rings[0])
     compute_ct = [0, 16, 3, 5, 6, 7, 8, 9, cols, cols // 2]
     compute_ct += _norm_constants(eps, KEY_DIM) + [10]
     raddr = [t.buffer_address() for t in (x, gamma, cos, sin)]
-    waddr = [t.buffer_address() for t in (q, pos, table, cache)]
+    waddr = [t.buffer_address() for t in (q, pos)]
     reader_rt, writer_rt, compute_rt = {}, {}, {}
     for i, core in enumerate(cores):
         user, t = i // 2, 2 * (i % 2)
+        ring = rings[min(user // rows_per_lane, len(rings) - 1)]
         reader_rt[core] = raddr + [user, t, 1]
-        writer_rt[core] = waddr + [user, t]
+        writer_rt[core] = waddr + [ring.buffer_address(), user, t]
         compute_rt[core] = [t, 1]
     kernels = [
         _kernel(
@@ -431,7 +446,7 @@ def indexer_heads(
         ),
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    return ttnn.generic_op([x, gamma, cos, sin, q, pos, table, cache], program)
+    return ttnn.generic_op([x, gamma, cos, sin, q, pos, *rings], program)
 
 
 def indexer_compress(
@@ -442,10 +457,12 @@ def indexer_compress(
     pos: ttnn.Tensor,
     table: ttnn.Tensor,
     cache: ttnn.Tensor,
+    rings: list[ttnn.Tensor],
+    rows_per_lane: int,
     eps: float,
 ):
     """The key of the group that each of the `rows` rows completes (pos % 4 == 3) from the raw keys
-    of the cache's ring, into the cache. rope: per row the cos / sin row of position pos - 3."""
+    of its lane's ring, into the cache. rope: per row the cos / sin row of position pos - 3."""
     from tt_models.models.gemma4.ops.program import compute_config
 
     cols = KEY_DIM // TILE
@@ -460,8 +477,8 @@ def indexer_compress(
     stage = 64 + -(-pos_bytes // 32) * 32 + 2 * KEY_DIM * 2
     cbs += [cb(i, 1, ttnn.uint32, where, page_size=stage) for i in (17, 18)]
     cos, sin = rope
-    io_r = [gamma, cos, sin, pos, table, cache]
-    reader_ct = [0, 1, 3, 5, 6, 7, cols, pos_bytes, table_bytes] + accessor_args(*io_r)
+    io_r = [gamma, cos, sin, pos]
+    reader_ct = [0, 1, 3, 5, 6, 7, cols, pos_bytes] + accessor_args(*io_r, rings[0])
     writer_ct = [16, cols, pos_bytes, table_bytes] + accessor_args(pos, table, cache)
     compute_ct = [0, 1, 2, 16, 3, 5, 6, 7, 8, 9, 10, cols, cols // 2]
     compute_ct += _norm_constants(eps, KEY_DIM)
@@ -473,7 +490,11 @@ def indexer_compress(
             where,
             ttnn.ReaderConfigDescriptor(),
             reader_ct,
-            {c: raddr + [u] for u, c in enumerate(cores)},
+            {
+                c: raddr
+                + [rings[min(u // rows_per_lane, len(rings) - 1)].buffer_address(), u]
+                for u, c in enumerate(cores)
+            },
         ),
         _kernel(
             "qsa_compress_writer.cpp",
@@ -491,12 +512,12 @@ def indexer_compress(
         ),
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    return ttnn.generic_op(io_r, program)
+    return ttnn.generic_op([*io_r, table, cache, *rings], program)
 
 
 def write_rows(mesh, src: ttnn.Tensor, rows: list[int], cache: ttnn.Tensor):
-    """Row i of src [N, KEY_DIM] (bf16 TILE) to the indexer cache row `rows[i]` (block * 32 + row,
-    -1 skips it), on one core (see qsa_rows.cpp)."""
+    """Row i of src [N, KEY_DIM] (bf16 TILE) to row `rows[i]` of the indexer cache (`cache_row`) or of
+    a ring (-1 skips it), on one core (see qsa_rows.cpp)."""
     import torch
 
     n = len(rows)
