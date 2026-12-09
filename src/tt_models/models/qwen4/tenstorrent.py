@@ -102,11 +102,9 @@ class Qwen4Config(BaseModel):
     # Most sequence states kept in host memory besides those, 112 MB each. Saving one takes about
     # 1 ms and restoring one 9 ms, which beats computing a long prompt again.
     host_snapshots: int = Field(default=8, ge=0)
-    # The paged KV caches' data type: "bf16", "bfp8", "bfp4", or the K and V types as "bfp8/bfp4".
-    # BFP8 matches BF16's accuracy at half the memory; BFP4 V costs about 30% more KL, BFP4 K more.
-    kv_dtype: str = Field(
-        default="bfp8", pattern=r"^(bf16|bfp8|bfp4)(/(bf16|bfp8|bfp4))?$"
-    )
+    # The paged K and V caches' data type, "bf16", "bfp8" or "bfp4"; a step writes both in one
+    # fused update, which needs one type. BFP8 matches BF16's accuracy at half the memory.
+    kv_dtype: str = Field(default="bfp8", pattern=r"^(bf16|bfp8|bfp4)$")
     # Log every step's lanes, tokens and time.
     timing: bool = False
 

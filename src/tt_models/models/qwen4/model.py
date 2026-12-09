@@ -99,9 +99,8 @@ KV_BYTES = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}
 
 
 def kv_dtypes(name: str) -> tuple:
-    """The (k, v) cache dtypes of "bfp8" or "bfp8/bfp4" (k, then v)."""
-    k, _, v = name.partition("/")
-    return DTYPES[k], DTYPES[v or k]
+    """The (k, v) cache dtypes of "bfp8": one type, since a step writes both in one update."""
+    return DTYPES[name], DTYPES[name]
 
 
 TRASH = 0  # the cache block that padding rows write, which no sequence uses

@@ -209,7 +209,7 @@ def main() -> None:
     d.add_argument("--widths", type=int, nargs="+", default=[1, 2, 4, 8])
     d.add_argument("--prefill", nargs="+", default=["0"])
     d.add_argument("--out", type=Path)
-    d.add_argument("--kv-dtype", default="bf16", help="bf16, bfp8, bfp4 or k/v")
+    d.add_argument("--kv-dtype", default="bf16", help="bf16, bfp8 or bfp4")
     args = p.parse_args()
     torch.set_num_threads(16)
     reference(args) if args.command == "reference" else device(args)
