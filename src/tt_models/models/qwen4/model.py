@@ -161,6 +161,8 @@ class Step:
     rows: int  # per lane
     blocks: int  # cache blocks of a sequence
     tables: list | None = None  # the host value of `page_table`
+    # the host values of the other inputs, so that a write of the same values can be skipped
+    written: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -799,8 +801,8 @@ class Qwen4TT:
     def load_positions(self, step: Step, spans: dict[int, tuple[int, int]]):
         """Write the positions of a step whose lane b runs `spans[b]` = (first position, active
         rows): first, first + 1, ... They do not depend on the tokens, so the host writes them while
-        the graph before the step runs. The other rows are inactive: they write no cache and route
-        to no expert."""
+        the graph before the step runs (see `run`). The other rows are inactive: they write no cache
+        and route to no expert. Inputs that already hold their values are not written again."""
         T = step.rows
         rope, pos = [], []
         for b in range(step.lanes):
@@ -810,19 +812,23 @@ class Qwen4TT:
                 p = min(first + t, self.max_seq_len - 1)
                 rope.append(p)
                 pos.append(p if t < active else -1)
-        self._ints(step.cur_pos, pos)
-        for t, rows in zip(step.rope[:2], self.rope_rows(rope), strict=True):
-            self._write(t, rows)
-        groups = [p // GROUP * GROUP for p in rope]
-        for tables, at in ((step.idx_rope, rope), (step.group_rope, groups)):
-            for t, rows in zip(tables, self.rope_rows(at, KEY_DIM), strict=True):
+        if step.written.get("pos") != pos:
+            self._ints(step.cur_pos, pos)
+            for t, u in enumerate(step.update_pos or []):
+                self._ints(u, [p if r % T == t else -1 for r, p in enumerate(pos)])
+            step.written["pos"] = pos
+        if step.written.get("rope") != rope:
+            for t, rows in zip(step.rope[:2], self.rope_rows(rope), strict=True):
                 self._write(t, rows)
+            groups = [p // GROUP * GROUP for p in rope]
+            for tables, at in ((step.idx_rope, rope), (step.group_rope, groups)):
+                for t, rows in zip(tables, self.rope_rows(at, KEY_DIM), strict=True):
+                    self._write(t, rows)
+            step.written["rope"] = rope
         tables = [self._table(b) for b in range(step.lanes)]
         if tables != step.tables:
             self._ints(step.page_table, [t for t in tables for _ in range(T)])
             step.tables = tables
-        for t, u in enumerate(step.update_pos or []):
-            self._ints(u, [p if r % T == t else -1 for r, p in enumerate(pos)])
 
     def load_state(self, step: Step, running: set[int]):
         """Write how much of each lane's last target step continues: the lanes in `running` run
@@ -836,6 +842,10 @@ class Qwen4TT:
             )
             keep = s.keep if b in running else None
             keeps.append((keep, s.last_rows, s.ple_where))
+        values = (meta[0, 0, :, :3].flatten().tolist(), keeps)
+        if step.written.get("state") == values:
+            return
+        step.written["state"] = values
         self._write(step.meta, meta, ttnn.uint32)
         if self.ple_block is not None:
             value = self.ple_block.keep_host(keeps)
@@ -1316,6 +1326,13 @@ class Qwen4TT:
             )
             return {}
         firsts = {b: self.lanes[b].position for b in entries}
+        if (
+            depth
+        ):  # while the target runs: the drafter's positions, if it keeps every row
+            self.load_positions(
+                self.draft_steps[config],
+                {b: (firsts[b], len(e.tokens)) for b, e in entries.items()},
+            )
         if all(e.next_token is not None for e in entries.values()):
             for b, e in entries.items():
                 assert not e.verify
@@ -1328,20 +1345,71 @@ class Qwen4TT:
             return {}
         result, after = self._pick(entries, out, firsts, config)
         if depth:
-            lists = self._draft(config, firsts, after)
-            samplings = {
-                b: e.sampling or GREEDY
-                for b, e in entries.items()
-                if e.next_token is None
-            }
-            picks = {b: b * T + len(after[b]) - 1 for b in samplings}
-            for b in samplings:
-                self.proposals[b] = []
-            first = self._propose(lists, L * T, picks, samplings)
-            drafting = {b: [t] for b, t in first.items()}
-            for b, drafts in self.chain(drafting, depth, L, samplings).items():
+            for b, drafts in self._drafts(
+                entries, config, firsts, after, depth
+            ).items():
                 result[b] = (result[b][0], drafts)
         return result
+
+    def _drafts(
+        self,
+        entries: dict[int, Entry],
+        config: tuple[int, int],
+        firsts: dict[int, int],
+        after: dict[int, list[int]],
+        depth: int,
+    ) -> dict[int, list[int]]:
+        """The drafts after the kept rows of the lanes that sample: the drafter on the rows
+        (`_draft`), then chained drafts. While the first draft runs, the host writes the inputs of
+        the next graph."""
+        L, T = config
+        lists = self._draft(config, firsts, after)
+        samplings = {
+            b: e.sampling or GREEDY for b, e in entries.items() if e.next_token is None
+        }
+        picks = {b: b * T + len(after[b]) - 1 for b in samplings}
+        for b in samplings:
+            self.proposals[b] = []
+        goals = {b: self._goal(b, depth) for b in samplings}
+        follow = len(samplings) == len(entries)
+        if depth > 1:
+            self._chain_positions(L, dict.fromkeys(samplings, 0), goals)
+        elif follow:
+            self._next_target(goals)
+        first = self._propose(lists, L * T, picks, samplings)
+        drafting = {b: [t] for b, t in first.items()}
+        return self.chain(drafting, depth, L, samplings, follow)
+
+    def _goal(self, lane: int, depth: int) -> int:
+        """The drafts a lane makes after its last kept row: `depth`, or its room left."""
+        return min(depth, self.max_seq_len - self.lanes[lane].position)
+
+    def _chain_positions(
+        self, lanes: int, made: dict[int, int], goals: dict[int, int]
+    ) -> bool:
+        """Write the positions of the chained draft after each lane's `made` drafts. Returns
+        whether a lane chains on."""
+        spans = {
+            b: (self.lanes[b].position + n, 1)
+            for b, n in made.items()
+            if n + 1 < goals[b]
+        }
+        if spans:
+            self.load_positions(self.draft_steps[lanes,], spans)
+        return bool(spans)
+
+    def _next_target(self, goals: dict[int, int]):
+        """Write the positions and states of the target step that most likely comes next, while
+        the drafter runs: each lane verifies its drafts from its position."""
+        rows = {b: 1 + max(1, g) for b, g in goals.items()}
+        lanes, width = 1 + max(rows), max(rows.values())
+        if not any(c[0] >= lanes and c[1] >= width for c in self.steps):
+            return
+        step = self.steps[self.config(lanes, width)]
+        self.load_positions(
+            step, {b: (self.lanes[b].position, r) for b, r in rows.items()}
+        )
+        self.load_state(step, set(rows))
 
     def _propose(
         self, lists, rows: int, picks: dict[int, int], samplings: dict[int, Sampling]
@@ -1416,14 +1484,16 @@ class Qwen4TT:
         depth: int,
         lanes: int,
         samplings: dict[int, Sampling] | None = None,
+        follow: bool = False,
     ) -> dict[int, list[int]]:
         """Extend each lane's drafts of the token at its position by drafts from the last one, up to
-        `depth` or the end of the lane's room, picked as `_propose` does."""
+        `depth` or the end of the lane's room, picked as `_propose` does. While a draft runs, the
+        host writes the positions of the next one, and after the last one with `follow` those of
+        the next target step (`_next_target`): the command queue runs the writes after the
+        graph."""
         samplings = samplings or dict.fromkeys(drafts, GREEDY)
         step = self.draft_steps.get((lanes,))
-        goal = {
-            b: min(depth, self.max_seq_len - self.lanes[b].position) for b in drafts
-        }
+        goal = {b: self._goal(b, depth) for b in drafts}
         while True:
             live = [b for b, d in drafts.items() if len(d) < goal[b]]
             if not live:
@@ -1434,6 +1504,9 @@ class Qwen4TT:
             tokens = [drafts[b][-1] if b in spans else 0 for b in range(lanes)]
             self.load_tokens(step, tokens, target=False)
             lists = self.launch(("draft", lanes, self.sparse))
+            made = {b: len(drafts[b]) for b in live}
+            if not self._chain_positions(lanes, made, goal) and follow:
+                self._next_target(goal)
             got = self._propose(lists, lanes, {b: b for b in live}, samplings)
             for b in live:
                 drafts[b].append(got[b])
