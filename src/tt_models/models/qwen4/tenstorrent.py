@@ -84,10 +84,11 @@ class Qwen4Config(BaseModel):
 
     # Most sequence states kept on the device for prefix reuse, 56 MB per chip each, besides one
     # per lane at its last block boundary. The model keeps fewer if the DRAM left after the
-    # weights, lanes and a minimal KV cache does not hold them.
-    snapshots: int = Field(default=2, ge=0)
+    # weights, lanes and a minimal KV cache does not hold them. None by default: the KV cache
+    # gets the DRAM.
+    snapshots: int = Field(default=0, ge=0)
     # Most sequence states kept in host memory besides those, 112 MB each. Saving one takes about
-    # 50 ms and restoring one 9 ms, which beats computing a long prompt again.
+    # 1 ms and restoring one 9 ms, which beats computing a long prompt again.
     host_snapshots: int = Field(default=8, ge=0)
     # The paged KV caches' data type: "bf16", "bfp8", "bfp4", or the K and V types as "bfp8/bfp4".
     # BFP8 matches BF16's accuracy at half the memory; BFP4 V costs about 30% more KL, BFP4 K more.

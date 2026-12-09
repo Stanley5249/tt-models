@@ -36,7 +36,7 @@ serve-qwen4 drafts="3" seqs="4" checkpoint="Qwen/Qwen4-35B-A3B" revision="e45bb9
         --trust-remote-code \
         --max-num-seqs "{{ seqs }}" \
         --block-size 64 \
-        --max-model-len {{ if seqs == "1" { "131072" } else { "16384" } }} \
+        --max-model-len {{ if seqs == "1" { "131072" } else { "32768" } }} \
         --max-num-batched-tokens 2048 \
         --no-async-scheduling \
         --enable-auto-tool-choice \

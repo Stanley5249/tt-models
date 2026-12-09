@@ -2,9 +2,9 @@
 what else the server is doing.
 
     pixi run python scripts/serve/serve_check.py [--url http://127.0.0.1:8000] \\
-        [check ...]
+        [--model qwen4] [check ...]
 
-Needs a running `just serve-gemma4`. Every check but tools compares greedy token ids
+Needs a running `just serve-gemma4`, or another server with `--model`. Every check but tools compares greedy token ids
 with the same request run alone:
 
 - isolation: sixteen chat requests at once (four prompts, each stopping at four
@@ -536,8 +536,10 @@ EXTRA_CHECKS = {"preempt": check_preempt}
 
 
 def main():
+    global MODEL  # noqa: PLW0603 - every check reads it
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8000")
+    ap.add_argument("--model", default=MODEL, help="the served model name")
     ap.add_argument(
         "checks",
         nargs="*",
@@ -545,6 +547,7 @@ def main():
         f"{', '.join(CHECKS)})",
     )
     args = ap.parse_args()
+    MODEL = args.model
     known = CHECKS | EXTRA_CHECKS
     unknown = set(args.checks) - set(known)
     if unknown:
