@@ -2,7 +2,7 @@
 
 One file per decision, named `YYYY-MM-DD-short-topic.md` after the day the decision was made. Data the doc cites sits in the folder of the same name. Keep measured results and their conditions in the experiment record. Reports can cite selected results. README and serving docs link to the records.
 
-For the integrated Gemma 4 backend, start with [the integration record](2026-11-29-gemma4-integration.md). For Qwen4, start with [the consolidation record](2026-12-08-qwen4-consolidation.md), then the [agentic serving](2026-12-09-qwen4-agentic-serving.md) , [round 2](2026-12-09-qwen4-agent-serving-round-2.md) and [round 3](2026-12-09-qwen4-serving-round-3.md) records. For the earlier profiling work, start with [the optimization reports](../reports/README.md).
+For the integrated Gemma 4 backend, start with [the integration record](2026-11-29-gemma4-integration.md). For Qwen4, start with [the consolidation record](2026-12-08-qwen4-consolidation.md), then the [agentic serving](2026-12-09-qwen4-agentic-serving.md), [round 2](2026-12-09-qwen4-agent-serving-round-2.md) [round 3](2026-12-09-qwen4-serving-round-3.md) and [decode bounds](2026-12-09-qwen4-decode-bounds.md) records. For the earlier profiling work, start with [the optimization reports](../reports/README.md).
 
 ## Record a decision
 

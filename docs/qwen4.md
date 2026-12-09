@@ -44,6 +44,7 @@ Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weig
 
 ## Limits
 
+- A decode step of one lane at 3K takes 26.4 ms: the target graph about 20 ms on the device, mostly chains of small programs and the experts' DRAM reads, and the drafts 4 ms ([bounds](experiments/2026-12-09-qwen4-decode-bounds.md)).
 - One request decodes at about 100 tok/s in coding-agent sessions: a step keeps about 3 of 4 tokens and takes 29 to 32 ms from 4K to 40K tokens of context ([record](experiments/2026-12-09-qwen4-agentic-serving.md)). The target step of 4 rows alone takes 19.5 to 22 ms on the device ([record](experiments/2026-12-09-qwen4-agent-serving-round-2.md)).
 - Routed experts read their weights at the DRAM limit, so busy lanes share about 250 tok/s at most ([record](experiments/2026-12-08-qwen4-batched-decode.md)).
 - Prefill passes run one lane at a time and stall the other lanes' decode.
@@ -54,4 +55,4 @@ Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weig
 - Requests that need vLLM's sampler decode more slowly under MTP, about 107 tok/s for greedy with logprobs, because each step reads full logits.
 - The streamed `tool_choice: "required"` request returns the tool call as text: vLLM's streaming front end gives it no grammar and does not parse it.
 
-Measurements: [serving round 3](experiments/2026-12-09-qwen4-serving-round-3.md), [agent serving round 2](experiments/2026-12-09-qwen4-agent-serving-round-2.md), [agentic serving record](experiments/2026-12-09-qwen4-agentic-serving.md), [consolidation record](experiments/2026-12-08-qwen4-consolidation.md).
+Measurements: [decode bounds](experiments/2026-12-09-qwen4-decode-bounds.md), [serving round 3](experiments/2026-12-09-qwen4-serving-round-3.md), [agent serving round 2](experiments/2026-12-09-qwen4-agent-serving-round-2.md), [agentic serving record](experiments/2026-12-09-qwen4-agentic-serving.md), [consolidation record](experiments/2026-12-08-qwen4-consolidation.md).
