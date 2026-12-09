@@ -81,11 +81,9 @@ LANE_COUNTS = (1, 2, 4, 8)  # lanes of a step: L * T rows must fit a tile
 # and the step graphs' inputs and intermediates, 39 MiB with one lane and 57 MiB with four
 WARMUP_DRAM = 82 << 20
 WARMUP_DRAM_PER_LANE = 6 << 20
-# The peak of a prefill pass, which grows with the context its sparse attention gathers: 118 MiB
-# at 4K, 172 MiB at 32K and 251 MiB at 128K for 1024 rows, by ttnn graph capture. Free DRAM
-# splits into blocks, hence the margin.
-PASS_DRAM = 140 << 20
-PASS_DRAM_PER_TOKEN = 920
+# The peak of a prefill pass of 1024 rows, by ttnn graph capture: 118 MiB at 8K and at 128K, since
+# the sparse attention reads the caches in place. Free DRAM splits into blocks, hence the margin.
+PASS_DRAM = 120 << 20
 MARGIN_DRAM = 24 << 20
 # the rows of a prefill pass, padded to the next of these
 PREFILL_ROWS = (128, 256, 512, 1024)
@@ -668,8 +666,8 @@ class Qwen4TT:
         self.lanes[lane].table = list(table)
 
     def pass_dram(self) -> int:
-        """The DRAM per chip that a prefill pass at the longest context needs."""
-        return PASS_DRAM + PASS_DRAM_PER_TOKEN * self.max_seq_len + MARGIN_DRAM
+        """The DRAM per chip that a prefill pass needs."""
+        return PASS_DRAM + MARGIN_DRAM
 
     def spare_dram(self) -> int:
         """The DRAM per chip that snapshot buffers and the KV cache leave: the warm-up's tensors

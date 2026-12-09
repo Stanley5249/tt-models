@@ -271,7 +271,7 @@ class Qwen4:
         if free < need:
             logger.warning(
                 f"Qwen4 N300: {free / 2**20:.0f} MiB free after the warm-up, but a prefill pass "
-                f"at {self.model.max_seq_len} tokens needs {need / 2**20:.0f} MiB"
+                f"needs {need / 2**20:.0f} MiB"
             )
         logger.info(
             f"Qwen4 N300: traces of {sorted(self.model.steps)} in "
