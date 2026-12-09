@@ -285,11 +285,9 @@ class Attention:
         """x: the mixed block input as `row_tiles` of B rows -> the block output as `row_tiles`.
 
         step: the step's inputs (`model.Step`): the RoPE rows, the int32 positions `cur_pos` (-1 for
-        inactive rows), the page table [B, width] of every row's lane and the cache update positions
-        `update_pos`, one tensor per row of a lane: the cache update writes a row's whole tile, so
-        rows of one sequence (the tokens of a draft) need updates of their own (by default
-        `[cur_pos]`). kv: the paged (k, v, indexer) caches, k and v [blocks, KV heads per chip,
-        block size, head dim].
+        inactive rows), the page table [B, width] of every row's lane and `lane_table`, that of
+        every lane. kv: the paged (k, v, indexer) caches, k and v [blocks, KV heads per chip, block
+        size, head dim].
         """
         ops = self.ops
         place = ops.place
@@ -308,6 +306,7 @@ class Attention:
             step.rope,
             ops.eps,
             raw_v=True,
+            user_rows=step.rows,
         )
         iq = ops.index_queries(rows)
         qsa.indexer_heads(
@@ -323,11 +322,16 @@ class Attention:
             ops.idx_heads,
             ops.eps,
         )
-        for pos in step.update_pos or [cur_pos]:
-            for t, cache in ((k, k_cache), (v, v_cache)):
-                ttnn.experimental.paged_update_cache(
-                    cache, t, update_idxs_tensor=pos, page_table=page_table
-                )
+        # the rows of a lane may share a cache tile, so one core writes all of them
+        ttnn.experimental.paged_fused_update_cache(
+            k_cache,
+            k,
+            v_cache,
+            v,
+            update_idxs_tensor=cur_pos,
+            page_table=step.lane_table,
+            rows_per_user=step.rows,
+        )
         k.deallocate(True)
         v.deallocate(True)
         qsa.indexer_compress(

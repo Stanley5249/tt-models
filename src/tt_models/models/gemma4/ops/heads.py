@@ -18,14 +18,17 @@ from tt_models.models.gemma4.ops.program import (
 TILE = 32
 
 
-def heads_memory_config(place, batch: int, head_dim: int, first: int = 0):
-    """L1 height-sharded, one user per core: the layout of the decode SDPA and cache update ops."""
+def heads_memory_config(
+    place, batch: int, head_dim: int, first: int = 0, rows: int = 1
+):
+    """L1 height-sharded, one user per core: the layout of the decode SDPA and cache update ops.
+    rows: tile rows per user, for the cache update of several rows of a user."""
     start = ttnn.CoreCoord(first % place.grid.x, first // place.grid.x)
     grid = ttnn.num_cores_to_corerangeset_in_subcoregrids(
         start, batch, place.everywhere, True
     )
     return ttnn.create_sharded_memory_config(
-        shape=(TILE, head_dim),
+        shape=(rows * TILE, head_dim),
         core_grid=grid,
         strategy=ttnn.ShardStrategy.HEIGHT,
         orientation=ttnn.ShardOrientation.ROW_MAJOR,
@@ -34,10 +37,22 @@ def heads_memory_config(place, batch: int, head_dim: int, first: int = 0):
 
 
 def qkv_heads(
-    place, x, hq: int, hkv: int, dim: int, gq, gk, rope, eps: float, raw_v: bool = False
+    place,
+    x,
+    hq: int,
+    hkv: int,
+    dim: int,
+    gq,
+    gk,
+    rope,
+    eps: float,
+    raw_v: bool = False,
+    user_rows: int = 1,
 ):
     """x: `row_tiles` tensor of B rows and (hq + 2 hkv) * dim columns in L1 -> q [1, B, hq, dim],
-    k and v [1, B, hkv, dim].
+    k and v [1, B, hkv, dim]. With `user_rows` R > 1, k and v are [1, B / R, R * 32, dim] instead:
+    the R tile rows of each user of R consecutive rows on one core, as `paged_fused_update_cache`
+    with `rows_per_user` wants them.
 
     q and k are RMS-normalized with gammas `gq` / `gk` ([1, 1, 1, dim]) and rotated; v is only
     normalized, or with `raw_v` left as it is. rope: (cos table, sin table, ids): row-major
@@ -48,22 +63,26 @@ def qkv_heads(
     batch = tile_rows(x)
     cols = dim // TILE
     # k and v of a user lie on different cores, as the fused cache update wants, if there are enough
-    apart = 2 * batch <= place.grid.x * place.grid.y
-    memory = [heads_memory_config(place, batch, dim, n) for n in (0, 0, batch * apart)]
+    R = user_rows
+    users = batch // R
+    apart = 2 * users <= place.grid.x * place.grid.y
+    memory = [heads_memory_config(place, batch, dim)] + [
+        heads_memory_config(place, users, dim, n, R) for n in (0, users * apart)
+    ]
+    shapes = [[1, batch, hq, dim]] + [
+        [1, users, R * TILE, dim] if R > 1 else [1, batch, hkv, dim]
+    ] * 2
     outs = [
         ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, batch, h, dim]),
-            ttnn.bfloat16,
-            ttnn.TILE_LAYOUT,
-            device,
-            memory[t],
+            ttnn.Shape(shapes[t]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, memory[t]
         )
-        for t, h in enumerate((hq, hkv, hkv))
+        for t in range(3)
     ]
     per_core = 1 if 3 * batch <= place.grid.x * place.grid.y else 3
     cores = place.cores(3 * batch if per_core == 1 else batch)
     where = core_set(cores)
-    homes = [place.noc(c) for c in place.cores(2 * batch if apart else batch)]
+    homes = [place.noc(c) for c in place.cores(batch + users * apart)]
+    shard = cols * 2048  # bytes of a tile row of a user's shard
     bf16, f32 = ttnn.bfloat16, ttnn.float32
     cbs = [cb(i, cols, bf16, where) for i in (0, 16, 3, 5, 6, 10)]
     cbs += [
@@ -83,7 +102,11 @@ def qkv_heads(
         reader_rt[core] = addr + [user, t0, per_core]
         writer_rt[core] = [t0, per_core]
         for t, address in enumerate(out_addr):
-            home = homes[user + batch * (t == 2 and apart)]
+            if t == 0:
+                home = homes[user]
+            else:  # k and v: tile row user % R of user // R
+                home = homes[user // R + users * (t == 2 and apart)]
+                address += user % R * shard
             writer_rt[core] += [home.x, home.y, address]
         compute_rt[core] = [t0, per_core]
     kernels = [

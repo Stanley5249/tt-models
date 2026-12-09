@@ -145,9 +145,9 @@ class Step:
     idx_rope: tuple  # the indexer's cos and sin rows of the rows' positions
     group_rope: tuple  # the indexer's cos and sin rows of the first positions of the rows' groups
     page_table: ttnn.Tensor  # int32 [L * T, width]: the table of each row's lane
-    update_pos: (
-        list[ttnn.Tensor] | None
-    )  # per row t of a lane: int32 [L * T], only rows t active
+    lane_table: (
+        ttnn.Tensor
+    )  # int32 [L, width]: each lane's table (`page_table` when T = 1)
     meta: (
         ttnn.Tensor
     )  # GDN, per lane: how much of its last step continues, and whether it runs
@@ -737,6 +737,7 @@ class Qwen4TT:
 
         ints, tile = ttnn.int32, ttnn.TILE_LAYOUT
         S = self.streams
+        page_table = zeros((n, self.table_width), ints)
         return Step(
             x=zeros((1, 1, S * self.hidden // TILE, TILE * n)),
             embed=zeros((1, 1, TILE, self.hidden), layout=tile),
@@ -750,8 +751,10 @@ class Qwen4TT:
                     dtype=ttnn.uint32,
                 ),
             ),
-            page_table=zeros((n, self.table_width), ints),
-            update_pos=[zeros((n,), ints) for _ in range(rows)] if rows > 1 else None,
+            page_table=page_table,
+            lane_table=page_table
+            if rows == 1
+            else zeros((lanes, self.table_width), ints),
             meta=zeros((1, 1, lanes, 8), ttnn.uint32),
             ple=zeros((1, 1, TILE, self.cfg.ple_embed_dim or 0), layout=tile),
             ple_keep=zeros((lanes, S, TILE, 2 * TILE), layout=tile),
@@ -836,8 +839,6 @@ class Qwen4TT:
                 pos.append(p if t < active else -1)
         if step.written.get("pos") != pos:
             self._ints(step.cur_pos, pos)
-            for t, u in enumerate(step.update_pos or []):
-                self._ints(u, [p if r % T == t else -1 for r, p in enumerate(pos)])
             step.written["pos"] = pos
         if step.written.get("rope") != rope:
             for t, rows in zip(step.rope[:2], self.rope_rows(rope), strict=True):
@@ -850,6 +851,8 @@ class Qwen4TT:
         tables = [self._table(b) for b in range(step.lanes)]
         if tables != step.tables:
             self._ints(step.page_table, [t for t in tables for _ in range(T)])
+            if T > 1:
+                self._ints(step.lane_table, tables)
             step.tables = tables
 
     def load_state(self, step: Step, running: set[int]):
