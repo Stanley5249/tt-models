@@ -361,6 +361,14 @@ class Ops:
         )
 
 
+def streams_linear(x: ttnn.Tensor, w: ttnn.Tensor) -> ttnn.Tensor:
+    """x [1, S, R, K] @ w [K, N] as one matmul of S * R rows: as a batch of S, ttnn's matmul reads w
+    S times. R is a multiple of 32, so both reshapes keep the tiles."""
+    _, S, R, K = x.shape
+    y = ttnn.matmul(ttnn.reshape(x, [1, 1, S * R, K]), w, compute_kernel_config=HIFI3)
+    return ttnn.reshape(y, [1, S, R, y.shape[3]])
+
+
 class Drafter:
     """The MTP layer: from the target's residual streams at position p and the embedding of the
     token at p + 1, the block input of a decoder layer of its own, whose final mix the shared LM
@@ -423,7 +431,7 @@ class Drafter:
             )
         )
         hn = ttnn.multiply(ttnn.multiply(hs, inv), self.g_hidden)
-        branch = ttnn.matmul(hn, self.fc_hidden, compute_kernel_config=HIFI3)
+        branch = streams_linear(hn, self.fc_hidden)
         en = ttnn.multiply(
             ttnn.rms_norm(step.embed, epsilon=self.eps), self.g_embedding
         )
@@ -454,7 +462,7 @@ class Drafter:
             )
         )
         hn = ttnn.multiply(ttnn.multiply(streams, inv), self.g_hidden)
-        branch = ttnn.matmul(hn, self.fc_hidden, compute_kernel_config=HIFI3)
+        branch = streams_linear(hn, self.fc_hidden)
         hn.deallocate(True)
         en = ttnn.multiply(ttnn.rms_norm(embed, epsilon=self.eps), self.g_embedding)
         emb = ttnn.matmul(en, self.fc_embedding, compute_kernel_config=HIFI3)
