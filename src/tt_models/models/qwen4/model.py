@@ -542,6 +542,7 @@ class Qwen4TT:
         self.logit_buffers = {}  # by rows
         self.traces = {}  # by graph: (trace id, outputs)
         self.buffers = {}  # see `_buffer`
+        self.rope_tables: dict[int, list[torch.Tensor]] = {}  # see `rope_rows`
         self.steps: dict[tuple[int, int], Step] = {}  # target steps by (lanes, rows)
         self.draft_steps: dict[tuple, Step] = {}
         # A table row covers a pass's padding past the sequence; chunked SDPA reads table rows of
@@ -756,10 +757,16 @@ class Qwen4TT:
         """The cos and sin rows of the positions as a step's [1, 1, 32, dim] tables (by default of
         the attention heads)."""
         dim = dim or self.cfg.head_dim
+        if dim not in self.rope_tables:  # every position's rows, made once
+            every = torch.arange(self.max_seq_len + MARGIN)
+            self.rope_tables[dim] = [
+                t.to(torch.bfloat16) for t in rope_rows(self.cfg, every, dim)
+            ]
+        at = torch.tensor(positions)
         out = []
-        for t in rope_rows(self.cfg, torch.tensor(positions), dim):
+        for table in self.rope_tables[dim]:
             rows = self._buffer(f"rope{dim}.{len(out)}", (1, 1, TILE, dim))
-            rows[0, 0, : len(positions)] = t
+            rows[0, 0, : len(positions)] = table[at]
             out.append(rows)
         return out[0], out[1]
 
