@@ -82,10 +82,16 @@ STEP_ROWS = (1, 2, 4, 8)  # tokens per lane of a step: tile heights
 LANE_COUNTS = (1, 2, 4, 8)  # lanes of a step: L * T rows must fit a tile
 
 
-# DRAM per chip that snapshot buffers and the KV cache leave for the step inputs, the graphs'
-# intermediates and a prefill pass: 200-230 MiB with a 1024-row pass at 128K, measured with the
-# warm-up kept tensors
-SPARE_DRAM = 290 * 2**20
+# DRAM per chip that the warm-up keeps after the KV cache: the prefill programs' inputs, 49 MiB,
+# and the step graphs' inputs and intermediates, 39 MiB with one lane and 57 MiB with four
+WARMUP_DRAM = 82 << 20
+WARMUP_DRAM_PER_LANE = 6 << 20
+# The peak of a prefill pass, which grows with the context its sparse attention gathers: 118 MiB
+# at 4K, 172 MiB at 32K and 251 MiB at 128K for 1024 rows, by ttnn graph capture. Free DRAM
+# splits into blocks, hence the margin.
+PASS_DRAM = 140 << 20
+PASS_DRAM_PER_TOKEN = 920
+MARGIN_DRAM = 24 << 20
 # the rows of a prefill pass, padded to the next of these
 PREFILL_ROWS = (128, 256, 512, 1024)
 PREFILL_MIN = 56  # rows below which decode steps of 8 rows beat a prefill pass
@@ -666,8 +672,20 @@ class Qwen4TT:
         """The cache blocks of a lane's positions, block_size positions per block."""
         self.lanes[lane].table = list(table)
 
-    def allocate_snapshots(self, count: int, spare: int = SPARE_DRAM):
-        """Allocate up to `count` snapshot buffers that leave more than `spare` bytes free."""
+    def pass_dram(self) -> int:
+        """The DRAM per chip that a prefill pass at the longest context needs."""
+        return PASS_DRAM + PASS_DRAM_PER_TOKEN * self.max_seq_len + MARGIN_DRAM
+
+    def spare_dram(self) -> int:
+        """The DRAM per chip that snapshot buffers and the KV cache leave: the warm-up's tensors
+        and `pass_dram`."""
+        return WARMUP_DRAM + WARMUP_DRAM_PER_LANE * len(self.lanes) + self.pass_dram()
+
+    def allocate_snapshots(self, count: int, spare: int | None = None):
+        """Allocate up to `count` snapshot buffers that leave more than `spare` bytes free,
+        `spare_dram` by default."""
+        if spare is None:
+            spare = self.spare_dram()
         while len(self.saved) < count:
             buffers = [ttnn.clone(t) for t in self._recurrent(0)]
             if self._dram_free() <= spare:

@@ -49,7 +49,6 @@ from tt_models.models.gemma4.ops.sampling import MAX_TOP_K
 from tt_models.models.qwen4.checkpoint import cache_revision, snapshot_path
 from tt_models.models.qwen4.model import (
     LANE_COUNTS,
-    SPARE_DRAM,
     STEP_ROWS,
     Entry,
     Qwen4TT,
@@ -249,9 +248,10 @@ class Qwen4:
         blocks = max(m.table_width, -(-lanes * KV_TOKENS_PER_LANE // BLOCK_SIZE))
         kv_min = blocks * m.kv_bytes_per_block()
         marks = min(lanes, self.settings.device_marks)
-        m.allocate_snapshots(marks + self.settings.snapshots, SPARE_DRAM + kv_min)
+        spare = m.spare_dram()
+        m.allocate_snapshots(marks + self.settings.snapshots, spare + kv_min)
         self.mark_slots = min(marks, len(m.saved))
-        free = m._dram_free() - SPARE_DRAM  # noqa: SLF001 - one free-memory probe
+        free = m._dram_free() - spare  # noqa: SLF001 - one free-memory probe
         logger.info(
             f"Qwen4 N300: {len(m.saved)} snapshot buffers, {free / 2**20:.0f} MiB for KV"
         )
@@ -267,6 +267,12 @@ class Qwen4:
         t0 = time.perf_counter()
         self.model.compile_prefill()
         self.model.prepare(depth=self.depth, write_logits=not self.depth)
+        free, need = self.model._dram_free(), self.model.pass_dram()  # noqa: SLF001
+        if free < need:
+            logger.warning(
+                f"Qwen4 N300: {free / 2**20:.0f} MiB free after the warm-up, but a prefill pass "
+                f"at {self.model.max_seq_len} tokens needs {need / 2**20:.0f} MiB"
+            )
         logger.info(
             f"Qwen4 N300: traces of {sorted(self.model.steps)} in "
             f"{time.perf_counter() - t0:.0f} s"
