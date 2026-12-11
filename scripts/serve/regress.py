@@ -1,11 +1,12 @@
-"""The Qwen4 serving regression suite against a running `just serve-qwen4`, about 15 minutes.
+"""The Qwen4 serving regression suite against a running `just serve-qwen4`, about 25 minutes.
 
-    pixi run python scripts/serve/regress.py artifacts/regress/<label>
+    pixi run python scripts/serve/regress.py artifacts/regress/<label> [--lengths 32768 114688]
 
 Runs, in order, and keeps each one's output in the directory:
 
 - `serve_check.py` raw, arrival, cancel, prefix, seeded and isolation: request lifecycle;
-- `capability.py`: coding, reasoning, needles at 16K, 64K and 112K, tool calls;
+- `quality.py`: retrieval of 48 facts and 6 variable chains at each of `--lengths`, MATH-500
+  level 5 with thinking, coding and tool calls, three seeds;
 - `replay.py` of the Pi sessions fix-bug and explain: agent TTFT and decode;
 - `coexist.py`: a 32K prompt arriving while a short stream decodes.
 
@@ -41,6 +42,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
     ap.add_argument("--url", default="http://127.0.0.1:8000")
+    ap.add_argument("--lengths", nargs="*", default=["32768", "114688"])
     args = ap.parse_args()
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
@@ -57,21 +59,22 @@ def main():
         *checks,
     )
     summary["serve_check"] = text.strip().splitlines()[-1:] if text else []
-    cap = out / "capability.json"
+    quality = out / "quality.json"
     run(
         out,
-        "capability",
-        str(HERE / "capability.py"),
+        "quality",
+        str(HERE / "quality.py"),
         "--url",
         args.url,
         "--out",
-        str(cap),
+        str(quality),
+        "--lengths",
+        *args.lengths,
     )
-    if cap.exists():
-        c = json.loads(cap.read_text())
-        summary["capability"] = {
-            k: {x: y for x, y in v.items() if x != "rows"} for k, v in c.items()
-        }
+    if quality.exists():
+        q = json.loads(quality.read_text())
+        q["retrieval"] = {k: v for k, v in q["retrieval"].items() if k != "rows"}
+        summary["quality"] = q
     for session in ("fix-bug", "explain"):
         text = run(
             out,

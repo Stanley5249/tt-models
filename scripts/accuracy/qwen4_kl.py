@@ -152,13 +152,13 @@ def device(args: argparse.Namespace) -> None:
         )
         model.prepare(target=STEP_ROWS, write_logits=True)
         skip = max(max(stops(p), default=0) for p in args.prefill)
+        saved = []
         for width, prefill in ((w, p) for p in args.prefill for w in args.widths):
             kls, tops = [], []
             for e in entries:
                 ids = e["ids"].tolist()
-                base = len(ids) - len(
-                    e["logits"]
-                )  # the position of the first reference row
+                # the position of the first reference row
+                base = len(ids) - (len(e["logits"]) if "logits" in e else e["tail"])
                 first = max(base, skip)  # the first compared position
                 model.reset()
                 for stop in stops(prefill):
@@ -172,9 +172,21 @@ def device(args: argparse.Namespace) -> None:
                     if p + n > first:
                         rows.append(model.logits()[max(first - p, 0) :])
                 dev = torch.cat(rows)
+                # as `reference` writes them: a last row for the last position, never compared
+                dev16 = dev.to(torch.bfloat16)
+                saved.append(
+                    {"ids": e["ids"], "logits": torch.cat([dev16, dev16[-1:]])}
+                )
+                if "logits" not in e:
+                    continue
                 k, t = kl(e["logits"][first - base :][: len(dev)], dev)
                 kls.append(k)
                 tops.append(t)
+            if args.save and not args.save.exists():
+                torch.save(saved, args.save)
+            saved = []
+            if not kls:
+                continue
             k, t = torch.cat(kls), torch.cat(tops)
             key = f"{width}" if args.prefill == ["0"] else f"{width}/{prefill}"
             results[key] = {
@@ -210,6 +222,9 @@ def main() -> None:
     d.add_argument("--prefill", nargs="+", default=["0"])
     d.add_argument("--out", type=Path)
     d.add_argument("--kv-dtype", default="bf16", help="bf16, bfp8 or bfp4")
+    d.add_argument(
+        "--save", type=Path, help="write the first run's logits as a reference file"
+    )
     args = p.parse_args()
     torch.set_num_threads(16)
     reference(args) if args.command == "reference" else device(args)
