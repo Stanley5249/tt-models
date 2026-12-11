@@ -24,11 +24,13 @@ void kernel_main() {
     const uint32_t q = get_arg_val<uint32_t>(8);
 
     // DRAM inputs first, one page per worker in its own bank: a DRAM read behind the weight streams
-    // of the bank's workers waits for most of them. Gamma / S as K_T tiles of TILE_H equal rows, and
-    // the S stream selectors with ones in column s.
-    const auto g = TensorAccessor(g_args, g_addr, K_T * BF16_TILE);
+    // of the bank's workers waits for most of them. Gamma / S as K_T tiles of one row, which become
+    // tiles of TILE_H equal rows in L1, and the S stream selectors with ones in column s.
+    static_assert(TILE_H < 32, "a row tile of gamma keeps its two faces side by side");
+    constexpr uint32_t G_ROW = 64;  // bytes of one row of a row tile
+    const auto g = TensorAccessor(g_args, g_addr, K_T * G_ROW);
     cb_reserve_back(CB_G, K_T);
-    noc_async_read(g.get_noc_addr(q), get_write_ptr(CB_G), K_T * BF16_TILE);
+    noc_async_read(g.get_noc_addr(q), get_write_ptr(CB_G), K_T * G_ROW);
     const auto sel = TensorAccessor(sel_args, sel_addr, S * FULL_BF16_TILE);
     cb_reserve_back(CB_SEL, S);
     noc_async_read(sel.get_noc_addr(q), get_write_ptr(CB_SEL), S * FULL_BF16_TILE);
@@ -57,6 +59,27 @@ void kernel_main() {
     // The weights stream behind the inputs, and compute takes them by slots. Issuing a large read
     // blocks while the bank is busy, so the inputs go to compute before any of it is issued.
     noc_async_read_barrier();
+    if constexpr (TILE_H > 1) {
+        // tile k's row from k * G_ROW to rows 0 .. TILE_H - 1 of tile k, from the last tile down, so
+        // that no row is overwritten before its tile takes it
+        const uint32_t base = get_write_ptr(CB_G);
+        for (uint32_t k = K_T; k-- > 0;) {
+            volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + k * G_ROW);
+            uint32_t row[16];
+            for (uint32_t i = 0; i < 16; ++i) {
+                row[i] = src[i];
+            }
+            for (uint32_t f = 0; f < 2; ++f) {
+                for (uint32_t r = 0; r < TILE_H; ++r) {
+                    volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                        base + k * BF16_TILE + face_row(r, f, 2));
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        dst[i] = row[f * 8 + i];
+                    }
+                }
+            }
+        }
+    }
     cb_push_back(CB_G, K_T);
     cb_push_back(CB_X, K_T);
     if constexpr (INJECT) {

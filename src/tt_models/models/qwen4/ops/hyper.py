@@ -39,8 +39,6 @@ WORKERS = 32
 ROW = 8  # tiles of a weight row: the low-rank tiles, or a worker's x tiles
 SLOT_ROWS = SLOT // ROW
 RING_CB = 24  # CB_RING of kernels/hyper.hpp
-# Token counts with gamma pages on the device; the reducer's input buffers grow with the rows.
-GAMMA_ROWS = (1, 2, 4, 8, 16)
 # The most rows of a mix that runs a router as well (`route`): above them, the reducer's input
 # buffers, which lie on every core, leave the router's buffers too little L1.
 ROUTE_ROWS = 8
@@ -51,7 +49,8 @@ class HyperWeights:
     """Device weights of one Gated Residual."""
 
     blocks: ttnn.Tensor  # DRAM, one shard per worker: Wd block then Wu block
-    gamma: dict[int, ttnn.Tensor]  # per token count, one page per worker in its bank
+    # one row per worker in its bank, which its reader repeats over the rows
+    gamma: ttnn.Tensor
     combine: bool
     norm: ttnn.Tensor  # gamma / S as row-major [1, S, 1, H], for prefill
 
@@ -272,17 +271,14 @@ class HyperMix:
             memory_config=self.place.shard_memory_config(self.block_tiles()),
         )
         # interleaved row-major pages: worker q's page lands in bank q % banks, next to the worker
-        g = {
-            rows: ttnn.from_torch(
-                gamma_pages(gamma, rows),
-                dtype=ttnn.bfloat16,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=mesh,
-                mesh_mapper=replicate,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-            for rows in GAMMA_ROWS
-        }
+        g = ttnn.from_torch(
+            gamma_pages(gamma, 1),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            mesh_mapper=replicate,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
         norm = ttnn.from_torch(
             gamma.reshape(self.workers, self.streams, self.ncol * TILE)
             .permute(1, 0, 2)
@@ -336,12 +332,12 @@ class HyperMix:
     def _mix(self, x, weights, y, w_in, item, prefetcher, router):
         mesh = self.place.mesh
         rows = x.shape[3] // TILE
-        assert rows in weights.gamma, rows
+        assert rows < TILE, rows
         inject = y is not None
         x_out = row_tiles(mesh, self.streams * self.h_t, rows) if inject else None
         mixed = self.place.row_tiles(self.h_t, rows)
         w_out = row_tiles(mesh, self.streams, rows) if weights.combine else None
-        ins = [x, weights.blocks, weights.gamma[rows], self.sel] + (
+        ins = [x, weights.blocks, weights.gamma, self.sel] + (
             [y, w_in] if inject else []
         )
         outs = [t for t in (x_out, w_out) if t is not None] + [mixed]
@@ -414,7 +410,7 @@ class HyperMix:
         inject = y is not None
         wd_cols = self.low_t + (1 if combine else 0)
         red = self._reducer[chip]
-        gamma = weights.gamma[rows]
+        gamma = weights.gamma
         S, K_T, NCOL, LOW_T = self.streams, self.k_t, self.ncol, self.low_t
         bf16, f32 = ttnn.bfloat16, ttnn.float32
         block = self.block_tiles()
