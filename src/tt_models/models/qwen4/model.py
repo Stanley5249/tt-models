@@ -81,9 +81,10 @@ LANE_COUNTS = (1, 2, 4, 8)  # lanes of a step: L * T rows must fit a tile
 # and the step graphs' inputs and intermediates, 39 MiB with one lane and 57 MiB with four
 WARMUP_DRAM = 82 << 20
 WARMUP_DRAM_PER_LANE = 6 << 20
-# The peak of a prefill pass of 1024 rows, by ttnn graph capture: 118 MiB at 8K and at 128K, since
-# the sparse attention reads the caches in place. Free DRAM splits into blocks, hence the margin.
-PASS_DRAM = 120 << 20
+# The peak of a prefill pass of 1024 rows, by ttnn graph capture: 70 MiB from 2K to 128K, since
+# the sparse attention reads the caches in place, in the routed experts' staging of 36 MiB. Free
+# DRAM splits into blocks, hence the margin.
+PASS_DRAM = 72 << 20
 MARGIN_DRAM = 24 << 20
 # the rows of a prefill pass, padded to the next of these
 PREFILL_ROWS = (128, 256, 512, 1024)
@@ -319,9 +320,7 @@ class DecoderLayer:
                 mixed, x, _ = hyper.prefill(x, self.attn_hyper, y, w)
                 _free(mixed, y, w)
                 y = w = None
-            x2 = self.ple.prefill(x, batch.ple, state[-1], batch.active)
-            x.deallocate(True)
-            x = x2
+            x = self.ple.prefill(x, batch.ple, state[-1], batch.active)
         mixed, x2, w1 = hyper.prefill(x, self.attn_hyper, y, w)
         _free(y, w)
         if self.linear_attn is not None:
@@ -461,8 +460,9 @@ class Drafter:
 
     def prefill(self, streams, embed, batch: Prefill, kv, lane: int):
         """Write the KV cache of the rows of a prefill pass: streams, the target's residual
-        [1, S, T, H] after the final mix; embed [1, 1, T, H], the embeddings of the next tokens.
-        The drafts of these rows are not needed, so the layer stops at its attention's K and V."""
+        [1, S, T, H] after the final mix, which it frees; embed [1, 1, T, H], the embeddings of
+        the next tokens. The drafts of these rows are not needed, so the layer stops at its
+        attention's K and V."""
         S, H = self.streams, self.hidden
         sq = ttnn.sum(ttnn.multiply(streams, streams), dim=-1, keepdim=True)
         inv = ttnn.rsqrt(
@@ -470,7 +470,9 @@ class Drafter:
                 ttnn.multiply(ttnn.sum(sq, dim=1, keepdim=True), 1 / (S * H)), self.eps
             )
         )
-        hn = ttnn.multiply(ttnn.multiply(streams, inv), self.g_hidden)
+        ttnn.multiply_(streams, inv)
+        ttnn.multiply_(streams, self.g_hidden)
+        hn = streams
         branch = streams_linear(hn, self.fc_hidden)
         hn.deallocate(True)
         en = ttnn.multiply(ttnn.rms_norm(embed, epsilon=self.eps), self.g_embedding)
@@ -986,12 +988,14 @@ class Qwen4TT:
         if after is not None and self.drafter is not None:
             assert len(after) == n
             yw = ttnn.multiply(y, w)
-            streams = ttnn.add(x, yw)
+            _free(y, w)
+            ttnn.add_(x, yw)
             yw.deallocate(True)
             embed = put(embeddings(after))
-            self.drafter.prefill(streams, embed, batch, self.draft_kv, lane)
-            _free(streams, embed)
-        _free(x, y, w)
+            self.drafter.prefill(x, embed, batch, self.draft_kv, lane)
+            embed.deallocate(True)
+        else:
+            _free(x, y, w)
         s.tokens += rows
 
     def _prefill_rows(self, lane: int, first: int, n: int, size: int) -> PrefillRows:

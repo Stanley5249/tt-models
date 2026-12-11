@@ -180,54 +180,79 @@ class PleBlock:
         """x: the residual [1, S, T, H] of T rows, of which the first `active` continue the sequence
         after the state's history (rows 0..8, see `history`); e: their n-gram rows [1, 1, T, E].
 
-        Returns the new residual, and leaves the history after the active rows in the state.
+        Returns the new residual, added to x in place, and leaves the history after the active
+        rows in the state.
         """
         S, H = self.streams, self.hidden
         T = x.shape[2]
         rm, tile = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
-        kv = ttnn.linear(e, self.kv, compute_kernel_config=HIFI3)
-        keys = ttnn.to_layout(ttnn.slice(kv, [0, 0, 0, 0], [1, 1, T, S * H]), rm)
-        keys = ttnn.to_layout(
-            ttnn.permute(ttnn.reshape(keys, [1, T, S, H]), [0, 2, 1, 3]), tile
-        )
-        value = ttnn.slice(kv, [0, 0, 0, S * H], [1, 1, T, S * H + H])
-        kv.deallocate(True)
-        key = ttnn.multiply(ttnn.rms_norm(keys, epsilon=self.eps), self.g_key)
+        # the key of each stream and the value by columns of the weight, [1, 1, T, H] each
+        E = self.kv.shape[-2]
+        parts = []
+        for s in range(S + 1):
+            w = ttnn.slice(self.kv, [0, s * H], [E, (s + 1) * H])
+            parts.append(ttnn.linear(e, w, compute_kernel_config=HIFI3))
+            w.deallocate(True)
+        value = parts.pop()
+        keys = ttnn.concat(parts, dim=1)
+        for part in parts:
+            part.deallocate(True)
+        key = ttnn.rms_norm(keys, epsilon=self.eps)
         keys.deallocate(True)
-        query = ttnn.multiply(ttnn.rms_norm(x, epsilon=self.eps), self.g_query)
-        dot = ttnn.sum(ttnn.multiply(key, query), dim=-1, keepdim=True)
-        key.deallocate(True)
+        ttnn.multiply_(key, self.g_key)
+        query = ttnn.rms_norm(x, epsilon=self.eps)
+        ttnn.multiply_(query, self.g_query)
+        ttnn.multiply_(key, query)
         query.deallocate(True)
+        dot = ttnn.sum(key, dim=-1, keepdim=True)
+        key.deallocate(True)
         dot = ttnn.multiply(dot, H**-0.5)
         gate = ttnn.multiply(
             ttnn.sign(dot), ttnn.sqrt(ttnn.maximum(ttnn.abs(dot), 1e-6))
         )
         gated = ttnn.multiply(value, ttnn.sigmoid(gate))  # [1, S, T, H]
         value.deallocate(True)
-        normed = ttnn.multiply(ttnn.rms_norm(gated, epsilon=self.eps), self.g_conv)
+        normed = ttnn.rms_norm(gated, epsilon=self.eps)
+        ttnn.multiply_(normed, self.g_conv)
+        # the residual's terms collect in x, so a pass holds few [1, S, T, H] tensors at once
+        out = ttnn.add_(x, gated)
+        gated.deallocate(True)
         history = ttnn.to_layout(
             ttnn.slice(state, [0, 0, 0, 0], [1, S, HISTORY, H]), rm
         )
-        seq = ttnn.concat(
-            [history, ttnn.to_layout(normed, rm)], dim=2
-        )  # [1, S, 9 + T, H]
+        flat = ttnn.to_layout(normed, rm)
         normed.deallocate(True)
-        conv = None
-        for j, tap in enumerate(self.taps):
-            first = DILATION * j
-            window = ttnn.to_layout(
-                ttnn.slice(seq, [0, 0, first, 0], [1, S, first + T, H]), tile
-            )
-            term = ttnn.multiply(window, tap)
-            window.deallocate(True)
-            conv = term if conv is None else ttnn.add(conv, term)
+        seq = ttnn.concat([history, flat], dim=2)  # [1, S, 9 + T, H]
+        history.deallocate(True)
+        flat.deallocate(True)
+        # one stream at a time, so the windows of a tap are [1, 1, T, H]
         last = ttnn.slice(seq, [0, 0, active, 0], [1, S, active + HISTORY, H])
+        parts = []
+        for s in range(S):
+            conv = None
+            for j, tap in enumerate(self.taps):
+                first = DILATION * j
+                rows = ttnn.slice(seq, [0, s, first, 0], [1, s + 1, first + T, H])
+                window = ttnn.to_layout(rows, tile)
+                rows.deallocate(True)
+                ttnn.multiply_(
+                    window, ttnn.slice(tap, [0, s, 0, 0], [1, s + 1, tap.shape[2], H])
+                )
+                if conv is None:
+                    conv = window
+                else:
+                    ttnn.add_(conv, window)
+                    window.deallocate(True)
+            assert conv is not None
+            parts.append(conv)
         seq.deallocate(True)
+        conv = ttnn.concat(parts, dim=1)
+        for part in parts:
+            part.deallocate(True)
         last = ttnn.pad(last, [(0, 0), (0, 0), (0, 2 * TILE - HISTORY), (0, 0)], 0.0)
         ttnn.copy(ttnn.to_layout(last, tile), state)
-        assert conv is not None
-        out = ttnn.add(x, ttnn.add(gated, ttnn.silu(conv)))
-        gated.deallocate(True)
+        ttnn.silu(conv, output_tensor=conv)
+        ttnn.add_(out, conv)
         conv.deallocate(True)
         return out
 
