@@ -1,13 +1,15 @@
 // QSA sparse prefill attention, planner: per unit (a tile row of 32 pass rows), the key tiles that any of its rows
-// attends to, the chunks of SK of them that the loader reads, and their additive mask.
+// attends to, the chunks of SK of them that the loader reads, their additive mask and their value tiles. The planner
+// reads the values on its own NoC while it builds the mask, so that the loader reads only the keys: one RISC issuing
+// both left the compute waiting on the reads.
 //
 // Row i of the pass is at position first + i (i < count; later rows are padding). Row r of a unit attends to the
 // tokens of the groups in its `sel` row (a count, then ascending group ids, see qsa_select.cpp) and to its own,
 // incomplete group: tokens 4 ((p + 1) / 4) .. p. A key tile holds 8 groups. The unit's key tiles are the union of
 // its rows' tiles, in ascending order; the mask of a tile is 0 where the row attends, else NEG, a large finite
 // negative, so that a row without keys in a chunk keeps a finite maximum. Padding rows attend to nothing.
-// compile-time args: [SK, SEG, CAP] + accessors (sel)
-// runtime args: [sel, first, count, first unit, unit step, units]
+// compile-time args: [SK, SEG, CAP, V_PAGE, TABLE_BYTES] + accessors (sel, v, table)
+// runtime args: [sel, first, count, first unit, unit step, units, v, table]
 #include "api/dataflow/dataflow_api.h"
 #include "qsa_attend.hpp"
 
@@ -16,7 +18,11 @@ using namespace qsa_attend;
 constexpr uint32_t SK = get_compile_time_arg_val(0);  // key tiles per chunk
 constexpr uint32_t SEG = get_compile_time_arg_val(1);  // ints per sel row
 constexpr uint32_t CAP = get_compile_time_arg_val(2);  // key tiles a context can have, a multiple of 32
-constexpr auto sel_args = TensorAccessorArgs<3>();
+constexpr uint32_t V_PAGE = get_compile_time_arg_val(3);
+constexpr uint32_t TABLE_BYTES = get_compile_time_arg_val(4);
+constexpr auto sel_args = TensorAccessorArgs<5>();
+constexpr auto v_args = TensorAccessorArgs<sel_args.next_compile_time_args_offset()>();
+constexpr auto table_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
 constexpr uint32_t SEL_BYTES = SEG * 4;
 constexpr uint32_t SEL_STRIDE = (SEL_BYTES + 31) & ~31u;
 constexpr uint32_t NEG2 = 0xFE96FE96u;  // two bf16 -1e38
@@ -36,6 +42,8 @@ void kernel_main() {
     const uint32_t step = get_arg_val<uint32_t>(4);
     const uint32_t units = get_arg_val<uint32_t>(5);
     const auto sel = TensorAccessor(sel_args, sel_addr, SEL_BYTES);
+    const auto v = TensorAccessor(v_args, get_arg_val<uint32_t>(6), V_PAGE);
+    const auto table = TensorAccessor(table_args, get_arg_val<uint32_t>(7), TABLE_BYTES);
 
     // scratch: the unit's sel rows, the bitmap of its key tiles, their list
     const uint32_t base = get_write_ptr(CB_PLAN);
@@ -43,6 +51,11 @@ void kernel_main() {
     const uint32_t list_addr = bitmap_addr + CAP / 8;
     volatile tt_l1_ptr uint32_t* bitmap = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(bitmap_addr);
     volatile tt_l1_ptr uint16_t* list = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(list_addr);
+    // the page table row, after the list
+    const uint32_t blocks_addr = (list_addr + 2 * CAP + 31) & ~31u;
+    noc_async_read(table.get_noc_addr(0), blocks_addr, TABLE_BYTES);
+    noc_async_read_barrier();
+    volatile tt_l1_ptr uint32_t* blocks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(blocks_addr);
 
     for (uint32_t u = 0; u < units; ++u) {
         const uint32_t tr = unit0 + u * step;
@@ -111,6 +124,18 @@ void kernel_main() {
             }
             cb_push_back(CB_IDS, 1);
 
+            // the chunk's value tiles, read while the mask is built
+            cb_reserve_back(CB_V, SK * DT);
+            const uint32_t vbuf = get_write_ptr(CB_V);
+            for (uint32_t j = 0; j < SK; ++j) {
+                const uint32_t k = c * SK + j;
+                const uint32_t t = list[k < n ? k : n - 1];
+                const uint32_t src = blocks[t / BLOCK_TILES] * (BLOCK_TILES * DT) + (t % BLOCK_TILES) * DT;
+                for (uint32_t d = 0; d < DT; ++d) {
+                    noc_async_read(v.get_noc_addr(src + d), vbuf + (j * DT + d) * V_PAGE, V_PAGE);
+                }
+            }
+
             cb_reserve_back(CB_MASK, HEADS * SK);
             const uint32_t mask = get_write_ptr(CB_MASK);
             for (uint32_t j = 0; j < SK; ++j) {
@@ -161,6 +186,7 @@ void kernel_main() {
                 noc_async_read(src, mask + h * SK * BF16_TILE, SK * BF16_TILE);
             }
             noc_async_read_barrier();
+            cb_push_back(CB_V, SK * DT);
             cb_push_back(CB_MASK, HEADS * SK);
         }
     }
