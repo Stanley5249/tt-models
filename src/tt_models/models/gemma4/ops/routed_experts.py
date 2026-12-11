@@ -26,9 +26,12 @@ TILE = 32
 JOB_TOKENS = 64
 
 
-def routed_experts(op: FeedForwardOp, x, routes, first: int, gate_up, down, top_k: int):
+def routed_experts(
+    op: FeedForwardOp, x, routes, first: int, gate_up, down, top_k: int, staging=None
+):
     """x [1, 1, T, H] bf16 TILE (T a multiple of 32), routes from `route(compact=True)`, whose
-    token `first` is token 0 of x.
+    token `first` is token 0 of x. staging: a row-major bf16 buffer of at least top_k * T rows
+    of H for the experts' outputs, kept by the caller; by default one of this call.
 
     Returns this chip's partial expert output [1, 1, T, H] bf16 TILE.
     """
@@ -45,12 +48,17 @@ def routed_experts(op: FeedForwardOp, x, routes, first: int, gate_up, down, top_
         )
 
     x_rm = ttnn.untilize(x, memory_config=memory)
-    staging, total = rows(top_k * tokens), rows(tokens)
+    owned = staging is None
+    if owned:
+        staging = rows(top_k * tokens)
+    assert staging.shape[2] >= top_k * tokens
+    total = rows(tokens)
     program = _jobs_program(op, x_rm, routes, first, gate_up, down, staging, top_k)
     ttnn.generic_op([x_rm, routes, gate_up, down, staging], program)
     x_rm.deallocate(True)
     ttnn.generic_op([staging, total], _sum_program(staging, total, top_k))
-    staging.deallocate(True)
+    if owned:
+        staging.deallocate(True)
     out = ttnn.tilize(total, memory_config=memory)
     total.deallocate(True)
     return out

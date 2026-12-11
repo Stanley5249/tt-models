@@ -78,13 +78,14 @@ LANE_COUNTS = (1, 2, 4, 8)  # lanes of a step: L * T rows must fit a tile
 
 
 # DRAM per chip that the warm-up keeps after the KV cache: the prefill programs' inputs, 17 MiB,
-# and the step graphs' inputs and intermediates, 39 MiB with one lane and 57 MiB with four
-WARMUP_DRAM = 52 << 20
+# the routed experts' staging of a pass (`MoeOps.staging`), 36 MiB, and the step graphs' inputs
+# and intermediates, 39 MiB with one lane and 57 MiB with four
+WARMUP_DRAM = 88 << 20
 WARMUP_DRAM_PER_LANE = 6 << 20
-# The peak of a prefill pass of 1024 rows, by ttnn graph capture: 70 MiB from 2K to 128K, since
-# the sparse attention reads the caches in place, in the routed experts' staging of 36 MiB. Free
-# DRAM splits into blocks, hence the margin.
-PASS_DRAM = 72 << 20
+# The peak of a prefill pass of 1024 rows, by ttnn graph capture: 64 MiB from 2K to 128K, since
+# the sparse attention reads the caches in place and scores 16 MiB of rows at a time, in the GDN
+# chunk rule's 25 MiB. Free DRAM splits into blocks, hence the margin.
+PASS_DRAM = 66 << 20
 MARGIN_DRAM = 24 << 20
 # the rows of a prefill pass, padded to the next of these
 PREFILL_ROWS = (128, 256, 512, 1024)

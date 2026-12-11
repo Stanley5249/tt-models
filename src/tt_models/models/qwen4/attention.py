@@ -48,7 +48,7 @@ HIFI4 = ttnn.WormholeComputeKernelConfig(
 )
 K_CHUNK = 64  # keys per SDPA chunk
 BLOCK = 64  # positions per paged cache block
-CHUNK_BYTES = 32 << 20  # the scores of a sparse prefill chunk of rows
+CHUNK_BYTES = 16 << 20  # the scores of a sparse prefill chunk of rows
 GRID = 64  # prefill chunks start on this grid of positions: chunked SDPA's key chunk
 
 

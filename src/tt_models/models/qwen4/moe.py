@@ -26,6 +26,9 @@ ROUTER_COLS = 288  # router columns: the routed experts, the shared gate, zeros
 LIST_AT = 272  # the routing rows list the selected experts from this column (see `DecodeRouter`)
 
 
+PASS_ROWS = 1024  # the longest prefill pass (`model.PREFILL_ROWS`)
+
+
 class MoeOps:
     """The programs of the block, shared by all layers."""
 
@@ -39,6 +42,7 @@ class MoeOps:
         self.place = place
         self.routed = cfg.num_experts
         self.top_k = cfg.num_experts_per_tok
+        self._staging = None
         assert cfg.norm_topk_prob
         assert cfg.shared_expert_intermediate_size == cfg.moe_intermediate_size
         assert self.routed < ROUTER_COLS
@@ -67,6 +71,23 @@ class MoeOps:
         self.plain_router = PageGather(
             place.mesh, plain_router(H, ROUTER_COLS), shape=[1, 1, H, ROUTER_COLS]
         )
+
+    def staging(self, hidden: int, tokens: int):
+        """The routed experts' output rows of a prefill pass of up to `PASS_ROWS` tokens, one
+        buffer for every pass, allocated by the first: a pass allocated 36 MiB at once, which
+        free DRAM split by earlier passes could fail to hold. None for a longer pass."""
+        slots = self.top_k + 1
+        if tokens > PASS_ROWS:
+            return None
+        if self._staging is None:
+            self._staging = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, slots * PASS_ROWS, hidden]),
+                ttnn.bfloat16,
+                ttnn.ROW_MAJOR_LAYOUT,
+                self.place.mesh,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+        return self._staging
 
 
 class Moe:
@@ -189,7 +210,14 @@ class Moe:
         )
         logits.deallocate(True)
         out = routed_experts(
-            ops.experts, x, routes, 0, self.gate_up, self.down, ops.top_k + 1
+            ops.experts,
+            x,
+            routes,
+            0,
+            self.gate_up,
+            self.down,
+            ops.top_k + 1,
+            ops.staging(x.shape[3], x.shape[2]),
         )
         routes.deallocate(True)
         return all_reduce(ops.place, out)
