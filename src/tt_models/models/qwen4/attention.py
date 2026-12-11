@@ -48,7 +48,7 @@ HIFI4 = ttnn.WormholeComputeKernelConfig(
 )
 K_CHUNK = 64  # keys per SDPA chunk
 BLOCK = 64  # positions per paged cache block
-CHUNK_BYTES = 16 << 20  # the scores of a sparse prefill chunk of rows
+CHUNK_BYTES = 24 << 20  # the scores of a sparse prefill chunk of rows
 GRID = 64  # prefill chunks start on this grid of positions: chunked SDPA's key chunk
 
 
@@ -614,11 +614,13 @@ class Attention:
         assert T % TILE == 0
         assert n <= T
         # rows per score chunk: its scores under CHUNK_BYTES, a tile row per core at most; by the
-        # groups rounded up as `prefill_select` does, so that few contexts get programs of their own
+        # groups rounded up as `prefill_select` does, so that few contexts get programs of their own.
+        # A multiple of the select's RISCs (two per core) when one fits, so that each takes as
+        # many rows.
         top = -(-G // qsa.SELECT_GROUPS) * qsa.SELECT_GROUPS
-        R = max(
-            TILE, min(T, len(cores) * TILE, CHUNK_BYTES // (top * 4) // TILE * TILE)
-        )
+        fit = min(T, len(cores) * TILE, CHUNK_BYTES // (top * 4))
+        risc = 2 * len(cores)
+        R = fit // risc * risc if fit >= risc else max(TILE, fit // TILE * TILE)
 
         def alloc(shape, dtype, layout=ttnn.TILE_LAYOUT):
             return ttnn.allocate_tensor_on_device(
