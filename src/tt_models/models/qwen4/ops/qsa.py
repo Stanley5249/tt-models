@@ -687,7 +687,9 @@ def prefill_select(
     spans = [(R * i // units, R * (i + 1) // units) for i in range(units)]
     # the buffers hold G rounded up to SELECT_GROUPS, so a longer context reuses the program
     cap = -(-G // SELECT_GROUPS) * SELECT_GROUPS
-    work = 32 * 128 + 2 * cap * 4 + 256 * 4 + seg * 4
+    work = (
+        2 * cap * 4 + 256 * 4 + -(-cap // 8 // 32) * 32 + seg * 4
+    )  # see qsa_pselect.cpp
     ct = [topk, seg] + accessor_args(scores, sel)
     addr = [scores.buffer_address(), sel.buffer_address()]
 

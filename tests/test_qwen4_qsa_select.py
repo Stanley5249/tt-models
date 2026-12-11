@@ -89,3 +89,48 @@ def test_select(mesh, rows, positions, levels):
         ids = [int(i) for s in got[r] for i in s[1 : 1 + int(s[0])]]
         want = expected(scores, r, blocks, positions[r])
         assert sorted(ids) == want, f"row {r}"
+
+
+@pytest.mark.parametrize(
+    ("first", "zeros", "levels"),
+    [
+        (60_000, 0.0, 0),
+        (60_000, 0.97, 0),
+        (60_000, 1.0, 0),
+        (60_000, 0.0, 3),
+        (1500, 0.0, 0),
+    ],
+)
+def test_prefill_select(mesh, first, zeros, levels):
+    """The rows of a chunk at positions first + row; past `count` they are padding."""
+    from tt_models.models.gemma4.ops.program import grid_cores
+
+    rows, count = 96, 90
+    g = torch.Generator().manual_seed(int(zeros * 100) + levels)
+    groups = (first + count) // 4
+    G = -(-groups // 32) * 32
+    scores = torch.randn(rows, G, generator=g).clamp(min=0) ** 2
+    if levels:
+        scores = (scores * levels).round() / levels
+    scores[torch.rand(rows, G, generator=g) < zeros] = 0
+    scores[:, ::7] *= -1  # negative scores and -0.0 count as zero
+    seg = qsa.seg_ints()
+    sel = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([rows, seg]),
+        ttnn.int32,
+        ttnn.ROW_MAJOR_LAYOUT,
+        mesh,
+        ttnn.DRAM_MEMORY_CONFIG,
+    )
+    qsa.prefill_select(
+        grid_cores(mesh), put(mesh, scores, ttnn.float32), sel, first, count, 0
+    )
+    got = ttnn.to_torch(ttnn.get_device_tensors(sel)[0])
+    for r in range(count):
+        vis = (first + r + 1) // 4
+        keys = scores[r, :vis].contiguous().view(torch.int32).long()
+        keys = torch.where(keys < 0, 0, keys)
+        order = sorted(range(vis), key=lambda i: (-int(keys[i]), i))
+        want = sorted(order[: qsa.TOPK])
+        n = int(got[r, 0])
+        assert got[r, 1 : 1 + n].tolist() == want, f"row {r}"
