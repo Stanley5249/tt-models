@@ -99,8 +99,9 @@ KV_BYTES = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}
 
 
 def kv_dtypes(name: str) -> tuple:
-    """The (k, v) cache dtypes of "bfp8": one type, since a step writes both in one update."""
-    return DTYPES[name], DTYPES[name]
+    """The (k, v) cache dtypes of "bfp8" (both) or "bfp8/bfp4" (K, then V)."""
+    k, _, v = name.partition("/")
+    return DTYPES[k], DTYPES[v or k]
 
 
 TRASH = 0  # the cache block that padding rows write, which no sequence uses
@@ -252,14 +253,15 @@ class DecoderLayer:
             state.append(self.ple.history())
         return state
 
-    def new_kv(self, mesh, blocks: int, block_size: int):
-        """The paged (k, v, indexer) caches of an attention layer, or None."""
+    def new_kv(self, mesh, blocks: int, block_size: int, kv_dtype=None):
+        """The paged (k, v, indexer) caches of an attention layer, or None; K and V in
+        `kv_dtype`, the shared `kv_dtypes` by default."""
         if self.self_attn is None:
             return None
         ops = self.ops.attention
         shapes = [(blocks, ops.n_kv, block_size, ops.dim)] * 2
         shapes.append((qsa.cache_blocks(blocks), 1, TILE, ops.idx_dim))
-        dtypes = [*ops.kv_dtypes, ttnn.bfloat16]
+        dtypes = [*((kv_dtype,) * 2 if kv_dtype else ops.kv_dtypes), ttnn.bfloat16]
         return tuple(
             ttnn.zeros(
                 shape,
@@ -497,12 +499,15 @@ class Qwen4TT:
         lanes: int = 1,
         kv_blocks: int | None = None,
         kv_dtype: str = "bf16",
+        draft_kv_dtype: str | None = None,
     ):
         """draft_vocab: the drafter ranks only the first `draft_vocab` token ids, which byte-level
         BPE orders by merge, so roughly by frequency. lanes: the sequences a step can run.
         kv_blocks: blocks of the paged caches, block 0 being `TRASH`. None gives every lane
         `max_seq_len` positions of its own; 0 leaves them to `allocate_kv` and the lanes' tables to
-        the caller. kv_dtype: the paged caches' data type, as `kv_dtypes` reads it."""
+        the caller. kv_dtype: the paged caches' data type, as `kv_dtypes` reads it;
+        draft_kv_dtype: that of the MTP layer's, `kv_dtype` by default. The drafts only decide
+        how many tokens a step keeps, so a coarser draft cache costs speed, not accuracy."""
         self.mesh = mesh
         raw = json.loads((snapshot / "config.json").read_bytes())["text_config"]
         self.cfg = cfg = Qwen4ExpTextConfig.from_dict(raw)
@@ -516,6 +521,7 @@ class Qwen4TT:
         self.place = place = Placement(mesh)
         self.ops = ops = Ops(place, cfg)
         ops.attention.kv_dtypes = kv_dtypes(kv_dtype)
+        self.draft_kv_dtype = DTYPES[draft_kv_dtype or kv_dtype.partition("/")[0]]
         self.num_layers = num_layers or cfg.num_hidden_layers
         ple = cfg.ple_layer_ids or []
         assert cfg.layer_types is not None
@@ -627,16 +633,18 @@ class Qwen4TT:
         ]
         if self.drafter is not None:
             self.draft_kv = self.drafter.layer.new_kv(
-                self.mesh, blocks, self.block_size
+                self.mesh, blocks, self.block_size, self.draft_kv_dtype
             )
 
     def kv_bytes_per_block(self) -> int:
         """DRAM per chip of one block of every paged cache."""
         ops = self.ops.attention
-        layers = sum(layer.self_attn is not None for layer in self.layers)
-        layers += self.drafter is not None
-        elements = layers * ops.n_kv * self.block_size * ops.dim
-        kv = sum(elements * KV_BYTES[d] // 1024 for d in ops.kv_dtypes)
+        target = sum(layer.self_attn is not None for layer in self.layers)
+        layers = target + (self.drafter is not None)
+        elements = ops.n_kv * self.block_size * ops.dim
+        kv = target * sum(elements * KV_BYTES[d] // 1024 for d in ops.kv_dtypes)
+        if self.drafter is not None:
+            kv += 2 * elements * KV_BYTES[self.draft_kv_dtype] // 1024
         return (
             kv + layers * TILE * ops.idx_dim
         )  # half a tile row of the indexer cache, BF16

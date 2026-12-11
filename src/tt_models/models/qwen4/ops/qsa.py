@@ -154,9 +154,10 @@ def gather_kv(
     """The K and V of every row's selected groups and own group into the compact caches kc, vc
     [rows, 1, S, 256] (see qsa_gather.cpp), and their last positions into cpos (int32 [rows]).
     chunk: the keys per chunk of the SDPA that reads them."""
-    assert k_cache.dtype == v_cache.dtype == kc.dtype == vc.dtype
-    page = TILE_BYTES[k_cache.dtype]
-    row, exp = FACE_ROWS[k_cache.dtype]
+    assert k_cache.dtype == kc.dtype
+    assert v_cache.dtype == vc.dtype
+    pages = [TILE_BYTES[c.dtype] for c in (k_cache, v_cache)]
+    page = max(pages)
     seg = seg_ints(topk)
     select_cores = sel.shape[-1] // seg
     per_row = len(cores) // rows
@@ -166,8 +167,16 @@ def gather_kv(
     table_bytes = table.shape[-1] * 4
     pos_bytes = pos.shape[-1] * 4
     io = [k_cache, v_cache, sel, table, pos, kc, vc, cpos]
-    ct = [page, row, exp, select_cores, seg, per_row, s_tiles, table_bytes, pos_bytes]
-    ct += [rows, chunk // TILE]
+    ct = [
+        select_cores,
+        seg,
+        per_row,
+        s_tiles,
+        table_bytes,
+        pos_bytes,
+        rows,
+        chunk // TILE,
+    ]
     addr = [t.buffer_address() for t in io]
     rt = {
         cores[r * per_row + j]: addr + [r, j]
@@ -180,11 +189,20 @@ def gather_kv(
 
     head = up(pos_bytes) + 32 * select_cores + 64 + up(table_bytes)  # per cache
     size = 2 * head + 2 * 8 * page + 2 * 8 * 8 * 64 + 32 * select_cores + up(pos_bytes)
-    # K on one data movement RISC, V on the other
+    # K on one data movement RISC, V on the other, each in the format of its cache
     configs = (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())
+    formats = [
+        (pages[i], *FACE_ROWS[c.dtype]) for i, c in enumerate((k_cache, v_cache))
+    ]
     program = ttnn.ProgramDescriptor(
         kernels=[
-            _kernel("qsa_gather.cpp", where, config, ct + [i] + accessor_args(*io), rt)
+            _kernel(
+                "qsa_gather.cpp",
+                where,
+                config,
+                [*formats[i], *ct, i, page, *accessor_args(*io)],
+                rt,
+            )
             for i, config in enumerate(configs)
         ],
         semaphores=[],
@@ -476,9 +494,7 @@ def attend(
     where = core_set(cores)
     sk = ATTEND_SK
     dt = dim // TILE
-    kv = k_cache.dtype
-    assert v_cache.dtype == kv
-    page = TILE_BYTES[kv]
+    k_page, v_page = TILE_BYTES[k_cache.dtype], TILE_BYTES[v_cache.dtype]
     bf16, f32 = ttnn.bfloat16, ttnn.float32
     seg = sel.shape[-1]
     table_bytes = table.shape[-1] * 4
@@ -489,8 +505,8 @@ def attend(
     plan_bytes = 32 * up(seg * 4) + cap // 8 + 2 * cap
     cbs = [
         cb(0, heads * dt, bf16, where),
-        cb(1, 2 * sk * dt, kv, where),
-        cb(2, 2 * sk * dt, kv, where),
+        cb(1, 2 * sk * dt, k_cache.dtype, where),
+        cb(2, 2 * sk * dt, v_cache.dtype, where),
         cb(3, 2 * heads * sk, bf16, where),
         cb(4, 1, bf16, where),
         cb(5, 1, bf16, where),
@@ -511,7 +527,7 @@ def attend(
     scale_bits = struct.unpack("<I", struct.pack("<f", scale))[0]
     per = [(-(-(units - c) // n)) for c in range(n)]  # units c, c + n, ... of core c
     plan_ct = [sk, seg, cap] + accessor_args(sel)
-    load_ct = [sk, page, units, table_bytes]
+    load_ct = [sk, k_page, units, table_bytes, v_page]
     load_ct += accessor_args(q, k_cache, v_cache, table, out)
     load_addr = [t.buffer_address() for t in (q, k_cache, v_cache, table, out)]
     defines = [

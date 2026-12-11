@@ -39,6 +39,7 @@ from tt_models.models.gemma4.ops.program import grid_cores, tile_rows
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.linear_attention import fetched
 from tt_models.models.qwen4.ops import qsa
+from tt_models.models.qwen4.ops.kv_cache import write_kv
 from tt_models.models.qwen4.ops.pages import PageGather, plain_linear
 
 DENSE_TOKENS = 2051  # the indexer keeps every token up to here
@@ -323,15 +324,18 @@ class Attention:
             ops.eps,
         )
         # the rows of a lane may share a cache tile, so one core writes all of them
-        ttnn.experimental.paged_fused_update_cache(
-            k_cache,
-            k,
-            v_cache,
-            v,
-            update_idxs_tensor=cur_pos,
-            page_table=step.lane_table,
-            rows_per_user=step.rows,
-        )
+        if k_cache.dtype == v_cache.dtype:
+            ttnn.experimental.paged_fused_update_cache(
+                k_cache,
+                k,
+                v_cache,
+                v,
+                update_idxs_tensor=cur_pos,
+                page_table=step.lane_table,
+                rows_per_user=step.rows,
+            )
+        else:  # the fused update packs both caches in the type of the first
+            write_kv(place, k, v, k_cache, v_cache, cur_pos, step.lane_table, step.rows)
         k.deallocate(True)
         v.deallocate(True)
         qsa.indexer_compress(

@@ -10,8 +10,10 @@
 // slot: the SDPA reads whole chunks, and the zeros keep the NaN of stale DRAM out. Core 0 of row 0 writes cpos. A
 // core reads the segment counts of its row, then per tile row only the ids of its 8 slots. The two data movement
 // RISCs of a core run this kernel, one per cache (CACHE 0: K, 1: V), each with its own NoC.
-// compile-time args: [PAGE, ROW, EXP, C, SEG, CG, S_TILES, TABLE_BYTES, POS_BYTES, ROWS, CHUNK_TILES, CACHE]
-//                    + accessors (k_cache, v_cache, sel, table, pos, kc, vc, cpos)
+// The caches may differ in format: PAGE, ROW and EXP are those of this RISC's cache, and the L1 stages of both
+// caches take PAGE_MAX bytes per tile.
+// compile-time args: [PAGE, ROW, EXP, C, SEG, CG, S_TILES, TABLE_BYTES, POS_BYTES, ROWS, CHUNK_TILES, CACHE,
+//                    PAGE_MAX] + accessors (k_cache, v_cache, sel, table, pos, kc, vc, cpos)
 // runtime args: [k_cache, v_cache, sel, table, pos, kc, vc, cpos, row, j]
 #include "api/dataflow/dataflow_api.h"
 
@@ -27,7 +29,8 @@ constexpr uint32_t POS_BYTES = get_compile_time_arg_val(8);
 constexpr uint32_t ROWS = get_compile_time_arg_val(9);  // query rows
 constexpr uint32_t CHUNK_TILES = get_compile_time_arg_val(10);  // tile rows per SDPA key chunk
 constexpr uint32_t CACHE = get_compile_time_arg_val(11);
-constexpr auto k_args = TensorAccessorArgs<12>();
+constexpr uint32_t PAGE_MAX = get_compile_time_arg_val(12);  // the larger tile of the two caches
+constexpr auto k_args = TensorAccessorArgs<13>();
 constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
 constexpr auto sel_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
 constexpr auto table_args = TensorAccessorArgs<sel_args.next_compile_time_args_offset()>();
@@ -91,7 +94,7 @@ void kernel_main() {
     const uint32_t cpos_addr = get_arg_val<uint32_t>(7);
     const uint32_t row = get_arg_val<uint32_t>(8);
     const uint32_t j = get_arg_val<uint32_t>(9);
-    const auto kcache = TensorAccessor(k_args, k_addr, PAGE);
+    const auto kcache = TensorAccessor(k_args, k_addr, PAGE);  // only this RISC's cache is read
     const auto vcache = TensorAccessor(v_args, v_addr, PAGE);
     const auto sel = TensorAccessor(sel_args, sel_addr, SEL_BYTES);
     const auto table = TensorAccessor(table_args, table_addr, TABLE_BYTES);
@@ -108,7 +111,7 @@ void kernel_main() {
     const uint32_t window_l1 = counts_l1 + 32 * C;
     const uint32_t table_l1 = window_l1 + WINDOW * 4;
     const uint32_t tiles = get_write_ptr(CB) + 2 * HEAD;
-    const uint32_t exps = tiles + 2 * COLS * PAGE;  // [cache][slot][col] 64 bytes
+    const uint32_t exps = tiles + 2 * COLS * PAGE_MAX;  // [cache][slot][col] 64 bytes
     noc_async_read(pos.get_noc_addr(0), base, POS_BYTES);
     for (uint32_t s = 0; s < C; ++s) {
         noc_async_read(sel.get_noc_addr(row) + s * SEG * 4, counts_l1 + 32 * s, 32);
@@ -167,7 +170,7 @@ void kernel_main() {
             if (g < 0) {  // zeros: L1 garbage could be NaN, which the SDPA mask would not hide
                 for (uint32_t t = CACHE * COLS; t < CACHE * COLS + COLS; ++t) {
                     for (uint32_t f = 0; f < 2; ++f) {
-                        noc_async_read(zeros, tiles + t * PAGE + EXP + (dh * 2 + f) * FACE + dr * ROW, 4 * ROW);
+                        noc_async_read(zeros, tiles + CACHE * COLS * PAGE_MAX + (t - CACHE * COLS) * PAGE + EXP + (dh * 2 + f) * FACE + dr * ROW, 4 * ROW);
                     }
                 }
                 continue;
@@ -181,7 +184,7 @@ void kernel_main() {
                 const auto& src = cache ? vcache : kcache;
                 for (uint32_t c = 0; c < COLS; ++c) {
                     const uint64_t from = src.get_noc_addr(src_tile + c);
-                    const uint32_t to = tiles + (cache * COLS + c) * PAGE;
+                    const uint32_t to = tiles + cache * COLS * PAGE_MAX + c * PAGE;
                     if (EXP) {
                         noc_async_read(from, exps + ((cache * SLOTS_PER_TILE + s) * COLS + c) * 64, 64);
                     }
@@ -205,7 +208,7 @@ void kernel_main() {
                         volatile tt_l1_ptr uint8_t* from = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(
                             exps + ((cache * SLOTS_PER_TILE + s) * COLS + c) * 64);
                         volatile tt_l1_ptr uint8_t* to =
-                            reinterpret_cast<volatile tt_l1_ptr uint8_t*>(tiles + (cache * COLS + c) * PAGE);
+                            reinterpret_cast<volatile tt_l1_ptr uint8_t*>(tiles + cache * COLS * PAGE_MAX + c * PAGE);
                         for (uint32_t f = 0; f < 2; ++f) {
                             for (uint32_t i = 0; i < 4; ++i) {
                                 to[(dh * 2 + f) * 16 + dr + i] = g < 0 ? 0 : from[(sh * 2 + f) * 16 + sr + i];
@@ -218,7 +221,7 @@ void kernel_main() {
         const uint32_t first = (row * S_TILES + tr) * COLS;
         for (uint32_t c = 0; c < COLS; ++c) {
             const auto& dst = CACHE ? vc : kc;
-            noc_async_write(tiles + (CACHE * COLS + c) * PAGE, dst.get_noc_addr(first + c), PAGE);
+            noc_async_write(tiles + CACHE * COLS * PAGE_MAX + c * PAGE, dst.get_noc_addr(first + c), PAGE);
         }
         noc_async_write_barrier();
     }
