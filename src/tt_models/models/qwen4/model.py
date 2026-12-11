@@ -262,7 +262,7 @@ class DecoderLayer:
         ops = self.ops.attention
         shapes = [(blocks, ops.n_kv, block_size, ops.dim)] * 2
         shapes.append((qsa.cache_blocks(blocks), 1, TILE, ops.idx_dim))
-        dtypes = [*((kv_dtype,) * 2 if kv_dtype else ops.kv_dtypes), ttnn.bfloat16]
+        dtypes = [*((kv_dtype,) * 2 if kv_dtype else ops.kv_dtypes), ops.idx_dtype]
         return tuple(
             ttnn.zeros(
                 shape,
@@ -502,6 +502,7 @@ class Qwen4TT:
         kv_blocks: int | None = None,
         kv_dtype: str = "bf16",
         draft_kv_dtype: str | None = None,
+        idx_dtype: str = "bf16",
     ):
         """draft_vocab: the drafter ranks only the first `draft_vocab` token ids, which byte-level
         BPE orders by merge, so roughly by frequency. lanes: the sequences a step can run.
@@ -509,7 +510,8 @@ class Qwen4TT:
         `max_seq_len` positions of its own; 0 leaves them to `allocate_kv` and the lanes' tables to
         the caller. kv_dtype: the paged caches' data type, as `kv_dtypes` reads it;
         draft_kv_dtype: that of the MTP layer's, `kv_dtype` by default. The drafts only decide
-        how many tokens a step keeps, so a coarser draft cache costs speed, not accuracy."""
+        how many tokens a step keeps, so a coarser draft cache costs speed, not accuracy.
+        idx_dtype: the QSA indexer caches' type, "bf16" or "bfp8"."""
         self.mesh = mesh
         raw = json.loads((snapshot / "config.json").read_bytes())["text_config"]
         self.cfg = cfg = Qwen4ExpTextConfig.from_dict(raw)
@@ -523,6 +525,7 @@ class Qwen4TT:
         self.place = place = Placement(mesh)
         self.ops = ops = Ops(place, cfg)
         ops.attention.kv_dtypes = kv_dtypes(kv_dtype)
+        ops.attention.idx_dtype = DTYPES[idx_dtype]
         self.draft_kv_dtype = DTYPES[draft_kv_dtype or kv_dtype.partition("/")[0]]
         self.num_layers = num_layers or cfg.num_hidden_layers
         ple = cfg.ple_layer_ids or []
@@ -647,9 +650,8 @@ class Qwen4TT:
         kv = target * sum(elements * KV_BYTES[d] // 1024 for d in ops.kv_dtypes)
         if self.drafter is not None:
             kv += 2 * elements * KV_BYTES[self.draft_kv_dtype] // 1024
-        return (
-            kv + layers * TILE * ops.idx_dim
-        )  # half a tile row of the indexer cache, BF16
+        idx = TILE // 2 * ops.idx_dim  # half a tile row of the indexer cache
+        return kv + layers * idx * KV_BYTES[ops.idx_dtype] // 1024
 
     def _recurrent(self, lane: int) -> list[ttnn.Tensor]:
         """A lane's state besides the attention caches: GDN and PLE histories."""
@@ -1283,6 +1285,8 @@ class Qwen4TT:
         for step in [*self.steps.values(), *self.draft_steps.values()]:
             attention.head_sums(step.lanes * step.rows)
             attention.index_queries(step.lanes * step.rows)
+        if attention.idx_dtype != ttnn.bfloat16:
+            attention.key_staging()
 
     def variants(self) -> list[bool]:
         """The graphs of a step: dense attention, and for longer contexts the indexer's selection."""

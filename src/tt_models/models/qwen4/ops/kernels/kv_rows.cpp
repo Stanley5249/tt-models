@@ -3,14 +3,13 @@
 // The lane's R rows are tile rows of its shard [R * 32, 256] (bf16 TILE, in this core's L1): row j's values are row 0
 // of tile row j. Row j goes to position pos[lane * R + j] (-1, or past the lane's page table, skips it). A cache tile
 // row is read, the rows that land in it are written into it, and it goes back to DRAM; rows of a lane that share a
-// tile row (consecutive positions) cost one read and one write. A BFP face row (16 values) has an exponent of its
-// own, so writing one changes no other row: the shared exponent is the largest of the 16, and each value rounds to
-// nearest, ties to even, as tt-metal's packer of host tensors does (blockfloat_common.cpp).
+// tile row (consecutive positions) cost one read and one write (see bfp_rows.hpp).
 //
 // The two data movement RISCs of a core run this kernel, one per half of the head dim (4 tile columns each).
 // compile-time args: [PAGE, ROW, EXP, MBITS, R, POS_BYTES, TABLE_BYTES, HALF, REGION] + accessors (cache, pos, table)
 // runtime args: [cache, pos, table, src (the shard's L1 address), lane]
 #include "api/dataflow/dataflow_api.h"
+#include "bfp_rows.hpp"
 
 constexpr uint32_t PAGE = get_compile_time_arg_val(0);  // bytes of a cache tile
 constexpr uint32_t ROW = get_compile_time_arg_val(1);  // bytes of a face row's values: 32, 16 or 8
@@ -30,60 +29,8 @@ constexpr uint32_t ALL_COLS = 8;
 constexpr uint32_t BLOCK = 64;
 constexpr uint32_t IN_TILE = 2048;  // a bf16 tile of the shard
 constexpr uint32_t IN_FACE = 512;
-constexpr uint32_t FACE = EXP ? 16 * ROW : 512;  // bytes of a cache face's values
 
 constexpr uint32_t up32(uint32_t x) { return (x + 31) & ~31u; }
-
-// bf16 bits b as a BFP value of MBITS mantissa bits (the sign above them) under the shared exponent e
-FORCE_INLINE uint32_t to_bfp(uint32_t b, uint32_t e) {
-    const uint32_t exp = (b >> 7) & 0xff;
-    if (exp == 0) {
-        return 0;
-    }
-    constexpr uint32_t SHIFT = 24 - MBITS;
-    constexpr uint32_t TIE = 1u << (SHIFT - 1);
-    constexpr uint32_t MAX = (1u << MBITS) - 1;
-    const uint32_t d = e - exp;
-    uint32_t m = ((0x80u | (b & 0x7f)) << 16);  // the 24-bit mantissa with its hidden bit
-    m = d > 31 ? 0 : m >> d;
-    const uint32_t round = m & ((1u << SHIFT) - 1);
-    uint32_t q = m >> SHIFT;
-    if (round > TIE || (round == TIE && (q & 1))) {
-        q += 1;
-    }
-    q = q > MAX ? MAX : q;
-    return q ? (((b >> 15) & 1) << MBITS) | q : 0;
-}
-
-// the 16 bf16 values at src into face row fr of face f of the cache tile at t
-FORCE_INLINE void put_row(uint32_t src, uint32_t t, uint32_t f, uint32_t fr) {
-    volatile tt_l1_ptr uint16_t* v = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src);
-    if constexpr (EXP == 0) {
-        volatile tt_l1_ptr uint32_t* from = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
-        volatile tt_l1_ptr uint32_t* to = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(t + f * FACE + fr * ROW);
-        for (uint32_t i = 0; i < 8; ++i) {
-            to[i] = from[i];
-        }
-        return;
-    } else {
-        uint32_t e = 0;
-        for (uint32_t i = 0; i < 16; ++i) {
-            const uint32_t x = (v[i] >> 7) & 0xff;
-            e = x > e ? x : e;
-        }
-        reinterpret_cast<volatile tt_l1_ptr uint8_t*>(t)[f * 16 + fr] = uint8_t(e);
-        volatile tt_l1_ptr uint8_t* out = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(t + EXP + f * FACE + fr * ROW);
-        if constexpr (MBITS == 7) {
-            for (uint32_t i = 0; i < 16; ++i) {
-                out[i] = uint8_t(to_bfp(v[i], e));
-            }
-        } else {
-            for (uint32_t i = 0; i < 8; ++i) {
-                out[i] = uint8_t(to_bfp(v[2 * i], e) | (to_bfp(v[2 * i + 1], e) << 4));
-            }
-        }
-    }
-}
 
 void kernel_main() {
     const uint32_t cache_addr = get_arg_val<uint32_t>(0);
@@ -135,7 +82,7 @@ void kernel_main() {
         for (uint32_t c = 0; c < COLS; ++c) {
             const uint32_t in = src + (j * ALL_COLS + HALF * COLS + c) * IN_TILE;
             for (uint32_t h = 0; h < 2; ++h) {
-                put_row(in + h * IN_FACE, tiles + c * PAGE, (rr >> 4) * 2 + h, rr & 15);
+                bfp_rows::put_row<ROW, EXP, MBITS>(in + h * IN_FACE, tiles + c * PAGE, (rr >> 4) * 2 + h, rr & 15);
             }
         }
     }

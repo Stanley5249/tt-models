@@ -2,7 +2,8 @@
 // visible groups that this core scores (blocks j, j + NCORES, ...). Before a lane's blocks it sends their count.
 // A lane's blocks are those up to the group of its rows' largest position, so the work follows the context, not the
 // longest sequence the step's buffers allow.
-// compile-time args: [QT, LANES, PER_LANE, TABLE_BYTES, POS_BYTES, NCORES] + accessors (q, cache, table, pos, hsum)
+// compile-time args: [QT, LANES, PER_LANE, TABLE_BYTES, POS_BYTES, NCORES, K_PAGE] + accessors (q, cache, table, pos,
+// hsum); K_PAGE: the bytes of a cache tile, 2048 (BF16) or 1088 (BFP8)
 // runtime args: [q, cache, table, pos, hsum, j]
 #include "api/dataflow/dataflow_api.h"
 #include "qsa_score.hpp"
@@ -13,7 +14,8 @@ constexpr uint32_t PER_LANE = get_compile_time_arg_val(2);
 constexpr uint32_t TABLE_BYTES = get_compile_time_arg_val(3);
 constexpr uint32_t POS_BYTES = get_compile_time_arg_val(4);
 constexpr uint32_t NCORES = get_compile_time_arg_val(5);
-constexpr auto q_args = TensorAccessorArgs<6>();
+constexpr uint32_t K_PAGE = get_compile_time_arg_val(6);
+constexpr auto q_args = TensorAccessorArgs<7>();
 constexpr auto cache_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
 constexpr auto table_args = TensorAccessorArgs<cache_args.next_compile_time_args_offset()>();
 constexpr auto pos_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
@@ -27,7 +29,7 @@ void kernel_main() {
     const uint32_t hsum_addr = get_arg_val<uint32_t>(4);
     const uint32_t j = get_arg_val<uint32_t>(5);
     const auto q = TensorAccessor(q_args, q_addr, qsa_score::BF16_TILE);
-    const auto cache = TensorAccessor(cache_args, cache_addr, qsa_score::BF16_TILE);
+    const auto cache = TensorAccessor(cache_args, cache_addr, K_PAGE);
     const auto table = TensorAccessor(table_args, table_addr, TABLE_BYTES);
     const auto pos = TensorAccessor(pos_args, pos_addr, POS_BYTES);
     const auto hsum = TensorAccessor(hsum_args, hsum_addr, qsa_score::BF16_TILE);
@@ -65,13 +67,19 @@ void kernel_main() {
         for (uint32_t i = j; i < nb; i += NCORES) {
             // the block's 16 keys are one half (two faces) of each tile of its tile row; the other half of the
             // CB tiles keeps whatever it holds, whose scores the select ignores
+            // (in BFP8, the exponents of those two faces, then their values)
             const uint32_t first = (blocks[i] >> 1) * qsa_score::KT;
-            const uint32_t half = (blocks[i] & 1) * (qsa_score::BF16_TILE / 2);
+            const uint32_t odd = blocks[i] & 1;
             cb_reserve_back(qsa_score::CB_K, qsa_score::KT);
             const uint32_t k_l1 = get_write_ptr(qsa_score::CB_K);
             for (uint32_t c = 0; c < qsa_score::KT; ++c) {
-                noc_async_read(
-                    cache.get_noc_addr(first + c) + half, k_l1 + c * qsa_score::BF16_TILE, qsa_score::BF16_TILE / 2);
+                const uint64_t tile = cache.get_noc_addr(first + c);
+                if constexpr (K_PAGE == qsa_score::BF16_TILE) {
+                    noc_async_read(tile + odd * (K_PAGE / 2), k_l1 + c * K_PAGE, K_PAGE / 2);
+                } else {
+                    noc_async_read(tile + odd * 32, k_l1 + c * K_PAGE, 32);
+                    noc_async_read(tile + 64 + odd * 512, k_l1 + c * K_PAGE + 64, 512);
+                }
             }
             noc_async_read_barrier();
             cb_push_back(qsa_score::CB_K, qsa_score::KT);

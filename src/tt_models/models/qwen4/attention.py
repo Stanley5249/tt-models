@@ -113,6 +113,7 @@ class AttentionOps:
         self.dim = cfg.head_dim
         self.eps = cfg.rms_norm_eps
         self.kv_dtypes = (ttnn.bfloat16, ttnn.bfloat16)  # of the paged k and v caches
+        self.idx_dtype = ttnn.bfloat16  # of the paged indexer cache
         H = cfg.hidden_size
         self.idx_heads = cfg.indexer_n_heads
         self.idx_dim = cfg.indexer_head_dim
@@ -151,6 +152,20 @@ class AttentionOps:
             exp_approx_mode=False,
             max_cores_per_head_batch=grid.x * grid.y // (4 * self.n_kv),
         )
+
+    def key_staging(self) -> ttnn.Tensor:
+        """The decode steps' indexer keys on their way to a cache of another type than BF16
+        (`qsa.indexer_compress`) [32, 128]; the layers share it, allocated before any capture."""
+        if not hasattr(self, "_staging"):
+            self._staging = ttnn.from_torch(
+                torch.zeros(1, 1, TILE, self.idx_dim),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.place.mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.place.mesh),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        return self._staging
 
     def index_queries(self, rows: int) -> ttnn.Tensor:
         """The indexer queries of `rows` decode rows [1, 1, 4 rows (to a tile), 128], rows 4 r + h.
@@ -349,6 +364,7 @@ class Attention:
             rings,
             step.rows,
             ops.eps,
+            ops.key_staging() if idx_cache.dtype != ttnn.bfloat16 else None,
         )
         if ops.sparse:
             attn = self._sparse(q, iq, kv, step, rows)

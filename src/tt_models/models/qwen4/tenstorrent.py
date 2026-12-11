@@ -111,6 +111,8 @@ class Qwen4Config(BaseModel):
     # The MTP layer's K and V caches' data type, `kv_dtype` if None. It changes only how many
     # drafts a step keeps, never the output, and BFP4 keeps as many as BFP8.
     draft_kv_dtype: str | None = Field(default="bfp4", pattern=r"^(bf16|bfp8|bfp4)$")
+    # The QSA indexer caches' data type, "bf16" or "bfp8"; BFP8 costs no measurable accuracy.
+    idx_dtype: str = Field(default="bfp8", pattern=r"^(bf16|bfp8)$")
     # Log every step's lanes, tokens and time.
     timing: bool = False
 
@@ -219,6 +221,7 @@ class Qwen4:
             kv_blocks=0,
             kv_dtype=settings.kv_dtype,
             draft_kv_dtype=settings.draft_kv_dtype,
+            idx_dtype=settings.idx_dtype,
         )
         return cls(model, settings, depth, cfg.max_model_len)
 

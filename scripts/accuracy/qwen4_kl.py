@@ -149,6 +149,7 @@ def device(args: argparse.Namespace) -> None:
             max_seq_len=-(-longest // 64) * 64,
             mtp=False,
             kv_dtype=args.kv_dtype,
+            idx_dtype=args.idx_dtype,
         )
         model.prepare(target=STEP_ROWS, write_logits=True)
         skip = max(max(stops(p), default=0) for p in args.prefill)
@@ -222,6 +223,7 @@ def main() -> None:
     d.add_argument("--prefill", nargs="+", default=["0"])
     d.add_argument("--out", type=Path)
     d.add_argument("--kv-dtype", default="bf16", help="bf16, bfp8 or bfp4")
+    d.add_argument("--idx-dtype", default="bf16", help="bf16 or bfp8")
     d.add_argument(
         "--save", type=Path, help="write the first run's logits as a reference file"
     )
