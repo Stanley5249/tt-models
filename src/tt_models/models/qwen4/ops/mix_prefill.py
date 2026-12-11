@@ -55,13 +55,13 @@ def _split(units: int, cores: list) -> list[tuple]:
     ]
 
 
-def mix_norm(x, gamma, sel, eps: float, y=None, w=None):
+def mix_norm(x, gamma, sel, eps: float, y=None, w=None, *, ch: int = CH):
     """x [1, S, T, H] bf16 TILE; gamma [1, S, 1, H] TILE (gamma / S); y [1, 1, T, H] and
-    w [1, S, T, 1] for the injection. Returns (xn [1, 1, T, S * H], the residual: x2 or x)."""
+    w [1, S, T, 1] for the injection; ch: tiles per chunk, which divides H / 32. Returns (xn [1, 1, T, S * H], the residual: x2 or x)."""
     mesh = x.device()
     _, S, T, H = x.shape
     h_t, rt = H // TILE, x.padded_shape[2] // TILE
-    assert h_t % CH == 0
+    assert h_t % ch == 0
     inject = y is not None
     dram = ttnn.DRAM_MEMORY_CONFIG
     xn = ttnn.allocate_tensor_on_device(
@@ -80,19 +80,19 @@ def mix_norm(x, gamma, sel, eps: float, y=None, w=None):
     where = core_set([c for c, _, _ in runs])
     bf16, f32 = ttnn.bfloat16, ttnn.float32
     cbs = [
-        cb(0, 2 * CH, bf16, where),
-        cb(1, 2 * CH, bf16, where),
+        cb(0, 2 * ch, bf16, where),
+        cb(1, 2 * ch, bf16, where),
         cb(2, 2, bf16, where),
-        cb(3, 2 * CH, bf16, where),
+        cb(3, 2 * ch, bf16, where),
         cb(4, 1, bf16, where),
         cb(5, h_t, bf16, where),
         cb(6, 1, f32, where),
         cb(7, 1, f32, where),
-        cb(8, CH, f32, where),
-        cb(16, 2 * CH, bf16, where),
-        cb(17, 2 * CH, bf16, where),
+        cb(8, ch, f32, where),
+        cb(16, 2 * ch, bf16, where),
+        cb(17, 2 * ch, bf16, where),
     ]
-    head = [int(inject), h_t, rt, CH]
+    head = [int(inject), h_t, rt, ch]
     reader_rt = [x.buffer_address(), y.buffer_address(), w.buffer_address()]
     reader_rt += [gamma.buffer_address(), sel.buffer_address()]
     kernels = [

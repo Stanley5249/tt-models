@@ -18,6 +18,7 @@ from tt_models.models.gemma4.ops.prefetch import Item, Prefetcher
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.ops.conv import causal_conv, shift_tiles, tap_tiles
 from tt_models.models.qwen4.ops.gdn import CH, DIM, S_T, GatedDeltaNet, GdnCache
+from tt_models.models.qwen4.ops.mix_prefill import mix_norm, selector
 from tt_models.models.qwen4.ops.pages import PageGather, plain_linear
 
 STEP_ROWS = (1, 2, 4, 8)  # step sizes with convolution weights on the device
@@ -97,6 +98,7 @@ class GdnPrefill:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
         self.chunk_consts = chunk_constants(mesh)
+        self.row_sum = selector(mesh)  # mix_norm's row-sum tile
 
 
 def chunk_constants(mesh, chunk: int = 32) -> dict[str, ttnn.Tensor]:
@@ -225,6 +227,17 @@ class LinearAttention:
             lambda: get("norm.weight").float().reshape(1, 1, 1, -1),
             ttnn.float32,
         )
+        # the norm of every head for prefill's `mix_norm`, as [1, heads, 1, DIM]
+        self.head_norm = loader.put(
+            f"{key}.gdn_head_norm",
+            lambda: (
+                get("norm.weight")
+                .float()
+                .reshape(1, 1, 1, -1)
+                .expand(1, gdn.hv, 1, -1)
+                .contiguous()
+            ),
+        )
 
     def plan(self, prefetcher: Prefetcher):
         """Add the prefetched weights to the plan, in the order of their use."""
@@ -263,7 +276,6 @@ class LinearAttention:
         ops = self.ops
         gdn, pre = ops.gdn, ops.prefill
         T, C = x.shape[2], pre.channels
-        rm, tile = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
         w = pre.in_proj(self.in_proj)
         proj = ttnn.linear(x, w, compute_kernel_config=HIFI2)
         w.deallocate(True)
@@ -314,22 +326,21 @@ class LinearAttention:
             chunk_size=32,
             num_key_heads=gdn.kh,
             scale=DIM**-0.5,
+            output_head_major=True,
             **pre.chunk_consts,
         )
         state.deallocate(True)
         pre.write_state(state2, cache.state)
         state2.deallocate(True)
-        # the gated RMS norm of every head
-        o = ttnn.to_layout(ttnn.reshape(o, [1, 1, T * hv, DIM]), tile)
-        o = ttnn.multiply(ttnn.rms_norm(o, epsilon=gdn.eps), self.norm)
-        o = ttnn.to_layout(
-            ttnn.reshape(ttnn.to_layout(o, rm), [1, 1, T, hv * DIM]), tile
-        )
+        # the gated RMS norm of every head: o is head-major [hv, T, DIM], which `mix_norm` reads
+        # as streams and writes side by side as [1, 1, T, hv * DIM]
+        o16 = ttnn.typecast(ttnn.reshape(o, [1, hv, T, DIM]), ttnn.bfloat16)
+        o.deallocate(True)
+        o, _ = mix_norm(o16, self.head_norm, pre.row_sum, gdn.eps, ch=DIM // TILE)
+        o16.deallocate(True)
         # Qwen4's output gate is a sigmoid (`output_gate_type`)
-        heads = ttnn.typecast(
-            ttnn.multiply(o, ttnn.typecast(ttnn.sigmoid(z), ttnn.float32)),
-            ttnn.bfloat16,
-        )
+        heads = ttnn.multiply(o, ttnn.sigmoid(z))
+        o.deallocate(True)
         w = pre.out_proj(self.out_proj)
         out = ttnn.linear(heads, w, compute_kernel_config=HIFI2)
         w.deallocate(True)

@@ -20,6 +20,7 @@ from tt_models.models.gemma4.ops.program import (
     accessor_args,
     cb,
     core_set,
+    grid_cores,
     kernel,
     source,
 )
@@ -440,7 +441,7 @@ def indexer_compress(
 
 def write_rows(mesh, src: ttnn.Tensor, rows: list[int], cache: ttnn.Tensor):
     """Row i of src [N, KEY_DIM] (bf16 TILE) to row `rows[i]` of the indexer cache (`cache_row`) or of
-    a ring (-1 skips it), on one core (see qsa_rows.cpp)."""
+    a ring (-1 skips it), on up to ROW_CORES cores (see qsa_rows.cpp)."""
     import torch
 
     n = len(rows)
@@ -453,7 +454,8 @@ def write_rows(mesh, src: ttnn.Tensor, rows: list[int], cache: ttnn.Tensor):
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    _pack_rows(ttnn.CoreCoord(0, 0), 0, src, target, n * 4, cache, cache, 32, n)
+    cores = grid_cores(mesh)[:ROW_CORES]
+    _pack_rows(cores, 0, src, target, n * 4, cache, cache, 32, n)
     target.deallocate(True)
 
 
@@ -461,21 +463,30 @@ def pack_keys(core, src, pos, table, cache, rows: int):
     """The decode keys of `indexer_compress(staged=...)`, row u of src [32, KEY_DIM], into the
     indexer cache: the key of the group that pos[u] completes, if any (see qsa_rows.cpp)."""
     pos_bytes, table_bytes = pos.shape[-1] * 4, table.shape[-1] * 4
-    _pack_rows(core, 1, src, pos, pos_bytes, cache, table, table_bytes, rows)
+    _pack_rows([core], 1, src, pos, pos_bytes, cache, table, table_bytes, rows)
 
 
-def _pack_rows(core, mode, src, map_, map_bytes, cache, table, table_bytes, n):
+def _pack_rows(cores, mode, src, map_, map_bytes, cache, table, table_bytes, n):
     from tt_models.models.qwen4.ops.kv_cache import FORMATS
 
     assert src.shape[-1] == KEY_DIM
     assert cache.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
     page = TILE_BYTES[cache.dtype]
-    where = core_set([core])
+    where = core_set(cores)
     io = [src, map_, cache, table]
     ct = [mode, page, *FORMATS[cache.dtype], map_bytes, table_bytes]
     ct += accessor_args(*io)
-    rt = {core: [t.buffer_address() for t in io] + [n]}
     cols = KEY_DIM // TILE
+    addr = [t.buffer_address() for t in io] + [n]
+    if len(cores) == 1:
+        rt = {cores[0]: addr + [0, cols, 0, 1]}
+    else:  # core i: column i % cols of the tile rows i // cols modulo len(cores) // cols
+        assert len(cores) % cols == 0
+        parts = len(cores) // cols
+        rt = {
+            c: addr + [i % cols, i % cols + 1, i // cols, parts]
+            for i, c in enumerate(cores)
+        }
     stage = -(-map_bytes // 32) * 32 + 32 + cols * (TILE_BYTES[ttnn.bfloat16] + page)
     program = ttnn.ProgramDescriptor(
         kernels=[_kernel("qsa_rows.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)],
@@ -485,6 +496,7 @@ def _pack_rows(core, mode, src, map_, map_bytes, cache, table, table_bytes, n):
     ttnn.generic_op(io if table is not cache else io[:3], program)
 
 
+ROW_CORES = 32  # cores of `write_rows`
 ATTEND_SK = 8  # key tiles per chunk of `attend`
 
 
