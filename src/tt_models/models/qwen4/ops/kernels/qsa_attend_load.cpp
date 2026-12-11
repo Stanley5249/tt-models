@@ -3,8 +3,8 @@
 //
 // q [1, HEADS, T, 256] and the output [1, 1, T, HEADS * 256] are bf16 tiles; the caches [blocks, 1, 64, 256] hold
 // key tile t of the sequence (positions 32 t ..) in block table[t / 2], tile row t % 2.
-// compile-time args: [SK, PAGE, QT, TABLE_BYTES, V_PAGE] + accessors (q, k, v, table, out)
-// runtime args: [q, k, v, table, out, first unit, unit step, units, first head]
+// compile-time args: [SK, PAGE, QT, TABLE_BYTES] + accessors (q, k, table, out)
+// runtime args: [q, k, table, out, first unit, unit step, units, first head]
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
@@ -16,24 +16,21 @@ constexpr uint32_t SK = get_compile_time_arg_val(0);
 constexpr uint32_t PAGE = get_compile_time_arg_val(1);  // a K tile
 constexpr uint32_t QT = get_compile_time_arg_val(2);  // tile rows of the pass
 constexpr uint32_t TABLE_BYTES = get_compile_time_arg_val(3);
-constexpr uint32_t V_PAGE = get_compile_time_arg_val(4);  // a V tile
-constexpr auto q_args = TensorAccessorArgs<5>();
+constexpr auto q_args = TensorAccessorArgs<4>();
 constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
-constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
-constexpr auto table_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
+constexpr auto table_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
 constexpr auto out_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
 constexpr uint32_t ONE2 = 0x3F803F80u;  // two bf16 1.0
 
 void kernel_main() {
     const auto q = TensorAccessor(q_args, get_arg_val<uint32_t>(0), BF16_TILE);
     const auto k = TensorAccessor(k_args, get_arg_val<uint32_t>(1), PAGE);
-    const auto v = TensorAccessor(v_args, get_arg_val<uint32_t>(2), V_PAGE);
-    const auto table = TensorAccessor(table_args, get_arg_val<uint32_t>(3), TABLE_BYTES);
-    const auto out = TensorAccessor(out_args, get_arg_val<uint32_t>(4), BF16_TILE);
-    const uint32_t unit0 = get_arg_val<uint32_t>(5);
-    const uint32_t step = get_arg_val<uint32_t>(6);
-    const uint32_t units = get_arg_val<uint32_t>(7);
-    const uint32_t h0 = get_arg_val<uint32_t>(8);
+    const auto table = TensorAccessor(table_args, get_arg_val<uint32_t>(2), TABLE_BYTES);
+    const auto out = TensorAccessor(out_args, get_arg_val<uint32_t>(3), BF16_TILE);
+    const uint32_t unit0 = get_arg_val<uint32_t>(4);
+    const uint32_t step = get_arg_val<uint32_t>(5);
+    const uint32_t units = get_arg_val<uint32_t>(6);
+    const uint32_t h0 = get_arg_val<uint32_t>(7);
 
     dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
         CB_IDENTITY,

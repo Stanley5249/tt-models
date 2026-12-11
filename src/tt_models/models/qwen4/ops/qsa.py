@@ -559,9 +559,9 @@ def attend(
     ]
     scale_bits = struct.unpack("<I", struct.pack("<f", scale))[0]
     plan_ct = [sk, seg, cap, v_page, table_bytes] + accessor_args(sel, v_cache, table)
-    load_ct = [sk, k_page, units, table_bytes, v_page]
-    load_ct += accessor_args(q, k_cache, v_cache, table, out)
-    load_addr = [t.buffer_address() for t in (q, k_cache, v_cache, table, out)]
+    load_ct = [sk, k_page, units, table_bytes]
+    load_ct += accessor_args(q, k_cache, table, out)
+    load_addr = [t.buffer_address() for t in (q, k_cache, table, out)]
     heads_define = [("ATTEND_HEADS", str(hs))]
     defines = [
         *heads_define,
