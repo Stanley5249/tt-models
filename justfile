@@ -23,8 +23,8 @@ serve-gemma4 checkpoint="google/gemma-4-26B-A4B-it" *args:
         --shutdown-timeout 60 \
         {{ args }}
 
-# Serve Qwen4-35B-A3B as model "qwen4" with MTP drafts (0 for target-only), with a 128K context for up to 2 sequences,
-# 120K for 4 and 32K for 8; prompts run in chunks of up to 1024 tokens, so other requests decode between their passes;
+# Serve Qwen4-35B-A3B as model "qwen4" with MTP drafts (0 for target-only), with a 192K context for up to 2 sequences,
+# 160K for 4 and 64K for 8; prompts run in chunks of up to 1024 tokens, so other requests decode between their passes;
 # extra vllm serve flags pass through.
 serve-qwen4 drafts="3" seqs="4" checkpoint="Qwen/Qwen4-35B-A3B" revision="e45bb9529f2e6c3f4c2c91984926a3e1619f296d" *args:
     OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 pixi run vllm serve "{{ checkpoint }}" \
@@ -37,7 +37,7 @@ serve-qwen4 drafts="3" seqs="4" checkpoint="Qwen/Qwen4-35B-A3B" revision="e45bb9
         --trust-remote-code \
         --max-num-seqs "{{ seqs }}" \
         --block-size 64 \
-        --max-model-len {{ if seqs == "8" { "32768" } else if seqs == "4" { "122880" } else { "131072" } }} \
+        --max-model-len {{ if seqs == "8" { "65536" } else if seqs == "4" { "163840" } else { "196608" } }} \
         --max-num-batched-tokens 1024 \
         --no-async-scheduling \
         --enable-auto-tool-choice \
