@@ -404,7 +404,7 @@ class Attention:
             )
 
         # the head-summed scores of the visible blocks of every lane, from the paged indexer cache
-        sums = alloc([1, 1, TILE, lanes * blocks * TILE], ttnn.float32)
+        sums = alloc(qsa.score_pages(rows, blocks), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
         qsa.score(
             cores,
             iq,
@@ -428,7 +428,6 @@ class Attention:
             step.cur_pos,
             sel,
             rows,
-            per_lane,
             blocks,
             ops.topk,
         )

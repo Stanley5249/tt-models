@@ -51,6 +51,12 @@ def seg_ints(topk: int = TOPK) -> int:
     return -(-(topk + 1) // 8) * 8
 
 
+def score_pages(rows: int, blocks: int) -> list[int]:
+    """The shape of the decode scores of `rows` rows over `blocks` cache blocks of their lane:
+    fp32 row-major pages of 16 blocks of 16 groups, block i of row r the (r * blocks + i)-th."""
+    return [-(-rows * blocks // 16), 16 * SLOTS]
+
+
 def select(
     mesh,
     cores,
@@ -58,35 +64,30 @@ def select(
     pos: ttnn.Tensor,
     sel: ttnn.Tensor,
     rows: int,
-    rows_per_lane: int,
     blocks: int,
     topk: int = TOPK,
     first_row: int = 0,
 ):
-    """Per row r of `first_row` .. + `rows` of `scores` (see qsa_select.cpp), the `topk` best visible
-    groups into row r of `sel` (int32 [rows, C * seg_ints]), from the scores of the lane of r
-    (`r // rows_per_lane`), whose blocks are tile columns `lane * blocks` on. Every row gets
+    """Per row r of `first_row` .. + `rows` of `scores` (`score_pages`, see qsa_select.cpp), the
+    `topk` best visible groups into row r of `sel` (int32 [rows, C * seg_ints]). Every row gets
     C = len(cores) // rows cores; with more rows than cores, up to twice as many, each core runs
     two rows, one on each data-movement processor."""
     per_row = max(1, len(cores) // rows)
     assert rows <= 2 * len(cores)
     assert sel.shape[-1] == per_row * seg_ints(topk)
-    s_cols = scores.shape[-1] // TILE
     keys = -(-blocks // per_row) * SLOTS
     pos_bytes = pos.shape[-1] * 4
     first = min(rows, len(cores))  # rows on the first processor
     where = core_set(cores[: per_row * first])
     ct = [topk, per_row, seg_ints(topk), SLOTS] + accessor_args(scores, pos, sel)
-    sizes = [s_cols, blocks, pos_bytes, keys]
+    sizes = [blocks, pos_bytes, keys]
     addr = [t.buffer_address() for t in (scores, pos, sel)]
     rt, rt2 = {}, {}
     for r in range(rows):
         if r >= first:  # a second row of a core, which has no other cores
             n = mesh.worker_core_from_logical_core(cores[r - first])
             row = first_row + r
-            rt2[cores[r - first]] = (
-                addr + [row, row // rows_per_lane, 0, n.x, n.y] + sizes + [n.x, n.y]
-            )
+            rt2[cores[r - first]] = addr + [row, 0, n.x, n.y] + sizes + [n.x, n.y]
             continue
         group = cores[r * per_row : (r + 1) * per_row]
         lead = mesh.worker_core_from_logical_core(group[0])
@@ -96,11 +97,9 @@ def select(
             coords += [n.x, n.y]
         row = first_row + r
         for j, c in enumerate(group):
-            rt[c] = (
-                addr + [row, row // rows_per_lane, j, lead.x, lead.y] + sizes + coords
-            )
-    work = -(-pos_bytes // 32) * 32 + 64 * 64 + 2 * keys * 4 + seg_ints(topk) * 4
-    bins = per_row * ((-(-256 // per_row) + 3) // 4 * 4)  # see qsa_select.cpp
+            rt[c] = addr + [row, j, lead.x, lead.y] + sizes + coords
+    work = -(-pos_bytes // 32) * 32 + 2 * keys * 4 + seg_ints(topk) * 4
+    bins = per_row * ((-(-2048 // per_row) + 3) // 4 * 4)  # see qsa_select.cpp
     comm = 3 * bins * 4 + 16 * per_row + 32 + 16 * per_row
     kernels = [_kernel("qsa_select.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)]
     cbs = [
@@ -223,10 +222,9 @@ def score(
     rows_per_lane: int,
     blocks: int,
 ):
-    """The decode scores of the indexer: for every row r and lane b's cache block i, row r's
-    head-summed relu(q . key) of the block's keys into tile column b * blocks + i of
-    sums [32, lanes * blocks * 32] fp32 (see qsa_select.cpp). Only blocks with groups visible to
-    the lane's rows are scored and written, from `pos` at run time. q: the queries
+    """The decode scores of the indexer: for every row r of lane b and b's cache block i, row r's
+    head-summed relu(q . key) of the block's groups into `sums` (`score_pages`). Only blocks with
+    groups visible to the lane's rows are scored and written, from `pos` at run time. q: the queries
     [4 rows to a tile, 128] (rows 4 r + h); hsum: the head sums [32, q rows] (`head_sums`)."""
     from tt_models.models.gemma4.ops.program import compute_config
 
