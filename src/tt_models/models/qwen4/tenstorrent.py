@@ -58,8 +58,8 @@ from tt_models.models.qwen4.sampling import Sampling
 
 # The traces of a target step config with its draft graphs take about 8 MiB at 128K (31 MiB for
 # the 4 configs of one lane, 48 MiB for the 6 of four lanes); the rest of the region is lost to
-# the KV cache.
-TRACE_BYTES_PER_CONFIG = 12_000_000
+# the KV cache, so it keeps only a small margin.
+TRACE_BYTES_PER_CONFIG = 9_000_000
 FIRST_SNAPSHOT = 1024  # then every power of two
 PROMPT_ENDS = 4  # prompt-end snapshots kept
 BLOCK_SIZE = 64
@@ -280,7 +280,7 @@ class Qwen4:
             )
         logger.info(
             f"Qwen4 N300: traces of {sorted(self.model.steps)} in "
-            f"{time.perf_counter() - t0:.0f} s"
+            f"{time.perf_counter() - t0:.0f} s, {free / 2**20:.0f} MiB free for a prefill pass"
         )
 
     def close(self) -> None:
