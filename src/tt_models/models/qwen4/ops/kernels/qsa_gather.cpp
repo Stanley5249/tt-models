@@ -204,15 +204,14 @@ void kernel_main() {
                 const uint32_t dh = s >> 2, dr = (4 * s) & 15;
                 {
                     constexpr uint32_t cache = CACHE;
+                    // a group's four exponents of a face are one aligned word, as groups start at rows 4 k
                     for (uint32_t c = 0; c < COLS; ++c) {
-                        volatile tt_l1_ptr uint8_t* from = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(
+                        volatile tt_l1_ptr uint32_t* from = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                             exps + ((cache * SLOTS_PER_TILE + s) * COLS + c) * 64);
-                        volatile tt_l1_ptr uint8_t* to =
-                            reinterpret_cast<volatile tt_l1_ptr uint8_t*>(tiles + cache * COLS * PAGE_MAX + c * PAGE);
+                        volatile tt_l1_ptr uint32_t* to =
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tiles + cache * COLS * PAGE_MAX + c * PAGE);
                         for (uint32_t f = 0; f < 2; ++f) {
-                            for (uint32_t i = 0; i < 4; ++i) {
-                                to[(dh * 2 + f) * 16 + dr + i] = g < 0 ? 0 : from[(sh * 2 + f) * 16 + sr + i];
-                            }
+                            to[((dh * 2 + f) * 16 + dr) / 4] = g < 0 ? 0 : from[((sh * 2 + f) * 16 + sr) / 4];
                         }
                     }
                 }

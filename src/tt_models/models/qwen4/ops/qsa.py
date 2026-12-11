@@ -51,6 +51,12 @@ def seg_ints(topk: int = TOPK) -> int:
     return -(-(topk + 1) // 8) * 8
 
 
+def score_pages(rows: int, blocks: int) -> list[int]:
+    """The shape of the decode scores of `rows` rows over `blocks` cache blocks of their lane:
+    fp32 row-major pages of 16 blocks of 16 groups, block i of row r the (r * blocks + i)-th."""
+    return [-(-rows * blocks // 16), 16 * SLOTS]
+
+
 def select(
     mesh,
     cores,
@@ -58,35 +64,30 @@ def select(
     pos: ttnn.Tensor,
     sel: ttnn.Tensor,
     rows: int,
-    rows_per_lane: int,
     blocks: int,
     topk: int = TOPK,
     first_row: int = 0,
 ):
-    """Per row r of `first_row` .. + `rows` of `scores` (see qsa_select.cpp), the `topk` best visible
-    groups into row r of `sel` (int32 [rows, C * seg_ints]), from the scores of the lane of r
-    (`r // rows_per_lane`), whose blocks are tile columns `lane * blocks` on. Every row gets
+    """Per row r of `first_row` .. + `rows` of `scores` (`score_pages`, see qsa_select.cpp), the
+    `topk` best visible groups into row r of `sel` (int32 [rows, C * seg_ints]). Every row gets
     C = len(cores) // rows cores; with more rows than cores, up to twice as many, each core runs
     two rows, one on each data-movement processor."""
     per_row = max(1, len(cores) // rows)
     assert rows <= 2 * len(cores)
     assert sel.shape[-1] == per_row * seg_ints(topk)
-    s_cols = scores.shape[-1] // TILE
     keys = -(-blocks // per_row) * SLOTS
     pos_bytes = pos.shape[-1] * 4
     first = min(rows, len(cores))  # rows on the first processor
     where = core_set(cores[: per_row * first])
     ct = [topk, per_row, seg_ints(topk), SLOTS] + accessor_args(scores, pos, sel)
-    sizes = [s_cols, blocks, pos_bytes, keys]
+    sizes = [blocks, pos_bytes, keys]
     addr = [t.buffer_address() for t in (scores, pos, sel)]
     rt, rt2 = {}, {}
     for r in range(rows):
         if r >= first:  # a second row of a core, which has no other cores
             n = mesh.worker_core_from_logical_core(cores[r - first])
             row = first_row + r
-            rt2[cores[r - first]] = (
-                addr + [row, row // rows_per_lane, 0, n.x, n.y] + sizes + [n.x, n.y]
-            )
+            rt2[cores[r - first]] = addr + [row, 0, n.x, n.y] + sizes + [n.x, n.y]
             continue
         group = cores[r * per_row : (r + 1) * per_row]
         lead = mesh.worker_core_from_logical_core(group[0])
@@ -96,11 +97,9 @@ def select(
             coords += [n.x, n.y]
         row = first_row + r
         for j, c in enumerate(group):
-            rt[c] = (
-                addr + [row, row // rows_per_lane, j, lead.x, lead.y] + sizes + coords
-            )
-    work = -(-pos_bytes // 32) * 32 + 64 * 64 + 2 * keys * 4 + seg_ints(topk) * 4
-    bins = per_row * ((-(-256 // per_row) + 3) // 4 * 4)  # see qsa_select.cpp
+            rt[c] = addr + [row, j, lead.x, lead.y] + sizes + coords
+    work = -(-pos_bytes // 32) * 32 + 2 * keys * 4 + seg_ints(topk) * 4
+    bins = per_row * ((-(-2048 // per_row) + 3) // 4 * 4)  # see qsa_select.cpp
     comm = 3 * bins * 4 + 16 * per_row + 32 + 16 * per_row
     kernels = [_kernel("qsa_select.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)]
     cbs = [
@@ -223,10 +222,9 @@ def score(
     rows_per_lane: int,
     blocks: int,
 ):
-    """The decode scores of the indexer: for every row r and lane b's cache block i, row r's
-    head-summed relu(q . key) of the block's keys into tile column b * blocks + i of
-    sums [32, lanes * blocks * 32] fp32 (see qsa_select.cpp). Only blocks with groups visible to
-    the lane's rows are scored and written, from `pos` at run time. q: the queries
+    """The decode scores of the indexer: for every row r of lane b and b's cache block i, row r's
+    head-summed relu(q . key) of the block's groups into `sums` (`score_pages`). Only blocks with
+    groups visible to the lane's rows are scored and written, from `pos` at run time. q: the queries
     [4 rows to a tile, 128] (rows 4 r + h); hsum: the head sums [32, q rows] (`head_sums`)."""
     from tt_models.models.gemma4.ops.program import compute_config
 
@@ -487,7 +485,7 @@ def _pack_rows(core, mode, src, map_, map_bytes, cache, table, table_bytes, n):
     ttnn.generic_op(io if table is not cache else io[:3], program)
 
 
-ATTEND_SK = 4  # key tiles per chunk of `attend`
+ATTEND_SK = 8  # key tiles per chunk of `attend`
 
 
 def attend(
@@ -506,7 +504,9 @@ def attend(
     first + i for i < count) attends to the tokens of its groups in `sel` (int32 [T, seg_ints], see
     `select`) and of its own, incomplete group, read from the paged caches through the lane's
     `table` (int32 [1, width]) -> out [1, 1, T, 8 * 256] bf16. A tile row of 32 rows is a unit: it
-    reads only the key tiles that one of its rows attends to (see qsa_attend_plan.cpp)."""
+    reads only the key tiles that one of its rows attends to (see qsa_attend_plan.cpp): the loader
+    the keys, the planner the values, each on its own NoC. With at most half as many units as
+    cores, two cores take a unit, four heads each."""
     import struct
 
     from tt_models.models.gemma4.ops.program import compute_config
@@ -515,8 +515,15 @@ def attend(
     assert (heads, dim) == (8, 256)
     T = q.shape[2]
     units = T // TILE
-    cores = cores[: min(len(cores), units)]
+    split = 2 if 2 * units <= len(cores) else 1
+    hs = heads // split  # the heads of a core
+    cores = cores[: min(len(cores), units)] if split == 1 else cores[: 2 * units]
     n = len(cores)
+    # core i: units u, u + step, ... with heads h0 .. h0 + hs - 1
+    first_unit = [i % units if split > 1 else i for i in range(n)]
+    step = units if split > 1 else n
+    h0 = [hs * (i // units) if split > 1 else 0 for i in range(n)]
+    per = [1 if split > 1 else -(-(units - i) // n) for i in range(n)]
     where = core_set(cores)
     sk = ATTEND_SK
     dt = dim // TILE
@@ -528,35 +535,36 @@ def attend(
     cap = -(-table.shape[-1] * 2 // 32) * 32
 
     up = lambda b: -(-b // 32) * 32  # noqa: E731
-    plan_bytes = 32 * up(seg * 4) + cap // 8 + 2 * cap
+    plan_bytes = 32 * up(seg * 4) + cap // 8 + up(2 * cap) + 32 + up(table_bytes)
     cbs = [
-        cb(0, heads * dt, bf16, where),
+        cb(0, hs * dt, bf16, where),
         cb(1, 2 * sk * dt, k_cache.dtype, where),
         cb(2, 2 * sk * dt, v_cache.dtype, where),
-        cb(3, 2 * heads * sk, bf16, where),
+        cb(3, 2 * hs * sk, bf16, where),
         cb(4, 1, bf16, where),
         cb(5, 1, bf16, where),
-        cb(6, heads * sk, f32, where),
-        cb(7, heads * dt, bf16, where),
-        cb(8, heads * dt, bf16, where),
-        cb(9, heads, f32, where),
-        cb(10, heads, f32, where),
-        cb(11, heads, f32, where),
-        cb(12, heads, f32, where),
-        cb(13, heads, bf16, where),
-        cb(14, heads * dt, bf16, where),
+        cb(6, hs * sk, f32, where),
+        cb(7, hs * dt, bf16, where),
+        cb(8, hs * dt, bf16, where),
+        cb(9, hs, f32, where),
+        cb(10, hs, f32, where),
+        cb(11, hs, f32, where),
+        cb(12, hs, f32, where),
+        cb(13, hs, bf16, where),
+        cb(14, hs * dt, bf16, where),
         cb(15, 2, ttnn.int32, where, page_size=16),
         cb(16, 4, ttnn.uint32, where, page_size=32),
         cb(17, 1, ttnn.uint32, where, page_size=plan_bytes),
         cb(18, 1, ttnn.uint32, where, page_size=up(table_bytes)),
     ]
     scale_bits = struct.unpack("<I", struct.pack("<f", scale))[0]
-    per = [(-(-(units - c) // n)) for c in range(n)]  # units c, c + n, ... of core c
-    plan_ct = [sk, seg, cap] + accessor_args(sel)
-    load_ct = [sk, k_page, units, table_bytes, v_page]
-    load_ct += accessor_args(q, k_cache, v_cache, table, out)
-    load_addr = [t.buffer_address() for t in (q, k_cache, v_cache, table, out)]
+    plan_ct = [sk, seg, cap, v_page, table_bytes] + accessor_args(sel, v_cache, table)
+    load_ct = [sk, k_page, units, table_bytes]
+    load_ct += accessor_args(q, k_cache, table, out)
+    load_addr = [t.buffer_address() for t in (q, k_cache, table, out)]
+    heads_define = [("ATTEND_HEADS", str(hs))]
     defines = [
+        *heads_define,
         ("STATS_GRANULARITY", "4"),
         ("SUB_EXP_GRANULARITY", str(min(sk, 4))),
         ("DHT_GRANULARITY", "4"),
@@ -571,16 +579,22 @@ def attend(
             ttnn.ReaderConfigDescriptor(),
             plan_ct,
             {
-                c: [sel.buffer_address(), first, count, i, n, per[i]]
+                c: [sel.buffer_address(), first, count, first_unit[i], step, per[i]]
+                + [v_cache.buffer_address(), table.buffer_address()]
                 for i, c in enumerate(cores)
             },
+            heads_define,
         ),
         _kernel(
             "qsa_attend_load.cpp",
             where,
             ttnn.WriterConfigDescriptor(),
             load_ct,
-            {c: load_addr + [i, n, per[i]] for i, c in enumerate(cores)},
+            {
+                c: load_addr + [first_unit[i], step, per[i], h0[i]]
+                for i, c in enumerate(cores)
+            },
+            heads_define,
         ),
         _kernel(
             "qsa_attend_compute.cpp",
@@ -689,7 +703,9 @@ def prefill_select(
     spans = [(R * i // units, R * (i + 1) // units) for i in range(units)]
     # the buffers hold G rounded up to SELECT_GROUPS, so a longer context reuses the program
     cap = -(-G // SELECT_GROUPS) * SELECT_GROUPS
-    work = 32 * 128 + 2 * cap * 4 + 256 * 4 + seg * 4
+    work = (
+        2 * cap * 4 + 256 * 4 + -(-cap // 8 // 32) * 32 + seg * 4
+    )  # see qsa_pselect.cpp
     ct = [topk, seg] + accessor_args(scores, sel)
     addr = [scores.buffer_address(), sel.buffer_address()]
 

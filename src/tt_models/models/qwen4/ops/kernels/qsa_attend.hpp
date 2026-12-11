@@ -5,9 +5,14 @@
 
 namespace qsa_attend {
 
-constexpr uint32_t HEADS = 8;  // query heads per chip: one KV head
+#ifndef ATTEND_HEADS
+#define ATTEND_HEADS 8
+#endif
+constexpr uint32_t ALL_HEADS = 8;  // query heads per chip: one KV head
+constexpr uint32_t HEADS = ATTEND_HEADS;  // the query heads of a core, from a runtime first head
 constexpr uint32_t DT = 8;  // head dim tiles
-constexpr uint32_t ROW_TILES = HEADS * DT;  // the tiles of a pass's tile row in q and in the output
+constexpr uint32_t ROW_TILES = ALL_HEADS * DT;  // the tiles of a pass's tile row in the output
+constexpr uint32_t Q_TILES = HEADS * DT;  // the tiles of a core's heads in a tile row
 
 constexpr uint32_t CB_Q = 0;  // [HEADS x DT] bf16: tile row of each head
 constexpr uint32_t CB_K = 1;  // [DT x SK]: the chunk's key tiles, transposed
