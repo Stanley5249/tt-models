@@ -1,4 +1,5 @@
-"""Device check of the decode cache update of K and V in different types (`ops/kv_cache.py`).
+"""Device check of the K and V cache updates in different types (`ops/kv_cache.py`): decode rows,
+prefill rows, and the row shift of the prefill pass.
 
 The rows land where ttnn's fused update puts them, and each cache holds what the host packer gives
 for the cache with those rows written: BFP rounds each face row of 16 values on its own.
@@ -11,7 +12,8 @@ import ttnn
 from tt_models.common.mesh import open_n300
 from tt_models.models.gemma4.ops.heads import heads_memory_config
 from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.qwen4.ops.kv_cache import write_kv
+from tt_models.models.gemma4.ops.program import grid_cores
+from tt_models.models.qwen4.ops.kv_cache import fill_kv, shift_rows, write_kv
 
 pytestmark = pytest.mark.device
 
@@ -99,3 +101,54 @@ def test_write_kv(mesh, k_type, v_type, rows: int):
         want = back(put(mesh, want, dtype))
         got = back(device_caches[i])
         assert torch.equal(got, want), f"cache {i}: {(got != want).sum()} values differ"
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize(
+    ("size", "first", "n"), [(128, 0, 128), (128, 70, 57), (256, 1000, 200)]
+)
+def test_fill_kv(mesh, dtype, size: int, first: int, n: int):
+    """Rows 0 .. n of a pass land at positions first .. through the table; the cached rows around
+    them keep their values."""
+    g = torch.Generator().manual_seed(first)
+    width = 24
+    table = torch.randperm(width, generator=g).to(torch.int32)[None] + 1
+    cache = torch.randn(width + 2, 1, 64, DIM, generator=g)
+    rows = torch.randn(1, 1, size, DIM, generator=g)
+    rows[..., 5] *= 40
+    device_cache = put(mesh, cache, dtype)
+    fill_kv(
+        grid_cores(mesh),
+        put(mesh, rows, ttnn.bfloat16),
+        device_cache,
+        put(mesh, table, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT),
+        first,
+        n,
+    )
+    want = back(put(mesh, cache, dtype)).clone()
+    for i in range(n):
+        p = first + i
+        want[table[0, p // 64], 0, p % 64] = rows[0, 0, i].bfloat16()
+    want = back(put(mesh, want, dtype))
+    got = back(device_cache)
+    assert torch.equal(got, want), f"{(got != want).sum()} values differ"
+
+
+@pytest.mark.parametrize(
+    ("src0", "dst0", "count"), [(0, 40, 128), (40, 0, 128), (37, 0, 9)]
+)
+def test_shift_rows(mesh, src0: int, dst0: int, count: int):
+    g = torch.Generator().manual_seed(src0 + dst0)
+    src = torch.randn(1, 3, 192, DIM, generator=g)
+    rows = 192 if count == 128 else 64
+    out = shift_rows(
+        grid_cores(mesh),
+        put(mesh, src, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
+        rows,
+        src0,
+        dst0,
+        count,
+    )
+    want = torch.zeros(1, 3, rows, DIM)
+    want[:, :, dst0 : dst0 + count] = src[:, :, src0 : src0 + count].bfloat16().float()
+    assert torch.equal(back(out), want)

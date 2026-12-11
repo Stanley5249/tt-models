@@ -1015,28 +1015,23 @@ class Qwen4TT:
             )
 
         lead = first % GRID
-        block = (first - lead) // self.block_size
         dim = self.cfg.head_dim
         cos, sin = (
             put(t.reshape(1, 1, size, dim))
             for t in rope_rows(self.cfg, torch.arange(first, first + size), dim)
         )
         table = self._table(lane)
-        fill = table[block:]
-        fill += [TRASH] * (-len(fill) % 8)
         return PrefillRows(
             first=first,
             lead=lead,
             cos=cos,
             sin=sin,
             page_table=ints(table),
-            fill_table=ints(fill),
             start=put(
                 torch.tensor([first - lead], dtype=torch.int32),
                 ttnn.int32,
                 ttnn.ROW_MAJOR_LAYOUT,
             ),
-            block=table[block],
             count=n,
             blocks=table,
         )

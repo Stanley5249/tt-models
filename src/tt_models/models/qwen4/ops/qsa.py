@@ -665,6 +665,10 @@ def prefill_scores(
     return ttnn.generic_op([iq, cache, table, sums], program)
 
 
+# the groups of a context that `prefill_select` programs differ by: 32K tokens
+SELECT_GROUPS = 8192
+
+
 def prefill_select(
     cores,
     scores: ttnn.Tensor,
@@ -683,7 +687,9 @@ def prefill_select(
     assert seg == seg_ints(topk)
     units = 2 * len(cores)
     spans = [(R * i // units, R * (i + 1) // units) for i in range(units)]
-    work = 32 * 128 + 2 * G * 4 + 256 * 4 + seg * 4
+    # the buffers hold G rounded up to SELECT_GROUPS, so a longer context reuses the program
+    cap = -(-G // SELECT_GROUPS) * SELECT_GROUPS
+    work = 32 * 128 + 2 * cap * 4 + 256 * 4 + seg * 4
     ct = [topk, seg] + accessor_args(scores, sel)
     addr = [scores.buffer_address(), sel.buffer_address()]
 

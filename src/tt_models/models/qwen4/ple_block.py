@@ -20,8 +20,9 @@ import torch
 import ttnn
 
 from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
-from tt_models.models.gemma4.ops.program import row_tiles
+from tt_models.models.gemma4.ops.program import grid_cores, row_tiles
 from tt_models.models.qwen4.checkpoint import Weights
+from tt_models.models.qwen4.ops.kv_cache import shift_rows
 
 TAPS = 4
 DILATION = 3
@@ -226,7 +227,8 @@ class PleBlock:
         history.deallocate(True)
         flat.deallocate(True)
         # one stream at a time, so the windows of a tap are [1, 1, T, H]
-        last = ttnn.slice(seq, [0, 0, active, 0], [1, S, active + HISTORY, H])
+        # the new history, by an op whose program does not depend on `active`
+        last = shift_rows(grid_cores(seq.device()), seq, 2 * TILE, active, 0, HISTORY)
         parts = []
         for s in range(S):
             conv = None
@@ -249,8 +251,8 @@ class PleBlock:
         conv = ttnn.concat(parts, dim=1)
         for part in parts:
             part.deallocate(True)
-        last = ttnn.pad(last, [(0, 0), (0, 0), (0, 2 * TILE - HISTORY), (0, 0)], 0.0)
         ttnn.copy(ttnn.to_layout(last, tile), state)
+        last.deallocate(True)
         ttnn.silu(conv, output_tensor=conv)
         ttnn.add_(out, conv)
         conv.deallocate(True)

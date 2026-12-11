@@ -39,7 +39,7 @@ from tt_models.models.gemma4.ops.program import grid_cores, tile_rows
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.linear_attention import fetched
 from tt_models.models.qwen4.ops import qsa
-from tt_models.models.qwen4.ops.kv_cache import write_kv
+from tt_models.models.qwen4.ops.kv_cache import fill_kv, shift_rows, write_kv
 from tt_models.models.qwen4.ops.pages import PageGather, plain_linear
 
 DENSE_TOKENS = 2051  # the indexer keeps every token up to here
@@ -62,9 +62,7 @@ class PrefillRows:
     cos: ttnn.Tensor  # [1, 1, T, dim] TILE, the rows' RoPE tables
     sin: ttnn.Tensor
     page_table: ttnn.Tensor  # int32 [1, width], the sequence's blocks
-    fill_table: ttnn.Tensor  # int32 [1, n], its blocks from the one of `first - lead`
     start: ttnn.Tensor  # int32 [1]: first - lead
-    block: int  # the cache block of first - lead
     count: int  # the rows that hold tokens
     blocks: list[int]  # the sequence's blocks, as page_table
 
@@ -562,11 +560,11 @@ class Attention:
                 qsa.cache_row(rows.blocks[g // qsa.SLOTS], g % qsa.SLOTS)
                 for g in range(start, stop)
             ]
-            qsa.write_rows(mesh, keys, slots, cache)
+            qsa.write_rows(mesh, keys, slots + [-1] * (padded - n), cache)
             keys.deallocate(True)
         tail = range(max(group * stop, first), end)
         if tail:
-            targets = [-1] * (tail[-1] - first + 1)
+            targets = [-1] * T
             for p in tail:
                 targets[p - first] = qsa.SLOTS + p % qsa.SLOTS
             qsa.write_rows(mesh, raw, targets, ring)
@@ -616,8 +614,12 @@ class Attention:
         G = -(-groups // TILE) * TILE
         assert T % TILE == 0
         assert n <= T
-        # rows per score chunk: its scores under CHUNK_BYTES, a tile row per core at most
-        R = max(TILE, min(T, len(cores) * TILE, CHUNK_BYTES // (G * 4) // TILE * TILE))
+        # rows per score chunk: its scores under CHUNK_BYTES, a tile row per core at most; by the
+        # groups rounded up as `prefill_select` does, so that few contexts get programs of their own
+        top = -(-G // qsa.SELECT_GROUPS) * qsa.SELECT_GROUPS
+        R = max(
+            TILE, min(T, len(cores) * TILE, CHUNK_BYTES // (top * 4) // TILE * TILE)
+        )
 
         def alloc(shape, dtype, layout=ttnn.TILE_LAYOUT):
             return ttnn.allocate_tensor_on_device(
@@ -652,8 +654,8 @@ class Attention:
         q, k, v, gate, idx = self.project(x, rows)
         q.deallocate(True)
         gate.deallocate(True)
-        for t, cache in ((k, k_cache), (v, v_cache)):
-            _fill(cache, _on_grid(t, rows, cache), rows)
+        _fill(k_cache, k, rows)
+        _fill(v_cache, v, rows)
         self._index_fill(idx, idx_cache, ring, rows)
         idx.deallocate(True)
 
@@ -664,9 +666,8 @@ class Attention:
         ops = self.ops
         T, lead = x.shape[2], rows.lead
         q, k, v, gate, idx = self.project(x, rows)
-        k, v = (_on_grid(t, rows, c) for t, c in ((k, k_cache), (v, v_cache)))
-        for t, cache in ((k, k_cache), (v, v_cache)):
-            _fill(cache, t, rows)
+        _fill(k_cache, k, rows)
+        _fill(v_cache, v, rows)
         self._index_fill(idx, idx_cache, ring, rows)
         if rows.first + rows.count > DENSE_TOKENS:
             iq = self._index_queries(idx, rows)
@@ -676,8 +677,9 @@ class Attention:
             q.deallocate(True)
             return self._output(out, gate, T)
         idx.deallocate(True)
-        q = _on_grid(q, rows, None)
-        width = q.shape[2]
+        cores = grid_cores(ops.place.mesh)
+        if lead:
+            q = _shift(cores, q, T + GRID, 0, lead, T)
         attn = ttnn.transformer.chunked_scaled_dot_product_attention(
             input_tensor_q=q,
             input_tensor_k=k_cache,
@@ -689,8 +691,8 @@ class Attention:
             compute_kernel_config=HIFI3,
         )
         q.deallocate(True)
-        if lead or width != T:
-            attn = _rows(attn, lead, lead + T)
+        if lead:
+            attn = _shift(cores, attn, T, lead, 0, T)
         out = ttnn.experimental.nlp_concat_heads(attn)
         attn.deallocate(True)
         return self._output(out, gate, T)
@@ -708,50 +710,25 @@ class Attention:
         return all_reduce(ops.place, out)
 
 
-def _on_grid(t: ttnn.Tensor, rows: PrefillRows, cache) -> ttnn.Tensor:
-    """The [1, heads, T, dim] rows of q (cache None), k or v behind the `lead` rows that start
-    their block, zeros in q and the cached ones in k and v, padded to whole tiles; t is freed."""
-    lead, T = rows.lead, t.shape[2]
-    end = -(-(lead + T) // TILE) * TILE
-    if lead == 0 and end == T:
-        return t
-    heads, dim = t.shape[1], t.shape[3]
-    rm = ttnn.ROW_MAJOR_LAYOUT
-    parts = []
-    if lead and cache is None:
-        parts.append(
-            ttnn.zeros(
-                [1, heads, lead, dim], dtype=t.dtype, layout=rm, device=t.device()
-            )
-        )
-    elif lead:
-        b = rows.block
-        cached = ttnn.slice(cache, [b, 0, 0, 0], [b + 1, heads, lead, dim])
-        if cached.dtype != ttnn.bfloat16:
-            cached = ttnn.typecast(cached, ttnn.bfloat16)
-        parts.append(ttnn.to_layout(cached, rm))
-    parts.append(ttnn.to_layout(t, rm))
-    t.deallocate(True)
-    whole = ttnn.pad(
-        ttnn.concat(parts, dim=2), [(0, 0), (0, 0), (0, end - lead - T), (0, 0)], 0.0
-    )
-    return ttnn.to_layout(whole, ttnn.TILE_LAYOUT)
-
-
 def _fill(cache, t: ttnn.Tensor, rows: PrefillRows):
-    """Write the [1, heads, T, dim] rows on the grid to the cache from `rows.fill_table`; t is
-    freed."""
-    if t.dtype != cache.dtype:
-        cast = ttnn.typecast(t, cache.dtype)
+    """Write the [1, 1, T, dim] K or V rows of a pass to their positions in the cache; t is freed."""
+    mesh = t.device()
+    if t.memory_config().buffer_type != ttnn.BufferType.DRAM:
+        moved = ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
         t.deallocate(True)
-        t = cast
-    ttnn.experimental.paged_fill_cache(cache, t, rows.fill_table, batch_idx=0)
+        t = moved
+    fill_kv(grid_cores(mesh), t, cache, rows.page_table, rows.first, rows.count)
     t.deallocate(True)
 
 
-def _rows(t: ttnn.Tensor, first: int, end: int) -> ttnn.Tensor:
-    """Rows [first, end) of a [1, heads, rows, dim] TILE tensor, which is freed."""
-    rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+def _shift(
+    cores, t: ttnn.Tensor, rows: int, src0: int, dst0: int, count: int
+) -> ttnn.Tensor:
+    """`shift_rows` of a [1, heads, R, dim] TILE tensor, which is freed, to `rows` rows (TILE)."""
+    rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     t.deallocate(True)
-    part = ttnn.slice(rm, [0, 0, first, 0], [1, rm.shape[1], end, rm.shape[3]])
-    return ttnn.to_layout(part, ttnn.TILE_LAYOUT)
+    out = shift_rows(cores, rm, rows, src0, dst0, count)
+    rm.deallocate(True)
+    tiled = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
+    out.deallocate(True)
+    return tiled
