@@ -380,12 +380,17 @@ class Qwen4:
         return best
 
     def _run(
-        self, step: dict[int, Entry], depth: int = 0, host: frozenset[int] = frozenset()
+        self,
+        step: dict[int, Entry],
+        depth: int = 0,
+        host: frozenset[int] = frozenset(),
+        *,
+        min_lanes: int = 1,
     ) -> dict:
         """`Qwen4TT.run`, then mark the lanes that crossed a block boundary (see `marks`)."""
         m = self.model
         before = {b: m.lanes[b].position for b in step}
-        out = m.run(step, depth, host)
+        out = m.run(step, depth, host, min_lanes=min_lanes)
         self._mark(before)
         return out
 
@@ -499,21 +504,23 @@ class Qwen4:
         results = {}
         last = {b: e for b, e in entries.items() if b in host}
         entries = {b: e for b, e in entries.items() if b not in host}
+        # A short prompt runs entirely in decode steps. Hold the batch shape
+        # through its last partial step, even if the other lanes finish first.
+        # Switching traces mid-prompt changes the recurrent rounding order.
+        min_lanes = (
+            len(m.lanes) if any(p[2] <= TAIL_TOKENS for p in prompts.values()) else 1
+        )
         first = True
         while first or prompts:
             step = dict(entries) if first else {}
             first = False
-            width = max(m.widths(max([*prompts, *step], default=0)))
+            width = max(m.widths(max([min_lanes - 1, *prompts, *step])))
             for lane, (_, tokens, stop, _) in list(prompts.items()):
                 s = m.lanes[lane]
                 if s.position >= stop:
                     del prompts[lane]
                     continue
-                # A short first prompt runs entirely in decode steps. Keep its
-                # recurrent updates grouped the same way alone and with peers.
-                # Longer prompts use the prefill path and its existing tail.
-                rows = depth + 1 if len(m.lanes) > 1 and stop <= TAIL_TOKENS else width
-                end = min(stop, s.position + rows)
+                end = min(stop, s.position + width)
                 nxt = tokens[end] if end < len(tokens) else None
                 if nxt is None and lane in host:
                     last[lane] = Entry(tokens[s.position : end])
@@ -528,13 +535,13 @@ class Qwen4:
                 break
             # a lane that chunks to the end of a known prompt keeps the last row's token for the
             # next chunk, so only sampled rows draft
-            out = self._run(step, depth)
+            out = self._run(step, depth, min_lanes=min_lanes)
             results.update(out)
             for lane in list(prompts):
                 if m.lanes[lane].position >= prompts[lane][2]:
                     del prompts[lane]
         if last:
-            self._run(last, depth, frozenset(last))
+            self._run(last, depth, frozenset(last), min_lanes=min_lanes)
         return results
 
     def execute(self, batch: Batch) -> StepOutput:

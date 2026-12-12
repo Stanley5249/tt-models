@@ -1348,6 +1348,8 @@ class Qwen4TT:
         entries: dict[int, Entry],
         depth: int = 0,
         host: frozenset[int] = frozenset(),
+        *,
+        min_lanes: int = 1,
     ) -> dict[int, tuple[list[int], list[int]]]:
         """Run one target step of the lanes of `entries`, and commit each lane's rows up to its
         first wrong draft when it verifies drafts.
@@ -1359,7 +1361,7 @@ class Qwen4TT:
 
         When every lane knows its `next_token`, the step returns nothing and reads nothing back:
         the host goes on to the next step while the device runs this one."""
-        lanes = 1 + max(entries)
+        lanes = max(min_lanes, 1 + max(entries))
         config = self.config(lanes, max(len(e.tokens) for e in entries.values()))
         L, T = config
         step = self.steps[config]
