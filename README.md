@@ -25,8 +25,9 @@ The first Gemma start converts the checkpoint into a ttnn weight cache under `ca
 | Path | What |
 | --- | --- |
 | `src/tt_models/common/` | Shared mesh, checkpoint indexing, weight loading and compute settings |
-| `src/tt_models/models/gemma4/` | Gemma 4: model, attention, MoE, KV cache, vllm-tenstorrent model, HF reference |
-| `src/tt_models/common/ops/` | Shared Qwen4 and Gemma4 programs for weight streams, chip exchange, prefetch, heads, sampling; kernels in `ops/kernels/` |
+| `src/tt_models/common/ops/` | Shared programs for weight streams, chip exchange, prefetch, heads and sampling, with kernels in `ops/kernels/` |
+| `src/tt_models/models/gemma4/` | Gemma 4 model, attention, MoE, KV cache, serving interface and HF reference |
+| `src/tt_models/models/qwen4/` | Qwen4 model, sparse attention, recurrent state, speculative decoding, serving interface and HF reference |
 | `scripts/serve/` | Checks and benchmarks against a running server |
 | `scripts/accuracy/` | Teacher-forced accuracy against the fp32 reference, greedy checks, GPQA |
 | `scripts/bench/` | Standalone decode and prefill timing, soak and stall stress tests |

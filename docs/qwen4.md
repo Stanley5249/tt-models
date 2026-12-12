@@ -22,13 +22,17 @@ To check a change, run the regression suite against the server, about 25 minutes
 
     pixi run python scripts/serve/regress.py artifacts/regress/<label>
 
+A failed client makes the suite exit nonzero after the remaining checks. A client that runs for more than 30 minutes stops the suite and leaves its output in the corresponding text log. Check the quality scores separately against the baseline.
+
 ## Architecture
 
 `src/tt_models/models/qwen4/tenstorrent.py` implements vllm-tenstorrent's model interface for `Qwen4MoeForConditionalGeneration`. It drives the device decoder in `model.py`.
 
 ### Decoder
 
-A step runs 1, 2, 4 or 8 consecutive tokens of each of 1, 2, 4 or 8 requests (lanes) as rows: the other programs see one tile of rows, and the GDN program reads each lane's state. Each of the 40 layers mixes the four residual streams into the block input (`ops/hyper.py`), runs the Gated DeltaNet (`linear_attention.py`, `ops/gdn.py`) or attention block (`attention.py`), mixes again and runs the MoE block (`moe.py`). Layer 1 also adds the PLE block's n-gram features (`ple_block.py`), whose rows the host looks up (`ple.py`) while layer 0 runs. The streams stay replicated on both chips; the blocks split their heads and experts over the chips and exchange partial sums. The layers after the PLE layer run next to Gemma 4's weight prefetcher. A step is three traces, and the host writes the next step's inputs while one runs.
+A step runs 1, 2, 4 or 8 consecutive tokens of each of 1, 2, 4 or 8 requests (lanes) as rows: the other programs see one tile of rows, and the GDN program reads each lane's state. Each of the 40 layers mixes the four residual streams into the block input (`ops/hyper.py`), runs the Gated DeltaNet (`linear_attention.py`, `ops/gdn.py`) or attention block (`attention.py`), mixes again and runs the MoE block (`moe.py`). Layer 1 also adds the PLE block's n-gram features (`ple_block.py`), whose rows the host looks up (`ple.py`) while layer 0 runs. The streams stay replicated on both chips; the blocks split their heads and experts over the chips and exchange partial sums. The layers after the PLE layer run next to the shared weight prefetcher in `tt_models/common/ops/`. A step is three traces, and the host writes the next step's inputs while one runs.
+
+Short greedy requests can diverge between solo and batched runs within the first 16 generated tokens. Different step widths change the grouping of recurrent updates. The [isolation checks](experiments/2026-12-12-shared-serving.md) reproduce some of the differences on one lane. The cause of the earliest divergence remains open.
 
 The GDN cache keeps the recurrent state before the last step and what each of its tokens adds, so the next step commits the accepted rows first and a rejected draft costs nothing to undo.
 
@@ -39,6 +43,8 @@ The MTP layer drafts the token after the next from the target's residual streams
 ### Sequence state and prefix reuse
 
 Each lane holds one request's GDN states and PLE history, 56 MB per chip. The attention caches are vLLM's paged KV blocks, so vLLM's prefix cache tells the model how many tokens of a request are already computed. Running requests keep lanes 0 to n - 1, because a step costs as much as its highest lane. A new request takes the lane whose sequence it continues, as the next turn of a conversation does. Otherwise the model restores the longest snapshot that the request starts with, or starts over.
+
+The model compares the scheduler’s committed prefix with the lane’s int32 token history before reusing state. A slot number alone cannot identify a request because vLLM can recycle it immediately. A normal verification step converts only the new tokens to a Python list.
 
 The prefix cache holds whole blocks of 64 tokens, so each lane also keeps its state at the last block boundary it crossed: in a device slot for the first `device_marks` lanes (1 by default) if the DRAM left after a minimal KV cache holds one, else in host memory, which stalls the device for about 20 ms per 64 tokens. The model also saves snapshots before the last token of the four latest prompts and at prompt positions 1024, 2048, 4096 and so on, so a conversation whose history changes, or that shares a system prompt with another, reuses most of it. Snapshots live in host memory (`host_snapshots` in `additional_config.tenstorrent`, 8 by default), so the KV cache gets the DRAM. A host snapshot costs about 1 ms to save, because it reads in command-queue order into reused buffers, and 9 ms to restore. `snapshots` adds device slots, 0 by default ([record](experiments/2026-12-09-qwen4-agent-serving-round-2.md)).
 
