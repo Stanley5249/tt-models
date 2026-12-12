@@ -509,7 +509,11 @@ class Qwen4:
                 if s.position >= stop:
                     del prompts[lane]
                     continue
-                end = min(stop, s.position + width)
+                # A short first prompt runs entirely in decode steps. Keep its
+                # recurrent updates grouped the same way alone and with peers.
+                # Longer prompts use the prefill path and its existing tail.
+                rows = depth + 1 if len(m.lanes) > 1 and stop <= TAIL_TOKENS else width
+                end = min(stop, s.position + rows)
                 nxt = tokens[end] if end < len(tokens) else None
                 if nxt is None and lane in host:
                     last[lane] = Entry(tokens[s.position : end])
