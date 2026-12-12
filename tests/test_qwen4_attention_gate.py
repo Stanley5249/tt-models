@@ -5,8 +5,8 @@ import torch
 import ttnn
 
 from tt_models.common.mesh import open_n300
-from tt_models.models.gemma4.ops.heads import concat_heads
-from tt_models.models.gemma4.ops.placement import Placement
+from tt_models.common.ops.heads import concat_heads
+from tt_models.common.ops.placement import Placement
 from tt_models.models.qwen4.ops.hyper import from_row_tiles, to_row_tiles
 
 

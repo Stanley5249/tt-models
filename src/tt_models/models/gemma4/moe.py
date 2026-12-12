@@ -16,7 +16,7 @@ the tokens that selected it (`routed_experts`).
 import torch
 import ttnn
 
-from tt_models.models.gemma4.common import (
+from tt_models.common.device import (
     DRAM,
     HIFI2,
     HIFI3,
@@ -27,16 +27,16 @@ from tt_models.models.gemma4.common import (
     matmul_config,
     norm_weight,
 )
-from tt_models.models.gemma4.ops.feed_forward import (
+from tt_models.common.ops.feed_forward import (
     FeedForwardOp,
     down_blocks,
     gate_up_units,
 )
-from tt_models.models.gemma4.ops.norm import gamma_tile_row
-from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.gemma4.ops.routed_experts import routed_experts
-from tt_models.models.gemma4.ops.router import PARTS, DecodeRouter, route, router_shards
-from tt_models.models.gemma4.ops.tail import EXPERTS, MLP, Tail
+from tt_models.common.ops.norm import gamma_tile_row
+from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.routed_experts import routed_experts
+from tt_models.common.ops.router import PARTS, DecodeRouter, route, router_shards
+from tt_models.common.ops.tail import EXPERTS, MLP, Tail
 
 
 class FeedForwardOps:

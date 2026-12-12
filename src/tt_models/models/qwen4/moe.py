@@ -9,16 +9,16 @@ chip's partial output, so the output is the whole block output on both chips.
 import torch
 import ttnn
 
-from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader, all_reduce
-from tt_models.models.gemma4.ops.feed_forward import (
+from tt_models.common.device import HIFI3, TILE, WeightLoader, all_reduce
+from tt_models.common.ops.feed_forward import (
     FeedForwardOp,
     down_blocks,
     gate_up_units,
 )
-from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.gemma4.ops.prefetch import Prefetcher
-from tt_models.models.gemma4.ops.routed_experts import routed_experts
-from tt_models.models.gemma4.ops.router import PARTS, DecodeRouter, route, router_shards
+from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.prefetch import Prefetcher
+from tt_models.common.ops.routed_experts import routed_experts
+from tt_models.common.ops.router import PARTS, DecodeRouter, route, router_shards
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.ops.pages import PageGather, plain_router
 

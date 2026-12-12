@@ -16,9 +16,7 @@ import torch
 import ttnn
 from transformers.models.gemma4 import modeling_gemma4 as hf
 
-from tt_models.models.gemma4.attention import Attention, AttentionOps, PrefillGroup
-from tt_models.models.gemma4.checkpoint import Checkpoint, WeightSource
-from tt_models.models.gemma4.common import (
+from tt_models.common.device import (
     DRAM,
     HIFI3,
     L1,
@@ -26,23 +24,25 @@ from tt_models.models.gemma4.common import (
     WeightLoader,
     norm_weight,
 )
-from tt_models.models.gemma4.config import Precision
-from tt_models.models.gemma4.kv_cache import KvCache
-from tt_models.models.gemma4.moe import FeedForward, FeedForwardOps
-from tt_models.models.gemma4.ops.dram_linear import linear_blocks
-from tt_models.models.gemma4.ops.exchange import MAX_TOKENS
-from tt_models.models.gemma4.ops.lm_head import LmHead, finish_step
-from tt_models.models.gemma4.ops.norm import fused_norm, gamma_tile_row
-from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.gemma4.ops.prefetch import RING_SLOTS, WIDE_RING_SLOTS, Prefetcher
-from tt_models.models.gemma4.ops.sampling import (
+from tt_models.common.ops.dram_linear import linear_blocks
+from tt_models.common.ops.exchange import MAX_TOKENS
+from tt_models.common.ops.lm_head import LmHead, finish_step
+from tt_models.common.ops.norm import fused_norm, gamma_tile_row
+from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.prefetch import RING_SLOTS, WIDE_RING_SLOTS, Prefetcher
+from tt_models.common.ops.sampling import (
     PARAMS,
     SampleHead,
     sample_step,
     sampling_params,
 )
-from tt_models.models.gemma4.ops.start import norm_row, start_step
-from tt_models.models.gemma4.ops.tail import ATTENTION, Tail
+from tt_models.common.ops.start import norm_row, start_step
+from tt_models.common.ops.tail import ATTENTION, Tail
+from tt_models.models.gemma4.attention import Attention, AttentionOps, PrefillGroup
+from tt_models.models.gemma4.checkpoint import Checkpoint, WeightSource
+from tt_models.models.gemma4.config import Precision
+from tt_models.models.gemma4.kv_cache import KvCache
+from tt_models.models.gemma4.moe import FeedForward, FeedForwardOps
 from tt_models.models.gemma4.reference import embed_scale
 
 DECODE_BATCHES = (1, 2, 4, 8, 16, 32)  # row heights of a tile

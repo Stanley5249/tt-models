@@ -7,7 +7,7 @@ elsewhere: one row-major page of E bf16 values per token.
 
 import ttnn
 
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.program import (
     accessor_args,
     cb,
     compute_config,

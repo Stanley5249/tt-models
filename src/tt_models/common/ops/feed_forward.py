@@ -22,11 +22,11 @@ The dense MLP is the special case of one always-selected expert.
 import torch
 import ttnn
 
-from tt_models.models.gemma4.ops.exchange import Exchange
-from tt_models.models.gemma4.ops.norm import f32_bits
-from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.gemma4.ops.prefetch import SLOT
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.exchange import Exchange
+from tt_models.common.ops.norm import f32_bits
+from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.prefetch import SLOT
+from tt_models.common.ops.program import (
     TILE_BYTES,
     accessor_args,
     cb,

@@ -1,12 +1,12 @@
-"""Device check of the all-reduce between the two chips of an N300 (`gemma4/ops/pair_reduce.py`)."""
+"""Device check of the all-reduce between the two chips of an N300 (`common/ops/pair_reduce.py`)."""
 
 import pytest
 import torch
 import ttnn
 
 from tt_models.common.mesh import open_n300
-from tt_models.models.gemma4.ops.pair_reduce import pair_reduce
-from tt_models.models.gemma4.ops.placement import Placement
+from tt_models.common.ops.pair_reduce import pair_reduce
+from tt_models.common.ops.placement import Placement
 
 pytestmark = pytest.mark.device
 

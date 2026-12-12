@@ -2,7 +2,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "hyper.hpp"
 #ifdef PREFETCHED
-#include "../../../gemma4/ops/kernels/ring.hpp"
+#include "../../../../common/ops/kernels/ring.hpp"
 #endif
 
 constexpr auto x_args = TensorAccessorArgs<NEXT_CT>();

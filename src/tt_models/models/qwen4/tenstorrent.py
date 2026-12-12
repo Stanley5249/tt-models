@@ -25,6 +25,7 @@ works.
 """
 
 import time
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Self
@@ -43,9 +44,8 @@ from vllm_tenstorrent.model import (
     model_settings,
 )
 
-from tt_models.common.mesh import KERNEL_CONFIG
-from tt_models.models.gemma4.common import TILE
-from tt_models.models.gemma4.ops.sampling import MAX_TOP_K
+from tt_models.common.mesh import n300_spec
+from tt_models.common.ops.sampling import MAX_TOP_K
 from tt_models.models.qwen4.checkpoint import cache_revision, snapshot_path
 from tt_models.models.qwen4.model import (
     LANE_COUNTS,
@@ -53,6 +53,7 @@ from tt_models.models.qwen4.model import (
     Entry,
     Qwen4TT,
     Snapshot,
+    step_configs,
 )
 from tt_models.models.qwen4.sampling import Sampling
 
@@ -127,14 +128,20 @@ def _sampling(batch: Batch, i: int) -> Sampling | None:
     )
 
 
+def _matches(prefix: array[int], tokens: torch.Tensor, limit: int) -> bool:
+    """A slot may be reused immediately. Check the entire committed prefix, even on decode.
+
+    The runner owns the int32 input for this call. Compare it in place before converting
+    only the new tokens to Python integers.
+    """
+    n = len(prefix)
+    return n <= limit and (
+        not n or torch.equal(tokens[:n], torch.frombuffer(prefix, dtype=torch.int32))
+    )
+
+
 def _lanes_for(depth: int, seqs: int) -> bool:
     return seqs in LANE_COUNTS and seqs * (depth + 1) <= MAX_STEP_ROWS
-
-
-def _configs(depth: int, seqs: int) -> int:
-    """The target step configs that `Qwen4TT.prepare` captures (`Qwen4TT.configs`)."""
-    lanes = [n for n in LANE_COUNTS[1:] if n <= seqs and n * (depth + 1) <= TILE]
-    return len(STEP_ROWS) + len(lanes)
 
 
 class Qwen4:
@@ -174,8 +181,6 @@ class Qwen4:
 
     @classmethod
     def mesh_spec(cls, vllm_config: VllmConfig) -> MeshSpec:
-        import ttnn
-
         spec = vllm_config.speculative_config
         depth = spec.num_speculative_tokens if spec is not None else 0
         if depth + 1 not in STEP_ROWS:
@@ -188,13 +193,7 @@ class Qwen4:
             )
         if vllm_config.cache_config.block_size != BLOCK_SIZE:
             raise ValueError(f"Qwen4 needs --block-size {BLOCK_SIZE}")
-        return MeshSpec(
-            shape=(1, 2),
-            fabric="FABRIC_1D",
-            trace_region_size=TRACE_BYTES_PER_CONFIG * _configs(depth, seqs),
-            worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size()
-            - KERNEL_CONFIG,
-        )
+        return n300_spec(TRACE_BYTES_PER_CONFIG * len(step_configs(seqs, depth)))
 
     @classmethod
     def load(cls, vllm_config: VllmConfig, mesh: Any) -> Self:
@@ -291,18 +290,16 @@ class Qwen4:
 
     # -- sequence state ------------------------------------------------------
 
-    def _resume(self, lane: int, tokens: list[int], limit: int) -> None:
+    def _resume(self, lane: int, tokens: torch.Tensor, limit: int) -> None:
         """Make the lane hold a committed prefix of `tokens` of at most `limit` tokens, whose
         attention caches the lane's table holds: its own sequence, a snapshot, or none."""
         m = self.model
         s = m.lanes[lane]
-        n = s.position
-        if n <= limit and tokens[:n] == s.tokens:
+        if _matches(s.tokens, tokens, limit):
             return
         snaps = [x.snap for x in self.saved] + list(self.marks.values())
         for snap in sorted(snaps, key=lambda x: len(x.tokens), reverse=True):
-            n = len(snap.tokens)
-            if n <= limit and tokens[:n] == snap.tokens:
+            if _matches(snap.tokens, tokens, limit):
                 m.restore(snap, lane)
                 return
         m.reset(lane)
@@ -348,7 +345,7 @@ class Qwen4:
                 self._save(lane, end=False)
         return out
 
-    def _assign(self, rows: dict[int, tuple[list[int], int]]) -> dict[int, int]:
+    def _assign(self, rows: dict[int, tuple[torch.Tensor, int]]) -> dict[int, int]:
         """Give the batch's n slots lanes 0 .. n - 1. rows: per slot its tokens and how many of
         them vLLM has computed. A slot keeps its lane; a new one takes the free lane whose sequence
         it continues, as the next turn of a conversation does, or else a free one. Lanes from n
@@ -372,13 +369,13 @@ class Qwen4:
         self.chunked &= rows.keys()  # a request that left, mid prompt
         return lane_of
 
-    def _held(self, lane: int, tokens: list[int], computed: int) -> int:
+    def _held(self, lane: int, tokens: torch.Tensor, computed: int) -> int:
         """The tokens of a request that a lane holds: all of its sequence, if the request starts
         with it and vLLM has computed that far, else none."""
         best = 0
         mark = self.marks.get(lane)
         for t in [self.model.lanes[lane].tokens] + ([mark.tokens] if mark else []):
-            if best < len(t) <= computed and tokens[: len(t)] == t:
+            if best < len(t) and _matches(t, tokens, computed):
                 best = len(t)
         return best
 
@@ -431,7 +428,7 @@ class Qwen4:
         lane_of = self._assign(
             {
                 int(batch.slots[i]): (
-                    batch.tokens[i][: int(batch.ends[i])].tolist(),
+                    batch.tokens[i],
                     int(batch.starts[i]),
                 )
                 for i in range(batch.num_rows)
@@ -445,24 +442,28 @@ class Qwen4:
             slot = int(batch.slots[i])
             lane = lane_of[slot]
             start, end = int(batch.starts[i]), int(batch.ends[i])
-            tokens = batch.tokens[i][:end].tolist()
+            row = batch.tokens[i][:end]
             table = batch.page_tables[0, i]
             m.set_table(lane, table[: -(-end // bs) + 1].tolist())
             drafts = draft_tokens[i] if draft_tokens else []
             self.sampling[lane] = _sampling(batch, i)
             if drafts:
                 last = end - len(drafts) - 1  # the token the drafts follow
-                self._resume(lane, tokens[:last], start)
-                self._prefill(lane, tokens[: last + 1], last, min(self.depth, 1))
+                self._resume(lane, row, min(start, last))
+                if m.lanes[lane].position < last:
+                    self._prefill(
+                        lane, row[: last + 1].tolist(), last, min(self.depth, 1)
+                    )
                 entries[lane] = Entry(
-                    tokens[last:end], verify=True, sampling=self.sampling[lane]
+                    row[last:].tolist(), verify=True, sampling=self.sampling[lane]
                 )
                 continue
             sample = bool(batch.sample[i])
             # The drafter reads each token with the next one, so an unsampled chunk leaves its last
             # token for the next chunk.
             stop = end if sample or not self.depth else end - 1
-            self._resume(lane, tokens[: end - 1], start)
+            self._resume(lane, row, min(start, end - 1))
+            tokens = row.tolist()
             s = m.lanes[lane]
             if not sample:
                 self.chunked.add(slot)

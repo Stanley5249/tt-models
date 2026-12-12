@@ -2,7 +2,7 @@
 
 import ttnn
 
-from tt_models.models.gemma4.ops.program import cb, core_set, kernel
+from tt_models.common.ops.program import cb, core_set, kernel
 
 MAX_TOKENS = 32  # tile rows
 DIRECT_ROWS = (

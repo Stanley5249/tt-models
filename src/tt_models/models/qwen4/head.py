@@ -3,9 +3,9 @@
 import torch
 import ttnn
 
-from tt_models.models.gemma4.ops.dram_linear import linear_blocks
-from tt_models.models.gemma4.ops.lm_head import LmHead
-from tt_models.models.gemma4.ops.sampling import MAX_TOP_K, SampleHead
+from tt_models.common.ops.dram_linear import linear_blocks
+from tt_models.common.ops.lm_head import LmHead
+from tt_models.common.ops.sampling import MAX_TOP_K, SampleHead
 
 
 class Head:

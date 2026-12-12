@@ -7,33 +7,30 @@ stream and streams its own block of the down and up projections from DRAM.
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import ClassVar
 
 import torch
 import ttnn
 
-from tt_models.models.gemma4.common import HIFI3
-from tt_models.models.gemma4.ops.norm import f32_bits
-from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.gemma4.ops.prefetch import SLOT, Item, Prefetcher
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.device import HIFI3
+from tt_models.common.ops.norm import f32_bits
+from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.prefetch import SLOT, Item, Prefetcher
+from tt_models.common.ops.program import (
     TILE_BYTES,
     accessor_args,
     cb,
     compute_config,
     core_set,
-    kernel,
     row_tiles,
-    source,
     writer_config,
 )
-from tt_models.models.gemma4.ops.router import CB_X as ROUTER_X
-from tt_models.models.gemma4.ops.router import SEM_X, DecodeRouter
+from tt_models.common.ops.router import CB_X as ROUTER_X
+from tt_models.common.ops.router import SEM_X, DecodeRouter
+from tt_models.models.qwen4.ops import kernel
 from tt_models.models.qwen4.ops.mix_prefill import mix_gate, mix_norm, selector
 from tt_models.models.qwen4.ops.pages import PageGather
 
-KERNELS = Path(__file__).with_name("kernels")
 TILE = 32
 WORKERS = 32
 ROW = 8  # tiles of a weight row: the low-rank tiles, or a worker's x tiles
@@ -512,7 +509,7 @@ class HyperMix:
         groups = [(ringed, ring_defines), (direct, defines)]
         kernels = [
             kernel(
-                source(KERNELS, "hyper_writer.cpp"),
+                "hyper_writer.cpp",
                 work_set,
                 ttnn.WriterConfigDescriptor(),
                 writer_ct,
@@ -525,7 +522,7 @@ class HyperMix:
                 continue
             kernels += [
                 kernel(
-                    source(KERNELS, "hyper_reader.cpp"),
+                    "hyper_reader.cpp",
                     core_set(group),
                     ttnn.ReaderConfigDescriptor(),
                     reader_ct,
@@ -533,7 +530,7 @@ class HyperMix:
                     group_defines,
                 ),
                 kernel(
-                    source(KERNELS, "hyper_compute.cpp"),
+                    "hyper_compute.cpp",
                     core_set(group),
                     compute,
                     common,
@@ -543,7 +540,7 @@ class HyperMix:
             ]
         kernels += [
             kernel(
-                source(KERNELS, "hyper_reduce.cpp"),
+                "hyper_reduce.cpp",
                 red_set,
                 writer_config(1),  # the multicast rectangle is ordered for NoC 1
                 common + place.mcast_args() + accessor_args(wo_t),
@@ -551,7 +548,7 @@ class HyperMix:
                 defines,
             ),
             kernel(
-                source(KERNELS, "hyper_reduce_compute.cpp"),
+                "hyper_reduce_compute.cpp",
                 red_set,
                 compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
                 common,
@@ -603,7 +600,7 @@ def copy_pages(place: Placement, src: ttnn.Tensor, dst: ttnn.Tensor):
         return ttnn.ProgramDescriptor(
             kernels=[
                 kernel(
-                    source(KERNELS, "copy_pages.cpp"),
+                    "copy_pages.cpp",
                     where,
                     ttnn.ReaderConfigDescriptor(),
                     ct,
@@ -643,7 +640,7 @@ def pick_rows(
         return ttnn.ProgramDescriptor(
             kernels=[
                 kernel(
-                    source(KERNELS, "pick_rows.cpp"),
+                    "pick_rows.cpp",
                     where,
                     ttnn.ReaderConfigDescriptor(),
                     ct,

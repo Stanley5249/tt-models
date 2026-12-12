@@ -6,7 +6,7 @@
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
-#include "../../../gemma4/ops/kernels/norm_rope_stages.hpp"
+#include "../../../../common/ops/kernels/norm_rope_stages.hpp"
 
 constexpr uint32_t CB_RAW = get_compile_time_arg_val(0);
 constexpr uint32_t CB_AVG = get_compile_time_arg_val(1);

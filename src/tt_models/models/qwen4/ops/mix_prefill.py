@@ -9,23 +9,19 @@ Each elementwise step of the plain TTNN mix moved a whole [1, S, T, H] tensor th
 two programs move each one once.
 """
 
-from pathlib import Path
-
 import torch
 import ttnn
 
-from tt_models.models.gemma4.ops.norm import f32_bits
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.norm import f32_bits
+from tt_models.common.ops.program import (
     accessor_args,
     cb,
     compute_config,
     core_set,
     grid_cores,
-    kernel,
-    source,
 )
+from tt_models.models.qwen4.ops import kernel
 
-KERNELS = Path(__file__).with_name("kernels")
 TILE = 32
 CH = 8  # tiles per chunk of mix_norm
 CJ = 8  # column tiles per unit of mix_gate
@@ -97,14 +93,14 @@ def mix_norm(x, gamma, sel, eps: float, y=None, w=None, *, ch: int = CH):
     reader_rt += [gamma.buffer_address(), sel.buffer_address()]
     kernels = [
         kernel(
-            source(KERNELS, "mix_norm_reader.cpp"),
+            "mix_norm_reader.cpp",
             where,
             ttnn.ReaderConfigDescriptor(),
             head + accessor_args(x, y, w, gamma, sel),
             {c: reader_rt + [first, n] for c, first, n in runs},
         ),
         kernel(
-            source(KERNELS, "mix_norm_writer.cpp"),
+            "mix_norm_writer.cpp",
             where,
             ttnn.WriterConfigDescriptor(),
             head + [S] + accessor_args(x2, xn),
@@ -114,7 +110,7 @@ def mix_norm(x, gamma, sel, eps: float, y=None, w=None, *, ch: int = CH):
             },
         ),
         kernel(
-            source(KERNELS, "mix_norm_compute.cpp"),
+            "mix_norm_compute.cpp",
             where,
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
             head,
@@ -152,7 +148,7 @@ def mix_gate(u, xn, streams: int):
     head = [h_t, streams, CJ]
     kernels = [
         kernel(
-            source(KERNELS, "mix_gate_reader.cpp"),
+            "mix_gate_reader.cpp",
             where,
             ttnn.ReaderConfigDescriptor(),
             head + accessor_args(u, xn),
@@ -162,14 +158,14 @@ def mix_gate(u, xn, streams: int):
             },
         ),
         kernel(
-            source(KERNELS, "mix_gate_writer.cpp"),
+            "mix_gate_writer.cpp",
             where,
             ttnn.WriterConfigDescriptor(),
             head + accessor_args(out),
             {c: [out.buffer_address(), first, n] for c, first, n in runs},
         ),
         kernel(
-            source(KERNELS, "mix_gate_compute.cpp"),
+            "mix_gate_compute.cpp",
             where,
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
             head,

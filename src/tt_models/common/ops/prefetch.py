@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import ttnn
 
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.program import (
     cb,
     core_set,
     kernel,

@@ -7,28 +7,20 @@ instead of keeping a second copy of every weight. Every layout here is a permuta
 one index table serves all the layers.
 """
 
-from pathlib import Path
-
 import torch
 import ttnn
 
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.program import (
     TILE_BYTES,
     accessor_args,
     cb,
     core_set,
     grid_cores,
-    source,
 )
-from tt_models.models.gemma4.ops.program import kernel as _kernel
+from tt_models.models.qwen4.ops import kernel
 
-KERNELS = Path(__file__).with_name("kernels")
 TILE = 32
 BATCH = 4  # pages per read barrier
-
-
-def kernel(*args, **kwargs):
-    return _kernel(source(KERNELS, "gather_pages.cpp"), *args, **kwargs)
 
 
 class PageGather:
@@ -76,39 +68,21 @@ class PageGather:
         ]
         ranges = [(i * per, min(per, self.count - i * per)) for i in range(len(cores))]
         ct = [page, BATCH]
+
+        def gather(tensor, config, define):
+            addr = [tensor.buffer_address(), self.index.buffer_address(), index_bytes]
+            return kernel(
+                "gather_pages.cpp",
+                where,
+                config,
+                ct + accessor_args(tensor, self.index),
+                {c: [*addr, f, n] for c, (f, n) in zip(cores, ranges, strict=True)},
+                [define],
+            )
+
         kernels = [
-            kernel(
-                where,
-                ttnn.ReaderConfigDescriptor(),
-                ct + accessor_args(src, self.index),
-                {
-                    c: [
-                        src.buffer_address(),
-                        self.index.buffer_address(),
-                        index_bytes,
-                        f,
-                        n,
-                    ]
-                    for c, (f, n) in zip(cores, ranges)
-                },
-                [("READER", "1")],
-            ),
-            kernel(
-                where,
-                ttnn.WriterConfigDescriptor(),
-                ct + accessor_args(out, self.index),
-                {
-                    c: [
-                        out.buffer_address(),
-                        self.index.buffer_address(),
-                        index_bytes,
-                        f,
-                        n,
-                    ]
-                    for c, (f, n) in zip(cores, ranges)
-                },
-                [("DST_OFFSET", str(self.count))],
-            ),
+            gather(src, ttnn.ReaderConfigDescriptor(), ("READER", "1")),
+            gather(out, ttnn.WriterConfigDescriptor(), ("DST_OFFSET", str(self.count))),
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
         return ttnn.generic_op([src, self.index, out], program)

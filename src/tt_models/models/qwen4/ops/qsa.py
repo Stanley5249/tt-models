@@ -11,30 +11,28 @@ keys of its positions p in rows 16 + p % 16 of a ring [1, 1, 32, 128] of its own
 incomplete group until it completes.
 """
 
-from pathlib import Path
-
+import torch
 import ttnn
 
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.norm import f32_bits
+from tt_models.common.ops.program import (
     TILE_BYTES,
     accessor_args,
     cb,
+    compute_config,
     core_set,
     grid_cores,
-    kernel,
-    source,
+    tile_rows,
 )
+from tt_models.common.ops.program import kernel as shared_kernel
+from tt_models.models.qwen4.ops import kernel
+from tt_models.models.qwen4.ops.kv_cache import FORMATS
 
-KERNELS = Path(__file__).with_name("kernels")
 TILE = 32
 GROUP = 4  # tokens per indexer key
 TOPK = 512  # groups a query attends to
 SLOTS = 16  # groups per cache block of 64 positions
 KEY_DIM = 128
-
-
-def _kernel(name: str, *args, **kwargs):
-    return kernel(source(KERNELS, name), *args, **kwargs)
 
 
 def cache_blocks(blocks: int) -> int:
@@ -102,7 +100,7 @@ def select(
     work = -(-pos_bytes // 32) * 32 + 2 * keys * 4 + seg_ints(topk) * 4
     bins = per_row * ((-(-2048 // per_row) + 3) // 4 * 4)  # see qsa_select.cpp
     comm = 3 * bins * 4 + 16 * per_row + 32 + 16 * per_row
-    kernels = [_kernel("qsa_select.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)]
+    kernels = [kernel("qsa_select.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)]
     cbs = [
         cb(0, 1, ttnn.uint32, where, page_size=work),
         cb(1, 1, ttnn.uint32, where, page_size=comm),
@@ -110,7 +108,7 @@ def select(
     if rt2:
         second = core_set(cores[: rows - first])
         kernels.append(
-            _kernel(
+            kernel(
                 "qsa_select.cpp",
                 second,
                 ttnn.WriterConfigDescriptor(),
@@ -132,9 +130,6 @@ def select(
         cbs=cbs,
     )
     return ttnn.generic_op([scores, pos, sel], program)
-
-
-FACE_ROWS = {ttnn.bfloat16: (32, 0), ttnn.bfloat8_b: (16, 64), ttnn.bfloat4_b: (8, 64)}
 
 
 def gather_kv(
@@ -192,11 +187,11 @@ def gather_kv(
     # K on one data movement RISC, V on the other, each in the format of its cache
     configs = (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())
     formats = [
-        (pages[i], *FACE_ROWS[c.dtype]) for i, c in enumerate((k_cache, v_cache))
+        (pages[i], *FORMATS[c.dtype][:2]) for i, c in enumerate((k_cache, v_cache))
     ]
     program = ttnn.ProgramDescriptor(
         kernels=[
-            _kernel(
+            kernel(
                 "qsa_gather.cpp",
                 where,
                 config,
@@ -227,7 +222,6 @@ def score(
     head-summed relu(q . key) of the block's groups into `sums` (`score_pages`). Only blocks with
     groups visible to the lane's rows are scored and written, from `pos` at run time. q: the queries
     [4 rows to a tile, 128] (rows 4 r + h); hsum: the head sums [32, q rows] (`head_sums`)."""
-    from tt_models.models.gemma4.ops.program import compute_config
 
     qt = q.shape[-2] // TILE
     assert hsum.shape[-1] == q.shape[-2]
@@ -256,21 +250,21 @@ def score(
     raddr = [t.buffer_address() for t in io_r]
     waddr = [t.buffer_address() for t in (pos, sums)]
     kernels = [
-        _kernel(
+        kernel(
             "qsa_score_reader.cpp",
             where,
             ttnn.ReaderConfigDescriptor(),
             reader_ct,
             {c: raddr + [j] for j, c in enumerate(cores)},
         ),
-        _kernel(
+        kernel(
             "qsa_score_writer.cpp",
             where,
             ttnn.WriterConfigDescriptor(),
             writer_ct,
             {c: waddr + [j] for j, c in enumerate(cores)},
         ),
-        _kernel(
+        kernel(
             "qsa_score_compute.cpp",
             where,
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True),
@@ -282,11 +276,7 @@ def score(
     return ttnn.generic_op([*io_r, sums], program)
 
 
-GEMMA_KERNELS = KERNELS.parents[2] / "gemma4" / "ops" / "kernels"
-
-
 def _norm_constants(eps: float, dim: int) -> list[int]:
-    from tt_models.models.gemma4.ops.norm import f32_bits
 
     return [f32_bits(eps), f32_bits(1.0 / dim)]
 
@@ -309,7 +299,6 @@ def indexer_heads(
     heads into rows 4 b + h of q [rows, KEY_DIM] (bf16 TILE), and the raw keys into the rings of
     their lanes (see the module docstring), `rows_per_lane` rows per lane. rope: the step's cos /
     sin rows [1, 1, 32, KEY_DIM]."""
-    from tt_models.models.gemma4.ops.program import compute_config, tile_rows
 
     batch = tile_rows(x)
     cols = KEY_DIM // TILE
@@ -336,7 +325,7 @@ def indexer_heads(
         writer_rt[core] = waddr + [ring.buffer_address(), user, t]
         compute_rt[core] = [t, 1]
     kernels = [
-        _kernel(
+        kernel(
             "qsa_heads_reader.cpp",
             where,
             ttnn.ReaderConfigDescriptor(),
@@ -344,15 +333,15 @@ def indexer_heads(
             reader_rt,
             [("TILE_H", str(batch))],
         ),
-        _kernel(
+        kernel(
             "qsa_heads_writer.cpp",
             where,
             ttnn.WriterConfigDescriptor(),
             writer_ct,
             writer_rt,
         ),
-        kernel(
-            source(GEMMA_KERNELS, "compute_qkv_heads_norm_rope.cpp"),
+        shared_kernel(
+            "compute_qkv_heads_norm_rope.cpp",
             where,
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
             compute_ct,
@@ -381,7 +370,6 @@ def indexer_compress(
     of its lane's ring, into the cache. rope: per row the cos / sin row of position pos - 3. A
     cache of a type other than BF16 takes the keys through `staging` [32, KEY_DIM] (bf16 TILE)
     and `pack_keys`."""
-    from tt_models.models.gemma4.ops.program import compute_config
 
     cols = KEY_DIM // TILE
     cores = place.cores(rows)
@@ -407,7 +395,7 @@ def indexer_compress(
     raddr = [t.buffer_address() for t in io_r]
     waddr = [t.buffer_address() for t in (pos, table, out)]
     kernels = [
-        _kernel(
+        kernel(
             "qsa_compress_reader.cpp",
             where,
             ttnn.ReaderConfigDescriptor(),
@@ -418,14 +406,14 @@ def indexer_compress(
                 for u, c in enumerate(cores)
             },
         ),
-        _kernel(
+        kernel(
             "qsa_compress_writer.cpp",
             where,
             ttnn.WriterConfigDescriptor(),
             writer_ct,
             {c: waddr + [u] for u, c in enumerate(cores)},
         ),
-        _kernel(
+        kernel(
             "qsa_compress_compute.cpp",
             where,
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
@@ -442,7 +430,6 @@ def indexer_compress(
 def write_rows(mesh, src: ttnn.Tensor, rows: list[int], cache: ttnn.Tensor):
     """Row i of src [N, KEY_DIM] (bf16 TILE) to row `rows[i]` of the indexer cache (`cache_row`) or of
     a ring (-1 skips it), on up to ROW_CORES cores (see qsa_rows.cpp)."""
-    import torch
 
     n = len(rows)
     assert src.shape[-2] >= n
@@ -467,7 +454,6 @@ def pack_keys(core, src, pos, table, cache, rows: int):
 
 
 def _pack_rows(cores, mode, src, map_, map_bytes, cache, table, table_bytes, n):
-    from tt_models.models.qwen4.ops.kv_cache import FORMATS
 
     assert src.shape[-1] == KEY_DIM
     assert cache.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
@@ -489,7 +475,7 @@ def _pack_rows(cores, mode, src, map_, map_bytes, cache, table, table_bytes, n):
         }
     stage = -(-map_bytes // 32) * 32 + 32 + cols * (TILE_BYTES[ttnn.bfloat16] + page)
     program = ttnn.ProgramDescriptor(
-        kernels=[_kernel("qsa_rows.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)],
+        kernels=[kernel("qsa_rows.cpp", where, ttnn.ReaderConfigDescriptor(), ct, rt)],
         semaphores=[],
         cbs=[cb(0, 1, ttnn.uint32, where, page_size=stage)],
     )
@@ -519,9 +505,6 @@ def attend(
     reads only the key tiles that one of its rows attends to (see qsa_attend_plan.cpp): the loader
     the keys, the planner the values, each on its own NoC. With at most half as many units as
     cores, two cores take a unit, four heads each."""
-    import struct
-
-    from tt_models.models.gemma4.ops.program import compute_config
 
     heads, dim = q.shape[1], q.shape[3]
     assert (heads, dim) == (8, 256)
@@ -569,7 +552,7 @@ def attend(
         cb(17, 1, ttnn.uint32, where, page_size=plan_bytes),
         cb(18, 1, ttnn.uint32, where, page_size=up(table_bytes)),
     ]
-    scale_bits = struct.unpack("<I", struct.pack("<f", scale))[0]
+    scale_bits = f32_bits(scale)
     plan_ct = [sk, seg, cap, v_page, table_bytes] + accessor_args(sel, v_cache, table)
     load_ct = [sk, k_page, units, table_bytes]
     load_ct += accessor_args(q, k_cache, table, out)
@@ -585,7 +568,7 @@ def attend(
         ("SDPA_EXACT_FP32_ROW_MAX", "1"),
     ]
     kernels = [
-        _kernel(
+        kernel(
             "qsa_attend_plan.cpp",
             where,
             ttnn.ReaderConfigDescriptor(),
@@ -597,7 +580,7 @@ def attend(
             },
             heads_define,
         ),
-        _kernel(
+        kernel(
             "qsa_attend_load.cpp",
             where,
             ttnn.WriterConfigDescriptor(),
@@ -608,7 +591,7 @@ def attend(
             },
             heads_define,
         ),
-        _kernel(
+        kernel(
             "qsa_attend_compute.cpp",
             where,
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True),
@@ -634,7 +617,6 @@ def prefill_scores(
     iq [1, 4, T, 128] and every group key up to `groups`, read through the lane's `table` from
     the paired indexer cache -> sums [R, G] fp32 in group order (`prefill_select`). A unit is
     a tile row of the rows and a range of key tiles of 32 groups; each core takes one."""
-    from tt_models.models.gemma4.ops.program import compute_config
 
     R, G = sums.shape[-2], sums.shape[-1]
     assert R % TILE == 0
@@ -661,7 +643,7 @@ def prefill_scores(
     raddr = [t.buffer_address() for t in (iq, cache, table)]
     tr0 = first_row // TILE
     kernels = [
-        _kernel(
+        kernel(
             "qsa_pscore_reader.cpp",
             where,
             ttnn.ReaderConfigDescriptor(),
@@ -669,7 +651,7 @@ def prefill_scores(
             + accessor_args(iq, cache, table),
             {c: raddr + [tr0 + r, k0, kn] for c, (r, k0, kn) in zip(cores, units)},
         ),
-        _kernel(
+        kernel(
             "qsa_pscore_writer.cpp",
             where,
             ttnn.WriterConfigDescriptor(),
@@ -679,7 +661,7 @@ def prefill_scores(
                 for c, (r, k0, kn) in zip(cores, units)
             },
         ),
-        _kernel(
+        kernel(
             "qsa_pscore_compute.cpp",
             where,
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True),
@@ -728,14 +710,14 @@ def prefill_select(
     where = core_set(cores)
     n = len(cores)
     kernels = [
-        _kernel(
+        kernel(
             "qsa_pselect.cpp",
             where,
             ttnn.ReaderConfigDescriptor(),
             ct,
             {c: args(i) for i, c in enumerate(cores)},
         ),
-        _kernel(
+        kernel(
             "qsa_pselect.cpp",
             where,
             ttnn.WriterConfigDescriptor(),

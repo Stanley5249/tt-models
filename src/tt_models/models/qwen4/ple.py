@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+from weakref import finalize
 
 import numpy as np
 import torch
@@ -38,14 +39,12 @@ class HostPLE:
         self.parts: list[np.ndarray] = []
         # The BF16 rows do not fit in memory. A row from the disk takes a read of its own, so the
         # rows of a lookup are announced first, and the disk reads them in parallel.
-        self.files: dict[Path, int] = {}
-        self.starts: list[
-            tuple[int, int]
-        ] = []  # (file descriptor, byte offset) of every part
+        files: dict[Path, int] = {}
+        self.starts: list[tuple[int, int]] = []  # (file descriptor, byte offset)
 
         for part in range(config["split_ngram_parts"]):
             name = f"{prefix}ngram_embedding.shard_{part}.weight"
-            path = snapshot / weights.files[name]
+            path, offset, *_ = weights.region(name)
             tensor = weights.tensor(name)
             if (
                 tensor.dtype != torch.bfloat16
@@ -56,12 +55,10 @@ class HostPLE:
                     f"Expected BF16 PLE rows of width {self.width} in {name}"
                 )
             self.parts.append(tensor.view(torch.uint16).numpy())
-            if path not in self.files:
-                self.files[path] = os.open(path, os.O_RDONLY)
-            base, header = weights.headers[path]
-            self.starts.append(
-                (self.files[path], base + header[name]["data_offsets"][0])
-            )
+            if path not in files:
+                files[path] = os.open(path, os.O_RDONLY)
+                finalize(self, os.close, files[path])
+            self.starts.append((files[path], offset))
         self.ends = np.cumsum([len(part) for part in self.parts])
         if (
             np.any(self.offsets < 0)

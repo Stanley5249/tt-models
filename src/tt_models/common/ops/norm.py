@@ -10,7 +10,7 @@ import struct
 import torch
 import ttnn
 
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.program import (
     accessor_args,
     cb,
     compute_config,

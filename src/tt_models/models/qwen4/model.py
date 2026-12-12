@@ -27,6 +27,7 @@ import json
 import os
 import time
 import warnings
+from array import array
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -35,10 +36,10 @@ import torch
 import ttnn
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
-from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
-from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.gemma4.ops.prefetch import RING_SLOTS, Item, Prefetcher
-from tt_models.models.gemma4.ops.program import row_tiles, tile_rows
+from tt_models.common.device import HIFI3, TILE, WeightLoader
+from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.prefetch import RING_SLOTS, Item, Prefetcher
+from tt_models.common.ops.program import row_tiles, tile_rows
 from tt_models.models.qwen4 import sampling
 from tt_models.models.qwen4.attention import (
     DENSE_TOKENS,
@@ -100,6 +101,16 @@ DTYPES = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
 KV_BYTES = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}
 
 
+def step_configs(seqs: int, depth: int, target=STEP_ROWS) -> list[tuple[int, int]]:
+    """The (lanes, rows) of the target steps: one lane of any of `target` rows, and every
+    lane count of `LANE_COUNTS` up to the model's lanes with `depth` + 1 rows per lane."""
+    out = {(1, r) for r in target}
+    for lanes in LANE_COUNTS[1:]:
+        if lanes <= seqs and lanes * (depth + 1) <= TILE:
+            out.add((lanes, depth + 1))
+    return sorted(out)
+
+
 def kv_dtypes(name: str) -> tuple:
     """The (k, v) cache dtypes of "bfp8" (both) or "bfp8/bfp4" (K, then V)."""
     k, _, v = name.partition("/")
@@ -114,7 +125,7 @@ class Lane:
     """The sequence of a lane: its committed tokens and where its state stands."""
 
     table: list[int]  # the cache block of every block of positions
-    tokens: list[int] = field(default_factory=list)
+    tokens: array[int] = field(default_factory=lambda: array("i"))
     keep: int = 0  # rows of its last target step that continue, not folded in yet
     last_rows: int = 0  # the rows per lane of that step
     ple_where: int = TILE  # the PLE state row of that step's first row (`keep_matrix`)
@@ -171,7 +182,7 @@ class Snapshot:
     """A sequence state saved in a device slot or in host memory: see `Qwen4TT.snapshot`."""
 
     slot: int | None  # None: in `host`
-    tokens: list[int]
+    tokens: array[int]
     keep: int
     last_rows: int
     ple_where: int
@@ -354,7 +365,7 @@ class Ops:
             return weights.tensor(p + name).float()
 
         inject = None
-        if p + "block_inject_weight.weight" in weights.files:
+        if p + "block_inject_weight.weight" in weights.weight_map:
             inject = get("block_inject_weight.weight")
         return self.hyper.upload(
             self.place.mesh,
@@ -718,7 +729,7 @@ class Qwen4TT:
             for src, dst in zip(self._recurrent(lane), self.saved[slot], strict=True):
                 ttnn.copy(src, dst)
         s = self.lanes[lane]
-        return Snapshot(slot, list(s.tokens), s.keep, s.last_rows, s.ple_where, host)
+        return Snapshot(slot, s.tokens[:], s.keep, s.last_rows, s.ple_where, host)
 
     def release(self, snap: Snapshot):
         """Keep the host buffers of a snapshot that is no longer used for the next one: a fresh
@@ -740,7 +751,7 @@ class Qwen4TT:
             ):
                 ttnn.copy(src, dst)
         s = self.lanes[lane]
-        s.tokens = list(snap.tokens)
+        s.tokens = snap.tokens[:]
         s.keep, s.last_rows, s.ple_where = snap.keep, snap.last_rows, snap.ple_where
         self.proposals.pop(lane, None)
 
@@ -749,13 +760,13 @@ class Qwen4TT:
         for a, b in zip(self._recurrent(src), self._recurrent(dst), strict=True):
             ttnn.copy(a, b)
         s = self.lanes[src]
-        self.lanes[dst] = replace(s, table=list(s.table), tokens=list(s.tokens))
+        self.lanes[dst] = replace(s, table=list(s.table), tokens=s.tokens[:])
         self.proposals[dst] = list(self.proposals.get(src, []))
 
     @property
     def tokens(self) -> list[int]:
         """The committed tokens of lane 0."""
-        return self.lanes[0].tokens
+        return self.lanes[0].tokens.tolist()
 
     @property
     def position(self) -> int:
@@ -821,7 +832,9 @@ class Qwen4TT:
     ) -> torch.Tensor:
         """The n-gram rows [R, E] of `tokens`, which follow the lane's tokens and `before`."""
         committed = self.lanes[lane].tokens
-        history = ([self.cfg.eos_token_id] * 2 + committed[-2:] + list(before))[-2:]
+        history = (
+            [self.cfg.eos_token_id] * 2 + committed[-2:].tolist() + list(before)
+        )[-2:]
         return self.ple_table.lookup(
             torch.tensor(tokens)[None], torch.tensor([history])
         )[0]
@@ -895,23 +908,22 @@ class Qwen4TT:
     def load_state(self, step: Step, running: set[int]):
         """Write how much of each lane's last target step continues: the lanes in `running` run
         the step, the others keep their states."""
-        meta = torch.zeros(1, 1, step.lanes, 8, dtype=torch.int32)
-        keeps = []
-        for b in range(step.lanes):
-            s = self.lanes[b]
-            meta[0, 0, b, :3] = torch.tensor(
-                [s.keep, max(s.last_rows, 1), b in running]
-            )
-            keep = s.keep if b in running else None
-            keeps.append((keep, s.last_rows, s.ple_where))
-        values = (meta[0, 0, :, :3].flatten().tolist(), keeps)
-        if step.written.get("state") == values:
+        state = [
+            (s.keep, s.last_rows, s.ple_where, b in running)
+            for b, s in enumerate(self.lanes[: step.lanes])
+        ]
+        if step.written.get("state") == state:
             return
-        step.written["state"] = values
-        self._write(step.meta, meta, ttnn.uint32)
+        meta = [
+            [keep, max(rows, 1), active, 0, 0, 0, 0, 0]
+            for keep, rows, _, active in state
+        ]
+        self._ints(step.meta, meta, ttnn.uint32)
         if self.ple_block is not None:
+            keeps = [(k if active else None, rows, at) for k, rows, at, active in state]
             value = self.ple_block.keep_host(keeps)
             self._write(step.ple_keep, value, layout=ttnn.TILE_LAYOUT)
+        step.written["state"] = state
 
     def load_tokens(self, step: Step, tokens: list[int], target: bool = True):
         """Write the embeddings of the step's rows: the target's input, or the drafter's."""
@@ -999,7 +1011,7 @@ class Qwen4TT:
             embed.deallocate(True)
         else:
             _free(x, y, w)
-        s.tokens += rows
+        s.tokens.extend(rows)
 
     def _prefill_rows(self, lane: int, first: int, n: int, size: int) -> PrefillRows:
         """The attention inputs of a pass of n rows from `first` in `size` rows."""
@@ -1111,7 +1123,7 @@ class Qwen4TT:
         """Account for a target step of `tokens` of a lane, of `rows` rows per lane, of which the
         first `keep` continue the sequence."""
         s = self.lanes[lane]
-        s.tokens += tokens[:keep]
+        s.tokens.extend(tokens[:keep])
         s.keep, s.last_rows, s.ple_where = keep, rows, TILE
 
     def draft_graph(self, streams, step: Step):
@@ -1127,15 +1139,6 @@ class Qwen4TT:
 
     # -- traces --------------------------------------------------------------
 
-    def configs(self, target=STEP_ROWS, depth: int = 0) -> list[tuple[int, int]]:
-        """The (lanes, rows) of the target steps: one lane of any of `target` rows, and every
-        lane count of `LANE_COUNTS` up to the model's lanes with `depth` + 1 rows per lane."""
-        out = {(1, r) for r in target}
-        for lanes in LANE_COUNTS[1:]:
-            if lanes <= len(self.lanes) and lanes * (depth + 1) <= TILE:
-                out.add((lanes, depth + 1))
-        return sorted(out)
-
     def prepare(
         self,
         target=STEP_ROWS,
@@ -1150,7 +1153,7 @@ class Qwen4TT:
         mesh = self.mesh
         self.write_logits = write_logits
         self.depth = depth
-        configs = self.configs(target, depth)
+        configs = step_configs(len(self.lanes), depth, target)
         if depth:
             assert self.drafter is not None
         self.steps = {c: self.new_step(*c) for c in configs}
@@ -1234,7 +1237,7 @@ class Qwen4TT:
         for rows in PREFILL_ROWS:
             for lead in (0, TILE // 2, TILE + TILE // 2):
                 self.reset(0)
-                self.lanes[0].tokens = [0] * lead
+                self.lanes[0].tokens = array("i", [0]) * lead
                 self.prefill_pass([0] * rows, [0] * rows if self.drafter else None)
         self.reset(0)
         if len(self.variants()) > 1:

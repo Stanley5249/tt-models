@@ -10,6 +10,8 @@ import ttnn
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
+    from vllm_tenstorrent.model import MeshSpec
+
 _PER_MESH: list[Callable[[], None]] = []
 
 # L1 for kernel binaries and arguments, as `worker_l1_size` leaves it under vLLM.
@@ -28,6 +30,18 @@ def per_mesh_cache[K, V]() -> dict[K, V]:
     cache: dict[K, V] = {}
     _PER_MESH.append(cache.clear)
     return cache
+
+
+def n300_spec(trace_region_size: int) -> MeshSpec:
+    """Use the same fabric and worker memory budget for both serving models."""
+    from vllm_tenstorrent.model import MeshSpec
+
+    return MeshSpec(
+        shape=(1, 2),
+        fabric="FABRIC_1D",
+        trace_region_size=trace_region_size,
+        worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size() - KERNEL_CONFIG,
+    )
 
 
 @contextlib.contextmanager

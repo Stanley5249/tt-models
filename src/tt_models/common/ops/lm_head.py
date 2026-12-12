@@ -13,8 +13,8 @@ of the full head.
 
 import ttnn
 
-from tt_models.models.gemma4.ops.dram_linear import DramLinear
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.dram_linear import DramLinear
+from tt_models.common.ops.program import (
     TILE_BYTES,
     accessor_args,
     cb,
@@ -30,11 +30,96 @@ TILE = 32
 BEST_WORDS = 2 * TILE  # (value bits, token id) per user
 
 
-class LmHead(DramLinear):
-    CB_BEST, CB_ROWS, CB_MAX = 2, 3, 5
+class VocabProjection(DramLinear):
+    """Both token selectors stream the same projection, with different writers and hubs."""
 
     def __init__(self, place, hidden: int, vocab_local: int, dtype):
         super().__init__(place, hidden, vocab_local, 4, dtype, out_dtype=ttnn.float32)
+
+    def projection(
+        self,
+        x,
+        weight,
+        workers,
+        hub_core,
+        *,
+        name,
+        cbs,
+        defines,
+        writer_ct,
+        writer_rt,
+        hub_ct,
+        hub_rt,
+    ):
+        place, rows = self.place, tile_rows(x)
+        everywhere = place.everywhere
+        cbs = [
+            cb(self.CB_X, self.k_t, ttnn.bfloat16, everywhere, rows=rows),
+            cb(self.CB_W, 4 * self.chunk * self.cols, self.dtype, everywhere),
+            cb(self.CB_OUT, 2 * self.cols, self.out_dtype, everywhere, rows=rows),
+            *cbs,
+        ]
+        sems = [
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, everywhere, 0)
+            for i in range(2)
+        ]
+        common = [
+            self.k_t,
+            self.n_t,
+            self.cols,
+            self.chunk,
+            place.banks,
+            place.stride,
+            TILE_BYTES[self.dtype],
+            tile_bytes(self.out_dtype, rows),
+            0,
+            0,
+            0,
+        ]
+        reader_rt, compute_rt, writes = {}, {}, {}
+        for q, (bank, _, core) in enumerate(workers):
+            count = len(range(q, self.blocks, place.stride))
+            reader_rt[core] = [weight.buffer_address(), bank, q, count]
+            compute_rt[core] = [count, 0]
+            writes[core] = writer_rt(q, count)
+        defines = [
+            ("MM_FIDELITY", f"MathFidelity::{self.fidelity.name}"),
+            ("TILE_H", str(rows)),
+            *defines,
+            *on_hub(x),
+        ]
+        kernels = place.stream_kernels(
+            workers,
+            "linear_reader.cpp",
+            f"{name}_writer.cpp",
+            common,
+            common + writer_ct,
+            reader_rt,
+            writes,
+            defines,
+        ) + [
+            kernel(
+                "linear_compute.cpp",
+                core_set(list(reader_rt)),
+                compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
+                common,
+                compute_rt,
+                defines,
+            ),
+            kernel(
+                f"{name}_hub.cpp",
+                core_set([hub_core]),
+                ttnn.WriterConfigDescriptor(),
+                common + place.mcast_args() + hub_ct,
+                {hub_core: hub_rt},
+                defines,
+            ),
+        ]
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+
+
+class LmHead(VocabProjection):
+    CB_BEST, CB_ROWS, CB_MAX = 2, 3, 5
 
     def allocate_logits(self, batch: int):
         """One row-major DRAM page of this chip's logits per user."""
@@ -57,14 +142,13 @@ class LmHead(DramLinear):
             mesh,
             ttnn.L1_MEMORY_CONFIG,
         )
-        program = ttnn.MeshProgramDescriptor()
-        for chip, (workers, hub) in enumerate(self.place.chips):
-            at = ttnn.MeshCoordinate(0, chip)
-            program[ttnn.MeshCoordinateRange(at, at)] = self._head_program(
-                x, weight, logits, best, workers, hub, chip
-            )
         io = [x, weight] + ([logits] if logits is not None else []) + [best]
-        return ttnn.generic_op(io, program)
+        return self.place.run(
+            io,
+            lambda chip, workers, hub: self._head_program(
+                x, weight, logits, best, workers, hub, chip
+            ),
+        )
 
     def _head_program(self, x, weight, logits, best, workers, hub_core, chip):
         place = self.place
@@ -74,81 +158,34 @@ class LmHead(DramLinear):
         slot = BEST_WORDS * 4
         rows = tile_rows(x)
         batch = rows if x.layout == ttnn.ROW_MAJOR_LAYOUT else x.shape[2]
-        cbs = [
-            cb(self.CB_X, self.k_t, ttnn.bfloat16, everywhere, rows=rows),
-            cb(self.CB_W, 4 * self.chunk * self.cols, self.dtype, everywhere),
-            cb(self.CB_OUT, 2 * self.cols, self.out_dtype, everywhere, rows=rows),
-            cb(self.CB_BEST, 1 + place.stride, ttnn.uint32, everywhere, slot),
-        ]
-        if logits is None:  # the best token only
+        cbs = [cb(self.CB_BEST, 1 + place.stride, ttnn.uint32, everywhere, slot)]
+        defines = []
+        if logits is None:
             cbs.append(cb(self.CB_MAX, 2, ttnn.float32, everywhere, rows=rows))
+            defines = [("NO_LOGITS", "1"), ("BLOCK_MAX", str(self.CB_MAX))]
         else:
-            row_bytes = self.cols * TILE * 4
-            cbs.append(cb(self.CB_ROWS, 2 * batch, ttnn.uint32, work_set, row_bytes))
-        sems = [
-            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, everywhere, 0)
-            for i in range(2)
-        ]
-        common = [
-            self.k_t,
-            self.n_t,
-            self.cols,
-            self.chunk,
-            place.banks,
-            place.stride,
-            TILE_BYTES[self.dtype],
-            tile_bytes(self.out_dtype, rows),
-            0,
-            0,
-            0,
-        ]
-        writer_ct = common + [batch, hub.x, hub.y] + accessor_args(logits or best)
-        hub_ct = common + place.mcast_args() + [batch] + accessor_args(x, best)
-        reader_rt, writer_rt, compute_rt = {}, {}, {}
-        for q, (bank, _, core) in enumerate(workers):
-            count = len(range(q, self.blocks, place.stride))
-            reader_rt[core] = [weight.buffer_address(), bank, q, count]
-            writer_rt[core] = [
-                (logits or best).buffer_address(),
+            cbs.append(
+                cb(self.CB_ROWS, 2 * batch, ttnn.uint32, work_set, self.cols * TILE * 4)
+            )
+        out = logits if logits is not None else best
+        return self.projection(
+            x,
+            weight,
+            workers,
+            hub_core,
+            name="lm_head",
+            cbs=cbs,
+            defines=defines,
+            writer_ct=[batch, hub.x, hub.y] + accessor_args(out),
+            writer_rt=lambda q, count: [
+                out.buffer_address(),
                 q,
                 count,
                 chip * self.n_t * TILE,
-            ]
-            compute_rt[core] = [count, 0]
-        defines = [
-            ("MM_FIDELITY", f"MathFidelity::{self.fidelity.name}"),
-            ("TILE_H", str(rows)),
-        ] + on_hub(x)
-        if logits is None:
-            defines += [("NO_LOGITS", "1"), ("BLOCK_MAX", str(self.CB_MAX))]
-        kernels = place.stream_kernels(
-            workers,
-            "linear_reader.cpp",
-            "lm_head_writer.cpp",
-            common,
-            writer_ct,
-            reader_rt,
-            writer_rt,
-            defines,
-        ) + [
-            kernel(
-                "linear_compute.cpp",
-                work_set,
-                compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
-                common,
-                compute_rt,
-                defines,
-            ),
-            kernel(
-                "lm_head_hub.cpp",
-                core_set([hub_core]),
-                ttnn.WriterConfigDescriptor(),
-                hub_ct,
-                {hub_core: [x.buffer_address(), best.buffer_address()]},
-                defines,
-            ),
-        ]
-        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+            ],
+            hub_ct=[batch] + accessor_args(x, best),
+            hub_rt=[x.buffer_address(), best.buffer_address()],
+        )
 
 
 def finish_step(gathered, tokens, positions, rope_ids):

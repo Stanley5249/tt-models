@@ -4,22 +4,18 @@ One program on all cores; a unit is a channel tile column and a run of its row t
 `kernels/causal_conv.cpp`). Time shifts are matmuls with 0/1 tiles, exact in fp32 dest.
 """
 
-from pathlib import Path
-
 import torch
 import ttnn
 
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.program import (
     accessor_args,
     cb,
     compute_config,
     core_set,
     grid_cores,
-    source,
 )
-from tt_models.models.gemma4.ops.program import kernel as _kernel
+from tt_models.models.qwen4.ops import kernel
 
-KERNELS = Path(__file__).with_name("kernels")
 TILE = 32
 TAPS = 4
 ROWS_PER_UNIT = 8  # row tiles per unit
@@ -84,9 +80,9 @@ def causal_conv(x, hist, taps, shifts, channels: int):
     rt = {c: addr + [len(u) // 3, *u] for c, u in share.items()}
     # the row tiles key the program cache: the runtime arguments' length depends on them
     ct = [x.shape[3] // TILE, c_t, r_t]
-    path = source(KERNELS, "causal_conv.cpp")
+    path = "causal_conv.cpp"
     kernels = [
-        _kernel(
+        kernel(
             path,
             where,
             ttnn.ReaderConfigDescriptor(),
@@ -94,15 +90,15 @@ def causal_conv(x, hist, taps, shifts, channels: int):
             rt,
             [("READER", "1")],
         ),
-        _kernel(
+        kernel(
             path,
             where,
             ttnn.WriterConfigDescriptor(),
             ct + accessor_args(out),
             {c: [out.buffer_address(), *v[1:]] for c, v in rt.items()},
         ),
-        _kernel(
-            source(KERNELS, "causal_conv_compute.cpp"),
+        kernel(
+            "causal_conv_compute.cpp",
             where,
             compute_config(ttnn.MathFidelity.HiFi3, fp32=True),
             [r_t],

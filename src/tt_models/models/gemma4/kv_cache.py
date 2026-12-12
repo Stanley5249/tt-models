@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 import torch
 import ttnn
 
-from tt_models.models.gemma4.common import DRAM
+from tt_models.common.device import DRAM
 
 if TYPE_CHECKING:
     from tt_models.models.gemma4.attention import AttnShape

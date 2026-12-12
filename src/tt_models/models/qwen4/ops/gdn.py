@@ -11,25 +11,22 @@ a rejected draft costs nothing to undo.
 """
 
 from dataclasses import dataclass
-from pathlib import Path
 
 import torch
 import ttnn
 
-from tt_models.models.gemma4.ops.norm import f32_bits
-from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.norm import f32_bits
+from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.program import (
     accessor_args,
     cb,
     compute_config,
     core_set,
-    kernel,
     reader_config,
-    source,
     writer_config,
 )
+from tt_models.models.qwen4.ops import kernel
 
-KERNELS = Path(__file__).with_name("kernels")
 TILE = 32
 DIM = 128
 D_T = DIM // TILE
@@ -354,7 +351,7 @@ class GatedDeltaNet:
             at = core_set(group)
             kernels += [
                 kernel(
-                    source(KERNELS, "gdn_reader.cpp"),
+                    "gdn_reader.cpp",
                     at,
                     reader_config(noc),
                     reader_ct,
@@ -362,7 +359,7 @@ class GatedDeltaNet:
                     defines,
                 ),
                 kernel(
-                    source(KERNELS, "gdn_writer.cpp"),
+                    "gdn_writer.cpp",
                     at,
                     writer_config(1 - noc),
                     writer_ct,
@@ -372,7 +369,7 @@ class GatedDeltaNet:
             ]
         kernels.append(
             kernel(
-                source(KERNELS, "gdn_compute.cpp"),
+                "gdn_compute.cpp",
                 where,
                 compute_config(
                     ttnn.MathFidelity.HiFi3,

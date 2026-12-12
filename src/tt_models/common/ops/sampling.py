@@ -10,17 +10,13 @@ import random
 import torch
 import ttnn
 
-from tt_models.models.gemma4.ops.dram_linear import DramLinear
-from tt_models.models.gemma4.ops.norm import f32_bits
-from tt_models.models.gemma4.ops.program import (
-    TILE_BYTES,
+from tt_models.common.ops.lm_head import VocabProjection
+from tt_models.common.ops.norm import f32_bits
+from tt_models.common.ops.program import (
     accessor_args,
     cb,
-    compute_config,
     core_set,
     kernel,
-    on_hub,
-    tile_bytes,
     tile_rows,
 )
 
@@ -30,13 +26,13 @@ PAIR = 2  # words of a (key, token) pair
 PARAMS = 8  # words per user of the sampling parameters
 
 
-class SampleHead(DramLinear):
+class SampleHead(VocabProjection):
     CB_SLOTS, CB_MAX = 2, 3
 
     def __init__(
         self, place, hidden: int, vocab_local: int, dtype, memory=ttnn.L1_MEMORY_CONFIG
     ):
-        super().__init__(place, hidden, vocab_local, 4, dtype, out_dtype=ttnn.float32)
+        super().__init__(place, hidden, vocab_local, dtype)
         self.memory = memory
 
     def __call__(self, x, weight):
@@ -58,14 +54,11 @@ class SampleHead(DramLinear):
 
     def _program_(self, x, weight, out, chip, workers, hub_core):
         place, rows = self.place, tile_rows(x)
-        work_set, everywhere = core_set([c for _, _, c in workers]), place.everywhere
+        everywhere = place.everywhere
         lists = rows * MAX_TOP_K * PAIR * 4  # bytes of all users' lists
         mine = -(-rows // place.stride)  # users a worker merges
         cbs = [
             cb(self.CB_MAX, 2, ttnn.float32, everywhere, rows=rows),
-            cb(self.CB_X, self.k_t, ttnn.bfloat16, everywhere, rows=rows),
-            cb(self.CB_W, 4 * self.chunk * self.cols, self.dtype, everywhere),
-            cb(self.CB_OUT, 2 * self.cols, self.out_dtype, everywhere, rows=rows),
             cb(
                 self.CB_SLOTS,
                 1,
@@ -74,65 +67,26 @@ class SampleHead(DramLinear):
                 lists + mine * place.stride * lists // rows,
             ),
         ]
-        sems = [
-            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, everywhere, 0)
-            for i in range(2)
-        ]
-        common = [
-            self.k_t,
-            self.n_t,
-            self.cols,
-            self.chunk,
-            place.banks,
-            place.stride,
-            TILE_BYTES[self.dtype],
-            tile_bytes(self.out_dtype, rows),
-            0,
-            0,
-            0,
-        ]
-        hub_ct = common + place.mcast_args() + accessor_args(x)
         coords = [v for _, _, c in workers for v in noc_xy(place, c)]
-        reader_rt, writer_rt, compute_rt = {}, {}, {}
-        for q, (bank, _, core) in enumerate(workers):
-            count = len(range(q, self.blocks, place.stride))
-            reader_rt[core] = [weight.buffer_address(), bank, q, count]
-            writer_rt[core] = [q, count, chip * self.n_t * TILE, out.buffer_address()]
-            writer_rt[core] += coords
-            compute_rt[core] = [count, 0]
-        defines = [
-            ("MM_FIDELITY", f"MathFidelity::{self.fidelity.name}"),
-            ("TILE_H", str(rows)),
-            ("BLOCK_MAX", str(self.CB_MAX)),
-        ] + on_hub(x)
-        kernels = place.stream_kernels(
+        return self.projection(
+            x,
+            weight,
             workers,
-            "linear_reader.cpp",
-            "sample_writer.cpp",
-            common,
-            common + [rows, MAX_TOP_K] + accessor_args(out),
-            reader_rt,
-            writer_rt,
-            defines,
-        ) + [
-            kernel(
-                "linear_compute.cpp",
-                work_set,
-                compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
-                common,
-                compute_rt,
-                defines,
-            ),
-            kernel(
-                "sample_hub.cpp",
-                core_set([hub_core]),
-                ttnn.WriterConfigDescriptor(),
-                hub_ct,
-                {hub_core: [x.buffer_address()]},
-                defines,
-            ),
-        ]
-        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+            hub_core,
+            name="sample",
+            cbs=cbs,
+            defines=[("BLOCK_MAX", str(self.CB_MAX))],
+            writer_ct=[rows, MAX_TOP_K] + accessor_args(out),
+            writer_rt=lambda q, count: [
+                q,
+                count,
+                chip * self.n_t * TILE,
+                out.buffer_address(),
+                *coords,
+            ],
+            hub_ct=accessor_args(x),
+            hub_rt=[x.buffer_address()],
+        )
 
 
 def noc_xy(place, core):

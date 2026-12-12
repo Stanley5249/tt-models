@@ -30,7 +30,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheLayerConfig
 from vllm_tenstorrent.model import Batch, MeshSpec, StepOutput, model_settings
 
-from tt_models.common.mesh import KERNEL_CONFIG
+from tt_models.common.mesh import n300_spec
+from tt_models.common.ops.sampling import MAX_TOP_K
 from tt_models.models.gemma4.checkpoint import Checkpoint, attention_dims
 from tt_models.models.gemma4.kv_cache import SLIDING, KvCache
 from tt_models.models.gemma4.model import (
@@ -43,7 +44,6 @@ from tt_models.models.gemma4.model import (
     Decoder,
     Gemma4TT,
 )
-from tt_models.models.gemma4.ops.sampling import MAX_TOP_K
 
 BFP8_BYTES = 1088 / 1024  # per value: BFP8 tiles carry one exponent per 16 values
 # Three decode traces per batch size (greedy, sampled, full logits).
@@ -110,16 +110,8 @@ class Gemma4:
 
     @classmethod
     def mesh_spec(cls, vllm_config: VllmConfig) -> MeshSpec:
-        import ttnn
-
         del vllm_config
-        return MeshSpec(
-            shape=(1, 2),
-            fabric="FABRIC_1D",
-            trace_region_size=TRACE_REGION_BYTES,
-            worker_l1_size=ttnn.device.get_max_worker_l1_unreserved_size()
-            - KERNEL_CONFIG,
-        )
+        return n300_spec(TRACE_REGION_BYTES)
 
     @classmethod
     def load(cls, vllm_config: VllmConfig, mesh: Any) -> Self:

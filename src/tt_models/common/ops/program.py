@@ -81,13 +81,13 @@ def tile_rows(x: ttnn.Tensor) -> int:
     return 32 if x.layout == ttnn.TILE_LAYOUT else x.shape[3] // 32
 
 
-def kernel(name: str, cores, config, ct=(), rt=None, defines=()):
+def kernel(name: str, cores, config, ct=(), rt=None, defines=(), *, directory=KERNELS):
     """`rt`: {CoreCoord: [args]} or None."""
     args = ttnn.RuntimeArgs()
     for core, values in (rt or {}).items():
         args[core.x][core.y] = list(values)
     return ttnn.KernelDescriptor(
-        kernel_source=source(KERNELS, name),
+        kernel_source=source(directory, name),
         core_ranges=cores,
         compile_time_args=list(ct),
         runtime_args=args,

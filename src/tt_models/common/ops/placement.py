@@ -6,7 +6,7 @@ Weights are stored as tile-row shards dealt round-robin over the DRAM banks.
 
 import ttnn
 
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.program import (
     core_set,
     grid_cores,
     kernel,
@@ -14,7 +14,7 @@ from tt_models.models.gemma4.ops.program import (
     row_tiles,
     writer_config,
 )
-from tt_models.models.gemma4.ops.routes import choose_streams
+from tt_models.common.ops.routes import choose_streams
 
 TILE = 32
 HUB_ROWS = 4

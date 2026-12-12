@@ -29,13 +29,13 @@ from dataclasses import dataclass
 import torch
 import ttnn
 
-from tt_models.models.gemma4.attention import apply_rope
-from tt_models.models.gemma4.common import HIFI2, HIFI3, TILE, WeightLoader, all_reduce
-from tt_models.models.gemma4.ops.dram_linear import DramLinear, linear_blocks
-from tt_models.models.gemma4.ops.heads import concat_heads, qkv_heads
-from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.gemma4.ops.prefetch import Prefetcher
-from tt_models.models.gemma4.ops.program import grid_cores, tile_rows
+from tt_models.common.device import HIFI2, HIFI3, TILE, WeightLoader, all_reduce
+from tt_models.common.ops.dram_linear import DramLinear, linear_blocks
+from tt_models.common.ops.heads import concat_heads, qkv_heads
+from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.prefetch import Prefetcher
+from tt_models.common.ops.program import grid_cores, tile_rows
+from tt_models.common.ops.rope import apply_rope
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.linear_attention import fetched
 from tt_models.models.qwen4.ops import qsa

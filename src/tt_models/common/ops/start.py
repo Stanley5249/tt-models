@@ -2,21 +2,21 @@
 
 import ttnn
 
-from tt_models.models.gemma4.ops.exchange import (
+from tt_models.common.ops.exchange import (
     CB_TX,
     PACKET,
     SEM_GATHER,
     SEM_REMOTE,
     direct_gateway,
 )
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.program import (
     accessor_args,
     cb,
     compute_config,
     core_set,
     kernel,
 )
-from tt_models.models.gemma4.ops.tail import CB_Z, START, Tail
+from tt_models.common.ops.tail import CB_Z, START, Tail
 
 COLS = 4
 

@@ -9,8 +9,8 @@ of `FeedForwardOp`, so decode and prefill share them.
 
 import ttnn
 
-from tt_models.models.gemma4.ops.feed_forward import DOWN_COLS, FeedForwardOp
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.feed_forward import DOWN_COLS, FeedForwardOp
+from tt_models.common.ops.program import (
     TILE_BYTES,
     accessor_args,
     cb,

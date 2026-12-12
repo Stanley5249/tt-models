@@ -5,8 +5,8 @@ The kernels come from the Gemma 4 demo of tt-metal (Apache-2.0, see their header
 
 import ttnn
 
-from tt_models.models.gemma4.ops.norm import f32_bits
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.norm import f32_bits
+from tt_models.common.ops.program import (
     accessor_args,
     cb,
     compute_config,

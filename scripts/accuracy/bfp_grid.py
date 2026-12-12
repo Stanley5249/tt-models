@@ -16,8 +16,8 @@ import json
 
 import torch
 
+from tt_models.common.ops.feed_forward import down_blocks, gate_up_units
 from tt_models.models.gemma4.checkpoint import Checkpoint
-from tt_models.models.gemma4.ops.feed_forward import down_blocks, gate_up_units
 
 TP = 2
 BFP4, BFP8 = 3, 7  # magnitude bits

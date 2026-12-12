@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 import ttnn
 
-from tt_models.models.gemma4.ops.pair_reduce import pair_reduce
+from tt_models.common.ops.pair_reduce import pair_reduce
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 L1 = ttnn.L1_MEMORY_CONFIG
