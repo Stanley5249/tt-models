@@ -12,6 +12,8 @@ Runs, in order, and keeps each one's output in the directory:
 
 `summary.json` collects the headline numbers. The teacher-forced KL against the BF16 checkpoint
 needs the device without a server; see `scripts/accuracy/qwen4_kl.py`.
+A failed client makes the suite exit nonzero after the remaining checks. A client
+that exceeds 30 minutes stops the suite immediately and leaves its partial log.
 """
 
 import argparse
@@ -25,19 +27,6 @@ from pathlib import Path
 HERE = Path(__file__).parent
 
 
-def run(out: Path, name: str, *args: str) -> str:
-    t0 = time.perf_counter()
-    r = subprocess.run(  # noqa: S603 - our own scripts
-        [sys.executable, *args], capture_output=True, text=True, check=False
-    )
-    text = r.stdout + r.stderr
-    (out / f"{name}.txt").write_text(text)
-    print(
-        f"{name}: exit {r.returncode} in {time.perf_counter() - t0:.0f} s", flush=True
-    )
-    return r.stdout
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
@@ -47,9 +36,37 @@ def main():
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     summary: dict = {}
+    failed: list[str] = []
+    # Do not report a previous run if this suite is interrupted or a client fails.
+    quality = out / "quality.json"
+    for path in (quality, out / "summary.json"):
+        path.unlink(missing_ok=True)
+
+    def run(name: str, *args: str) -> str:
+        t0 = time.perf_counter()
+        log = out / f"{name}.txt"
+        try:
+            r = subprocess.run(  # noqa: S603 - our own scripts
+                [sys.executable, *args],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=1800,
+            )
+        except subprocess.TimeoutExpired as error:
+            log.write_bytes((error.stdout or b"") + (error.stderr or b""))
+            sys.exit(f"{name} timed out after 30 minutes. See {log}")
+        log.write_text(r.stdout + r.stderr)
+        print(
+            f"{name}: exit {r.returncode} in {time.perf_counter() - t0:.0f} s",
+            flush=True,
+        )
+        if r.returncode:
+            failed.append(name)
+        return r.stdout
+
     checks = ["raw", "arrival", "cancel", "prefix", "seeded", "isolation"]
     text = run(
-        out,
         "serve_check",
         str(HERE / "serve_check.py"),
         "--url",
@@ -59,9 +76,7 @@ def main():
         *checks,
     )
     summary["serve_check"] = text.strip().splitlines()[-1:] if text else []
-    quality = out / "quality.json"
     run(
-        out,
         "quality",
         str(HERE / "quality.py"),
         "--url",
@@ -77,7 +92,6 @@ def main():
         summary["quality"] = q
     for session in ("fix-bug", "explain"):
         text = run(
-            out,
             f"replay-{session}",
             str(HERE / "replay.py"),
             str(HERE / "sessions" / f"pi-{session}.jsonl.gz"),
@@ -91,12 +105,16 @@ def main():
                 "ttft_total_s": float(m[2]),
                 "decode_tok_s": float(m[3]),
             }
-    text = run(out, "coexist", str(HERE / "coexist.py"), "--url", args.url)
+    text = run("coexist", str(HERE / "coexist.py"), "--url", args.url)
     lines = [x for x in text.splitlines() if x.startswith("{")]
     if lines:
         summary["coexist"] = json.loads(lines[-1])
+    if failed:
+        summary["failed"] = failed
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

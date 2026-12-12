@@ -238,14 +238,14 @@ TOOLS = [  # (prompt, the set of tools it must call; empty: a text answer)
 ]
 
 
-async def chat(client, url, messages, max_tokens, thinking, tools=None):
+async def chat(client, url, messages, max_tokens, thinking, sampling=None, tools=None):
     body = {
         "model": MODEL,
         "messages": messages,
         "max_tokens": max_tokens,
-        "temperature": 0,
         "chat_template_kwargs": {"enable_thinking": thinking},
     }
+    body |= sampling or {"temperature": 0}
     if tools:
         body |= {"tools": tools, "tool_choice": "auto"}
     t0 = time.perf_counter()
@@ -300,6 +300,43 @@ def haystack(tokens: int) -> str:
     return "".join(parts)[: int(tokens * 3.9)]
 
 
+async def coding(ask):
+    async def one_code(sig, tests):
+        prompt = (
+            "Implement this Python function. Reply with one ```python block holding the "
+            f"complete function and any imports.\n\n{sig}\n"
+        )
+        msg, _, _ = await ask([{"role": "user", "content": prompt}], 2048, False)
+        return run_tests(code_of(msg.get("content") or ""), tests)
+
+    got = await asyncio.gather(*(one_code(s, t) for s, t in CODING))
+    return {"passed": sum(got), "of": len(got)}
+
+
+async def tools(ask):
+    async def one_tool(prompt, want):
+        msg, _, _ = await ask(
+            [{"role": "user", "content": prompt}],
+            1024,
+            False,
+            tools=[WEATHER, CLOCK],
+        )
+        calls = msg.get("tool_calls") or []
+        names = {c["function"]["name"] for c in calls}
+        try:
+            args_ok = all(
+                isinstance(json.loads(c["function"]["arguments"]), dict) for c in calls
+            )
+        except json.JSONDecodeError:
+            args_ok = False
+        if not want:
+            return not calls and bool(msg.get("content"))
+        return names == want and args_ok
+
+    got = await asyncio.gather(*(one_tool(p, w) for p, w in TOOLS))
+    return {"passed": sum(got), "of": len(got)}
+
+
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8000")
@@ -318,19 +355,7 @@ async def main():
                 return await chat(client, args.url, *a, **k)
 
         if "coding" in args.only:
-
-            async def one_code(sig, tests):
-                prompt = (
-                    "Implement this Python function. Reply with one ```python block holding the "
-                    f"complete function and any imports.\n\n{sig}\n"
-                )
-                msg, _, _ = await ask(
-                    [{"role": "user", "content": prompt}], 2048, False
-                )
-                return run_tests(code_of(msg.get("content") or ""), tests)
-
-            got = await asyncio.gather(*(one_code(s, t) for s, t in CODING))
-            result["coding"] = {"passed": sum(got), "of": len(got)}
+            result["coding"] = await coding(ask)
             print("coding", result["coding"], flush=True)
 
         if "reasoning" in args.only:
@@ -391,29 +416,7 @@ async def main():
             }
 
         if "tools" in args.only:
-
-            async def one_tool(prompt, want):
-                msg, _, _ = await ask(
-                    [{"role": "user", "content": prompt}],
-                    1024,
-                    False,
-                    tools=[WEATHER, CLOCK],
-                )
-                calls = msg.get("tool_calls") or []
-                names = {c["function"]["name"] for c in calls}
-                try:
-                    args_ok = all(
-                        isinstance(json.loads(c["function"]["arguments"]), dict)
-                        for c in calls
-                    )
-                except json.JSONDecodeError:
-                    args_ok = False
-                if not want:
-                    return not calls and bool(msg.get("content"))
-                return names == want and args_ok
-
-            got = await asyncio.gather(*(one_tool(p, w) for p, w in TOOLS))
-            result["tools"] = {"passed": sum(got), "of": len(got)}
+            result["tools"] = await tools(ask)
             print("tools", result["tools"], flush=True)
 
     print(json.dumps(result))
