@@ -11,15 +11,16 @@ server with request checks and Pi replays, compared against a baseline run.
   every lifecycle check, quality with three seeds, three alternating replays of both Pi sessions,
   a 32K prompt next to a decoding stream and one 161K retrieval.
 
-Every step's output stays in the directory, and `results.json` collects the metrics, the commit
+The suite keeps each step's log. `results.json` collects the metrics, the commit
 and each step's time. The server starts in its own session and stops with SIGTERM to `vllm serve`,
 so no process keeps the device. With `--baseline`, the suite prints each metric next to the
 baseline's and exits nonzero on a regression: higher KL, lower top-1, slower replays or lower
-quality scores beyond the tolerances below. The KL step also saves the device logits, so two runs
-show whether a change kept the numerics bit for bit.
+quality scores beyond the tolerances below. A successful Qwen4 comparison drops byte-identical copies of baseline
+logits unless you pass --keep-logits.
 """
 
 import argparse
+import filecmp
 import json
 import os
 import signal
@@ -407,12 +408,17 @@ def serve(suite: Suite, args: argparse.Namespace, *, full: bool) -> None:
         }
 
 
-def main() -> None:
+def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("tier", choices=["kl", "quick", "full"])
     ap.add_argument("--model", choices=["qwen4", "gemma4"], default="qwen4")
     ap.add_argument("out", type=Path)
     ap.add_argument("--baseline", type=Path, help="an earlier run's directory")
+    ap.add_argument(
+        "--keep-logits",
+        action="store_true",
+        help="keep duplicate Qwen4 logits to reuse this run as a baseline",
+    )
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-kl", action="store_true", help="skip the device KL step")
     ap.add_argument(
@@ -424,8 +430,22 @@ def main() -> None:
         "serve_args", nargs="*", help="after --: arguments of the serve recipe"
     )
     args = ap.parse_args()
+    if args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
+        ap.error("choose a new or empty output directory")
+    if args.baseline and not (args.baseline / "results.json").is_file():
+        ap.error("missing baseline results.json")
+    if args.baseline and args.model == "qwen4" and not args.no_kl:
+        for text in ("short", "long") if args.tier == "full" else ("short",):
+            if not (args.baseline / f"logits-{text}.pt").is_file():
+                ap.error(
+                    f"missing baseline logits-{text}.pt. Use the original baseline or rerun with --keep-logits"
+                )
+    return args
+
+
+def main() -> None:
+    args = parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "results.json").unlink(missing_ok=True)
     if args.src:
         # The server and the KL step import tt_models from here before the editable install.
         paths = [str(args.src.resolve() / "src"), os.environ.get("PYTHONPATH")]
@@ -470,6 +490,11 @@ def main() -> None:
     )
     if suite.failed or worse:
         sys.exit(1)
+    if args.baseline and not args.keep_logits and not gemma:
+        for text, kl in suite.results["same_logits"].items():
+            path = args.out / f"logits-{text}.pt"
+            if kl == 0 and filecmp.cmp(path, args.baseline / path.name, shallow=False):
+                path.unlink()
 
 
 if __name__ == "__main__":

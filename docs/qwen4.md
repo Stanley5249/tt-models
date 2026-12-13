@@ -18,11 +18,15 @@ To measure an agent workload, replay a captured Pi session; each request continu
 
     pixi run python scripts/serve/replay.py scripts/serve/sessions/pi-fix-bug.jsonl.gz
 
+Generate missing reference logits once with the [KL script](../scripts/accuracy/qwen4_kl.py). Use `cache/qwen4-kl/short.pt` for the four short texts and `cache/qwen4-kl/long.pt` for the 6K text. Use the same references for both runs.
+
 To check a change, run the suite with the N300 free. It starts and stops the server itself ([record](experiments/2026-12-13-validation-suite.md)):
 
     git worktree add .agents/worktrees/baseline main
     pixi run python scripts/suite.py quick artifacts/suite/main --src .agents/worktrees/baseline
     pixi run python scripts/suite.py quick artifacts/suite/<label> --baseline artifacts/suite/main
+
+Use a fresh output directory for each run. The suite keeps the baseline logits. After a successful comparison it removes candidate files that match the baseline byte for byte. Pass `--keep-logits` if you plan to use that candidate as a baseline.
 
 `quick` takes about 2.5 minutes: the teacher-forced KL of four short texts against the BF16 checkpoint, the request lifecycle checks and one replay of the Pi fix-bug session. `full` takes about 26 minutes: KL at every step width and on a 6K text, quality with three seeds (48 facts and 6 variable chains in 32K and 112K of a novel, MATH-500 level 5 with thinking, coding, tool calls), three alternating replays of both Pi sessions, a 32K prompt next to a decoding stream and a 161K retrieval. The comparison flags higher KL, lower top-1, replays more than 3% slower (2% for the medians of `full`) and quality scores more than one item lower. The device is deterministic, so a change that keeps the numerics shows a KL of 0 between the two runs' device logits.
 

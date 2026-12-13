@@ -1,4 +1,10 @@
+import json
+import sys
+from pathlib import Path
+
+import pytest
 import suite
+import torch
 
 
 def run(kl: float, tok_s: list[float], facts: int) -> dict:
@@ -31,3 +37,71 @@ def test_compare_flags_only_changes_beyond_tolerance():
         "replay.fix-bug.decode_tok_s",
         "replay.fix-bug.overall_tok_s",
     ]
+
+
+@pytest.mark.parametrize(
+    ("mode", "keep"),
+    [
+        ("identical", False),
+        ("keep", True),
+        ("failed", True),
+        ("changed", True),
+        ("shifted", True),
+    ],
+)
+def test_qwen4_logit_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, keep: bool
+):
+    base = tmp_path / "base"
+    out = tmp_path / "candidate"
+
+    def fake_kl(self: suite.Suite, texts: dict[str, list[str]]) -> None:
+        assert texts == {"short": ["4"]}
+        self.results.update(run(0.0648, [83.0], 143))
+        values = [1.0, 2.0]
+        if self.out == out:
+            if mode == "failed":
+                self.failed.append("kl-short")
+            elif mode == "changed":
+                values = [2.0, 1.0]
+            elif mode == "shifted":
+                values = [2.0, 3.0]
+        torch.save(
+            [{"ids": torch.tensor([1]), "logits": torch.tensor([values])}],
+            self.out / "logits-short.pt",
+        )
+
+    monkeypatch.setattr(suite.Suite, "kl", fake_kl)
+    monkeypatch.setattr(sys, "argv", ["suite.py", "kl", str(base)])
+    suite.main()
+    args = ["suite.py", "kl", str(out), "--baseline", str(base)]
+    if mode == "keep":
+        args.append("--keep-logits")
+    monkeypatch.setattr(sys, "argv", args)
+    if mode in {"changed", "failed"}:
+        with pytest.raises(SystemExit, match="1"):
+            suite.main()
+    else:
+        suite.main()
+    assert (base / "logits-short.pt").exists()
+    assert (out / "logits-short.pt").exists() == keep
+    assert "short" in json.loads((out / "results.json").read_text())["same_logits"]
+
+
+def test_reject_stale_output_and_incomplete_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    old = tmp_path / "results.json"
+    old.write_text("{}")
+    monkeypatch.setattr(sys, "argv", ["suite.py", "kl", str(tmp_path)])
+    with pytest.raises(SystemExit, match="2"):
+        suite.main()
+    assert old.read_text() == "{}"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["suite.py", "kl", str(tmp_path / "new"), "--baseline", str(tmp_path)],
+    )
+    with pytest.raises(SystemExit, match="2"):
+        suite.main()
+    assert not (tmp_path / "new").exists()
