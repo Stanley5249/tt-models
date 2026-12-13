@@ -1,8 +1,15 @@
 """Host-only checks of the pure helpers: KV groups, prefill padding, sampler words."""
 
+from pathlib import Path
+from unittest.mock import Mock
+
 import pytest
 import torch
+import ttnn
 
+from tt_models.common.ops import placement
+from tt_models.common.ops.exchange import Exchange
+from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.sampling import (
     MAX_TOP_K,
     PARAMS,
@@ -10,8 +17,24 @@ from tt_models.common.ops.sampling import (
     sampling_params,
     uniform,
 )
+from tt_models.common.ops.start import start_step
 from tt_models.models.gemma4.kv_cache import kv_groups
 from tt_models.models.gemma4.model import PIECE_ROWS, TILE, padded_length
+
+
+def test_single_chip_rejects_exchange(monkeypatch: pytest.MonkeyPatch):
+    mesh = Mock()
+    mesh.compute_with_storage_grid_size.return_value = ttnn.CoreCoord(8, 8)
+    mesh.dram_grid_size.return_value = ttnn.CoreCoord(1, 1)
+    mesh.get_num_devices.return_value = 1
+    monkeypatch.setattr(placement, "physical_coords", Mock(return_value=[]))
+    place = placement.Placement(mesh)
+    with pytest.raises(ValueError, match="two chips"):
+        Exchange(place, workers=1, cols=1, rows=1)
+    with pytest.raises(ValueError, match="two chips"):
+        pair_reduce(place, Mock())
+    with pytest.raises(ValueError, match="two chips"):
+        start_step(place, Mock(), Mock(), Mock(), 1e-6)
 
 
 def test_kv_groups_gemma4():
@@ -86,7 +109,7 @@ def test_weight_layouts_keep_bfp_blocks():
     assert _blocks(gate_up) != _blocks(gate_up.transpose(1, 2))  # orientation matters
 
 
-def test_cache_names(tmp_path):
+def test_cache_names(tmp_path: Path):
     from tt_models.models.gemma4.checkpoint import (
         DEFAULT_MODEL,
         DEFAULT_REVISION,

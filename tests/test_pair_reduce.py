@@ -11,7 +11,7 @@ pytestmark = pytest.mark.device
 
 
 @pytest.mark.parametrize(("rows", "cols"), [(32, 2048), (64, 512), (1024, 2048)])
-def test_pair_reduce(mesh, rows, cols):
+def test_pair_reduce(mesh: ttnn.MeshDevice, rows: int, cols: int):
     g = torch.Generator().manual_seed(rows)
     parts = torch.randn(2, rows, cols, generator=g).bfloat16()
     place = Placement(mesh)

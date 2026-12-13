@@ -1,12 +1,20 @@
 """Shared helpers: mesh mappers, cached weight upload, compute configs."""
 
-from collections.abc import Callable
-from pathlib import Path
+from __future__ import annotations
 
-import torch
+from pathlib import Path
+from typing import TYPE_CHECKING
+
 import ttnn
 
 from tt_models.common.ops.pair_reduce import pair_reduce
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    import torch
+
+    from tt_models.common.ops.placement import Placement
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 L1 = ttnn.L1_MEMORY_CONFIG
@@ -32,10 +40,10 @@ class WeightLoader:
         self,
         name: str,
         build: Callable[[], torch.Tensor],
-        dtype=ttnn.bfloat16,
+        dtype: ttnn.DataType = ttnn.bfloat16,
         shard_dim: int | None = None,
-        layout=ttnn.TILE_LAYOUT,
-        memory_config=DRAM,
+        layout: ttnn.Layout = ttnn.TILE_LAYOUT,
+        memory_config: ttnn.MemoryConfig = DRAM,
     ) -> ttnn.Tensor:
         if shard_dim is None:
             mapper = ttnn.ReplicateTensorToMesh(self.mesh)
@@ -54,8 +62,11 @@ class WeightLoader:
 
 
 def compute_config(
-    fidelity=ttnn.MathFidelity.HiFi2, fp32_acc=True, packer_l1_acc=True, approx=False
-):
+    fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2,
+    fp32_acc: bool = True,
+    packer_l1_acc: bool = True,
+    approx: bool = False,
+) -> ttnn.WormholeComputeKernelConfig:
     return ttnn.WormholeComputeKernelConfig(
         math_fidelity=fidelity,
         math_approx_mode=approx,
@@ -72,7 +83,9 @@ HIFI2 = compute_config(ttnn.MathFidelity.HiFi2)
 LOFI = compute_config(ttnn.MathFidelity.LoFi)
 
 
-def matmul_config(a: ttnn.Tensor, w: ttnn.Tensor):
+def matmul_config(
+    a: ttnn.Tensor, w: ttnn.Tensor
+) -> ttnn.MatmulMultiCoreReuseMultiCastProgramConfig:
     """Program of a @ w that does not depend on the number of rows, so that a token gives the same bits
     in every prefill pass."""
     rows, k, n = a.shape[2] // TILE, a.shape[3] // TILE, w.shape[3] // TILE
@@ -97,7 +110,9 @@ def norm_weight(w: torch.Tensor) -> torch.Tensor:
     return w.float().reshape(1, 1, -1, TILE)
 
 
-def all_reduce(place, x: ttnn.Tensor, memory_config=DRAM) -> ttnn.Tensor:
+def all_reduce(
+    place: Placement, x: ttnn.Tensor, memory_config: ttnn.MemoryConfig = DRAM
+) -> ttnn.Tensor:
     """Sum of `x` over both chips; `x` is freed."""
     out = pair_reduce(place, x, memory_config)
     x.deallocate(True)

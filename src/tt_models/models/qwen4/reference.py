@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 
 import torch
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
@@ -24,7 +24,8 @@ class _Rows(torch.nn.Module):
         self.table = table
         self.register_buffer("weight", torch.empty(0), persistent=False)
 
-    def forward(self, ids):
+    @override
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
         return self.table.gather(ids)
 
 

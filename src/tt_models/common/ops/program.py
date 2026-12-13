@@ -1,9 +1,20 @@
 """Small helpers to assemble `ttnn.generic_op` programs."""
 
+from __future__ import annotations
+
 import functools
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 import ttnn
+
+type RuntimeArgs = Mapping[ttnn.CoreCoord, Sequence[int]]
+type KernelConfig = (
+    ttnn.ReaderConfigDescriptor
+    | ttnn.WriterConfigDescriptor
+    | ttnn.DataMovementConfigDescriptor
+    | ttnn.ComputeConfigDescriptor
+)
 
 KERNELS = Path(__file__).resolve().parent / "kernels"
 TILE_BYTES = {
@@ -20,24 +31,29 @@ def source(directory: Path, name: str) -> str:
     return str(directory / name)
 
 
-def core_set(cores) -> ttnn.CoreRangeSet:
+def core_set(cores: Iterable[ttnn.CoreCoord]) -> ttnn.CoreRangeSet:
     return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
 
-def grid_cores(device, n: int | None = None) -> list:
+def grid_cores(device: ttnn.MeshDevice, n: int | None = None) -> list[ttnn.CoreCoord]:
     """The first `n` worker cores in row-major order (all of them by default)."""
     g = device.compute_with_storage_grid_size()
     cores = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
     return cores[:n]
 
 
-def tile_bytes(fmt, rows: int = 32) -> int:
+def tile_bytes(fmt: ttnn.DataType, rows: int = 32) -> int:
     return TILE_BYTES[fmt] if rows == 32 else TILE_BYTES[fmt] * rows // 32
 
 
 def cb(
-    index: int, pages: int, fmt, cores, page_size: int | None = None, rows: int = 32
-):
+    index: int,
+    pages: int,
+    fmt: ttnn.DataType,
+    cores: ttnn.CoreRangeSet,
+    page_size: int | None = None,
+    rows: int = 32,
+) -> ttnn.CBDescriptor:
     """A circular buffer of `pages` tiles of `rows` rows (or pages of `page_size` bytes)."""
     page = page_size or tile_bytes(fmt, rows)
     descriptor = ttnn.CBFormatDescriptor(
@@ -51,11 +67,11 @@ def cb(
 
 
 def row_tiles(
-    device,
+    device: ttnn.MeshDevice,
     cols: int,
     rows: int,
-    dtype=ttnn.bfloat16,
-    memory_config=ttnn.L1_MEMORY_CONFIG,
+    dtype: ttnn.DataType = ttnn.bfloat16,
+    memory_config: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
 ) -> ttnn.Tensor:
     """A decode tensor of `rows` tokens: one page per column tile, holding a [rows, 32] tile.
 
@@ -71,7 +87,7 @@ def row_tiles(
     )
 
 
-def on_hub(x: ttnn.Tensor) -> list:
+def on_hub(x: ttnn.Tensor) -> list[tuple[str, str]]:
     """Kernel defines for an input that may be a `Placement.row_tiles` tensor."""
     return [("X_ON_HUB", "1")] if x.memory_config().is_sharded() else []
 
@@ -81,7 +97,16 @@ def tile_rows(x: ttnn.Tensor) -> int:
     return 32 if x.layout == ttnn.TILE_LAYOUT else x.shape[3] // 32
 
 
-def kernel(name: str, cores, config, ct=(), rt=None, defines=(), *, directory=KERNELS):
+def kernel(
+    name: str,
+    cores: ttnn.CoreRangeSet,
+    config: KernelConfig,
+    ct: Sequence[int] = (),
+    rt: RuntimeArgs | None = None,
+    defines: Sequence[tuple[str, str]] = (),
+    *,
+    directory: Path = KERNELS,
+) -> ttnn.KernelDescriptor:
     """`rt`: {CoreCoord: [args]} or None."""
     args = ttnn.RuntimeArgs()
     for core, values in (rt or {}).items():
@@ -96,7 +121,13 @@ def kernel(name: str, cores, config, ct=(), rt=None, defines=(), *, directory=KE
     )
 
 
-def compute_config(fidelity, fp32=True, full_sync=False, approx=False, fp32_cbs=()):
+def compute_config(
+    fidelity: ttnn.MathFidelity,
+    fp32: bool = True,
+    full_sync: bool = False,
+    approx: bool = False,
+    fp32_cbs: Sequence[int] = (),
+) -> ttnn.ComputeConfigDescriptor:
     """`fp32_cbs`: buffers whose tiles are unpacked straight into dest with all 32 bits.
 
     With `fp32`, use at most HiFi3 (see common.HIFI3).
@@ -115,14 +146,14 @@ def compute_config(fidelity, fp32=True, full_sync=False, approx=False, fp32_cbs=
     return config
 
 
-def accessor_args(*tensors) -> list[int]:
-    out = []
+def accessor_args(*tensors: ttnn.Tensor) -> list[int]:
+    out: list[int] = []
     for t in tensors:
         out += ttnn.TensorAccessorArgs(t).get_compile_time_args()
     return out
 
 
-def reader_config(noc: int):
+def reader_config(noc: int) -> ttnn.DataMovementConfigDescriptor:
     """Data movement on NCRISC over the given NoC (the writer then uses the other one)."""
     return ttnn.DataMovementConfigDescriptor(
         processor=ttnn.DataMovementProcessor.RISCV_1,
@@ -130,7 +161,7 @@ def reader_config(noc: int):
     )
 
 
-def writer_config(noc: int):
+def writer_config(noc: int) -> ttnn.DataMovementConfigDescriptor:
     """Data movement on BRISC over the given NoC."""
     return ttnn.DataMovementConfigDescriptor(
         processor=ttnn.DataMovementProcessor.RISCV_0,

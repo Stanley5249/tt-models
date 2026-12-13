@@ -8,6 +8,7 @@ argmax of the full logits, ties included.
 """
 
 from pathlib import Path
+from typing import override
 
 import pytest
 import torch
@@ -43,7 +44,12 @@ def mesh():
         yield m
 
 
-def model(mesh: ttnn.MeshDevice, max_batch: int, ckpt=None, cache="fake"):
+def model(
+    mesh: ttnn.MeshDevice,
+    max_batch: int,
+    ckpt: FakeCheckpoint | None = None,
+    cache: str = "fake",
+) -> Gemma4TT:
     return Gemma4TT(
         mesh,
         ckpt or FakeCheckpoint(TYPES),
@@ -72,6 +78,7 @@ class TiedHead(FakeCheckpoint):
             half + 288: (half + 32,),
         }
 
+    @override
     def get(self, name: str) -> torch.Tensor:
         w = super().get(name)
         if name == "embed_tokens.weight":
@@ -100,7 +107,7 @@ def test_greedy_head_ties(mesh: ttnn.MeshDevice):
     )
     rm, rep = ttnn.ROW_MAJOR_LAYOUT, ttnn.ReplicateTensorToMesh(mesh)
 
-    def state(t, dtype):
+    def state(t: torch.Tensor, dtype: ttnn.DataType) -> ttnn.Tensor:
         return ttnn.from_torch(t, dtype=dtype, layout=rm, device=mesh, mesh_mapper=rep)
 
     m.place.split_grid(True)
@@ -266,7 +273,7 @@ def test_traced_steps_and_row_isolation(mesh: ttnn.MeshDevice, batch: int):
     m.prefill_many([(seqs[r, :128], 0, tables[:, r]) for r in range(2 * batch)])
     decoder = m.decoder(batch)
 
-    def run(rows, kind):
+    def run(rows: list[int], kind: str):
         decoder.load(seqs[rows, 128], torch.full((batch,), 128), tables[:, rows])
         if kind == SAMPLE:
             decoder.load_sampling(

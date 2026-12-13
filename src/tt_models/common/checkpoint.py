@@ -4,6 +4,7 @@ import json
 import math
 import struct
 from pathlib import Path
+from typing import TypedDict
 
 import torch
 
@@ -15,13 +16,19 @@ _DTYPES = {
 }
 
 
+class _TensorInfo(TypedDict):
+    data_offsets: list[int]
+    dtype: str
+    shape: list[int]
+
+
 class TensorIndex:
     def __init__(self, root: Path):
         self.root = root
         self.weight_map: dict[str, str] = json.loads(
             (root / "model.safetensors.index.json").read_bytes()
         )["weight_map"]
-        self._headers: dict[Path, tuple[int, dict]] = {}
+        self._headers: dict[Path, tuple[int, dict[str, _TensorInfo]]] = {}
 
     def region(self, name: str) -> tuple[Path, int, int, torch.dtype, list[int]]:
         """Shard, absolute byte offset, byte count, dtype and shape of one tensor."""

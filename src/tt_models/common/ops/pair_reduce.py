@@ -14,6 +14,10 @@ the same signal, so no data lands before the receiving buffers belong to this
 program.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import ttnn
 
 from tt_models.common.ops.program import (
@@ -24,13 +28,21 @@ from tt_models.common.ops.program import (
     kernel,
 )
 
+if TYPE_CHECKING:
+    from tt_models.common.ops.placement import Fabric, Placement
+
 ADDERS = 8
 PACKET_TILES = 2  # bf16 tiles that fit one fabric packet
 MAX_PAGES = 64  # per adder and program; larger tensors take several programs
 
 
-def pair_reduce(place, x, memory_config=ttnn.L1_MEMORY_CONFIG):
+def pair_reduce(
+    place: Placement,
+    x: ttnn.Tensor,
+    memory_config: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
+) -> ttnn.Tensor:
     """x [1, 1, T, N] bf16 TILE interleaved, its tile count a multiple of 8 -> sum over both chips."""
+    fabric = place.require_fabric()
     out = ttnn.allocate_tensor_on_device(
         x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, place.mesh, memory_config
     )
@@ -42,20 +54,28 @@ def pair_reduce(place, x, memory_config=ttnn.L1_MEMORY_CONFIG):
         for chip in range(2):
             at = ttnn.MeshCoordinate(0, chip)
             program[ttnn.MeshCoordinateRange(at, at)] = _program(
-                place, x, out, chip, first, count
+                place, fabric, x, out, chip, first, count
             )
         ttnn.generic_op([x, out], program)
     return out
 
 
-def _program(place, x, out, chip, first, pages):
+def _program(
+    place: Placement,
+    fabric: Fabric,
+    x: ttnn.Tensor,
+    out: ttnn.Tensor,
+    chip: int,
+    first: int,
+    pages: int,
+) -> ttnn.ProgramDescriptor:
     n = pages // ADDERS  # pages per adder
     sender = ttnn.CoreCoord(0, 0)
     adders = [
         ttnn.CoreCoord(i % place.grid.x, 1 + i // place.grid.x) for i in range(ADDERS)
     ]
-    ready = ttnn.get_global_semaphore_address(place.ready)
-    count = ttnn.get_global_semaphore_address(place.count)
+    ready = ttnn.get_global_semaphore_address(fabric.ready)
+    count = ttnn.get_global_semaphore_address(fabric.count)
     send_set, add_set = core_set([sender]), core_set(adders)
     both = core_set([sender] + adders)
     bf16 = ttnn.bfloat16
@@ -69,14 +89,7 @@ def _program(place, x, out, chip, first, pages):
     program = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=cbs)
     peer = place.noc(sender)
     coords = [v for a in adders for v in (place.noc(a).x, place.noc(a).y)]
-    link = ttnn.setup_fabric_connection(
-        mesh_device=place.mesh,
-        src_fabric_node_id=place.nodes[chip],
-        dst_fabric_node_id=place.nodes[1 - chip],
-        link_idx=0,  # the second link carries the dispatch traffic of the remote chip
-        program_descriptor=program,
-        worker_core=sender,
-    )
+    link = fabric.connect(program, chip, sender)
     packets = -(-n // PACKET_TILES)
     common = [n, PACKET_TILES, packets, ADDERS]
     program.kernels = [

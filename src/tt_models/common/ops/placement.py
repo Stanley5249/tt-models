@@ -4,9 +4,14 @@ Weights are stored as tile-row shards dealt round-robin over the DRAM banks.
 `per_bank` worker cores sit next to each bank and stream its shards.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import ttnn
 
 from tt_models.common.ops.program import (
+    RuntimeArgs,
     core_set,
     grid_cores,
     kernel,
@@ -16,12 +21,19 @@ from tt_models.common.ops.program import (
 )
 from tt_models.common.ops.routes import choose_streams
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
 TILE = 32
 HUB_ROWS = 4
 PREFETCH_COLS = 2
 
 
-def physical_coords(mesh) -> list[dict]:
+type Coord = tuple[int, int]
+type Workers = list[tuple[int, int, ttnn.CoreCoord]]
+
+
+def physical_coords(mesh: ttnn.MeshDevice) -> list[dict[Coord, Coord]]:
     """Per chip, {(logical x, y): physical NoC 0 (x, y)} of the worker cores.
 
     Chips have different rows harvested, so a logical row is at a different physical row on each of them.
@@ -56,13 +68,38 @@ def physical_coords(mesh) -> list[dict]:
     ]
 
 
+class Fabric:
+    """Keep both gateway semaphores alive across programs so early signals survive."""
+
+    def __init__(self, mesh: ttnn.MeshDevice, cores: ttnn.CoreRangeSet):
+        self.mesh = mesh
+        self.ready = ttnn.create_global_semaphore(mesh, cores, 0)
+        self.count = ttnn.create_global_semaphore(mesh, cores, 0)
+        self._nodes = [
+            mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, c)) for c in range(2)
+        ]
+
+    def connect(
+        self, program: ttnn.ProgramDescriptor, chip: int, core: ttnn.CoreCoord
+    ) -> list[int]:
+        # The second Ethernet link carries the remote chip's dispatch traffic.
+        return ttnn.setup_fabric_connection(
+            mesh_device=self.mesh,
+            src_fabric_node_id=self._nodes[chip],
+            dst_fabric_node_id=self._nodes[1 - chip],
+            link_idx=0,
+            program_descriptor=program,
+            worker_core=core,
+        )
+
+
 class Placement:
     """Workers and hub of every chip of a mesh.
 
     Worker q = w * banks + bank, so a shard index s with s % stride == q is in bank q % banks.
     """
 
-    def __init__(self, mesh, per_bank: int = 2):
+    def __init__(self, mesh: ttnn.MeshDevice, per_bank: int = 2):
         self.mesh = mesh
         g = mesh.compute_with_storage_grid_size()
         # The last columns belong to the prefetcher.
@@ -96,7 +133,8 @@ class Placement:
             for s in self.streams
         ]
         # The other decode cores: a gateway to the other chip, and idle ones.
-        self.gateways, self.idle = [], []
+        self.gateways: list[ttnn.CoreCoord] = []
+        self.idle: list[list[ttnn.CoreCoord]] = []
         for chip, _ in self.chips:
             used = {(c.x, c.y) for _, _, c in chip}
             gate, *idle = [ttnn.CoreCoord(*c) for c in workers if c not in used]
@@ -111,16 +149,16 @@ class Placement:
         self.manager = mesh.create_sub_device_manager(
             [ttnn.SubDevice([self.everywhere]), ttnn.SubDevice([self.spare])], 0
         )
-        # Exchange between the chips (ops/exchange.py): "the other gateway is ready" and "packets
-        # received". They outlive every program, so a signal cannot get lost before its program starts.
-        if mesh.get_num_devices() == 2:
-            self.ready = ttnn.create_global_semaphore(mesh, self.everywhere, 0)
-            self.count = ttnn.create_global_semaphore(mesh, self.everywhere, 0)
-            self.nodes = [
-                mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, c)) for c in range(2)
-            ]
+        self._fabric = (
+            Fabric(mesh, self.everywhere) if mesh.get_num_devices() == 2 else None
+        )
 
-    def _columns(self, x0: int, x1: int):
+    def require_fabric(self) -> Fabric:
+        if self._fabric is None:
+            raise ValueError("This operation requires exactly two chips")
+        return self._fabric
+
+    def _columns(self, x0: int, x1: int) -> ttnn.CoreRangeSet:
         return ttnn.CoreRangeSet(
             [
                 ttnn.CoreRange(
@@ -129,7 +167,7 @@ class Placement:
             ]
         )
 
-    def split_grid(self, split: bool):
+    def split_grid(self, split: bool) -> None:
         """Whether programs of the decode and of the spare columns may run at the same time.
         While the grid is split, no program may use cores of both."""
         if split == self.is_split:
@@ -142,10 +180,10 @@ class Placement:
             self.mesh.clear_loaded_sub_device_manager()
         self.is_split = split
 
-    def noc(self, core):
+    def noc(self, core: ttnn.CoreCoord) -> ttnn.CoreCoord:
         return self.mesh.worker_core_from_logical_core(core)
 
-    def cores(self, n: int) -> list:
+    def cores(self, n: int) -> list[ttnn.CoreCoord]:
         """The first `n` decode cores in row-major order."""
         grid = self.grid
         return [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
@@ -157,11 +195,19 @@ class Placement:
         return [far.x, far.y, near.x, near.y, self.grid.x * self.grid.y - 1]
 
     def stream_kernels(
-        self, workers, reader, writer, reader_ct, writer_ct, rt_r, rt_w, defines=()
-    ):
+        self,
+        workers: Workers,
+        reader: str,
+        writer: str,
+        reader_ct: Sequence[int],
+        writer_ct: Sequence[int],
+        rt_r: RuntimeArgs,
+        rt_w: RuntimeArgs,
+        defines: Sequence[tuple[str, str]] = (),
+    ) -> list[ttnn.KernelDescriptor]:
         """Reader and writer kernels of the workers: worker w of a bank reads weights over NoC w % 2
         and does everything else over the other NoC."""
-        out = []
+        out: list[ttnn.KernelDescriptor] = []
         for noc in (0, 1):
             cores = [c for _, w, c in workers if w % 2 == noc]
             if cores:
@@ -186,7 +232,7 @@ class Placement:
                 ]
         return out
 
-    def row_tiles(self, cols: int, rows: int):
+    def row_tiles(self, cols: int, rows: int) -> ttnn.Tensor:
         """Like `program.row_tiles`, but all in the L1 of the hub, so that the program that takes the
         tensor as its input multicasts it at once. High tensors, which would be too large, are spread
         over the grid."""
@@ -200,7 +246,11 @@ class Placement:
             )
         return row_tiles(self.mesh, cols, rows, memory_config=memory)
 
-    def run(self, io, build):
+    def run(
+        self,
+        io: list[ttnn.Tensor],
+        build: Callable[[int, Workers, ttnn.CoreCoord], ttnn.ProgramDescriptor],
+    ):
         """Run `build(chip, workers, hub)` -> ProgramDescriptor on every chip."""
         program = ttnn.MeshProgramDescriptor()
         for i, (workers, hub) in enumerate(self.chips):
