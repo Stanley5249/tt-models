@@ -6,7 +6,9 @@ Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main
 
 Every device check needs the N300 to itself. `py` stands for `pixi run python`.
 
-Let `scripts/suite.py` stop its own server. For manual runs, follow [Stopping the server](docs/serving.md#stopping-the-server). Reset only an idle card and record each reset in `logs/card-resets.log`.
+Let `scripts/suite.py` stop its own server. For manual runs, follow [Stopping the server](docs/serving.md#stopping-the-server). Use `mktemp -d` for the session's manual server logs and debugging notes.
+
+Reset only an idle card. Record the reason, action and outcome in the session notes. Document recurring failures in the [experiment record](docs/experiments/README.md).
 
 | Change | Check | Time |
 | --- | --- | --- |

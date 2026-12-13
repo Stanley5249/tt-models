@@ -57,11 +57,11 @@ tt-metal = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0
 LD_LIBRARY_PATH = "$CONDA_PREFIX/lib"
 # tt-metal's fabric, inspector, and watcher logs; without it they land in
 # generated/ under the working directory.
-TT_METAL_LOGS_PATH = "$PIXI_PROJECT_ROOT/logs/tt-metal"
+TT_METAL_LOGS_PATH = "${TT_METAL_LOGS_PATH:-$PIXI_PROJECT_ROOT/artifacts/logs}"
 # The wheel's kernels, firmware, and Tracy tools; tt-scope reads these.
 TT_METAL_RUNTIME_ROOT = "$CONDA_PREFIX/lib/python3.12/site-packages/ttnn/"
 TT_METAL_HOME = "$CONDA_PREFIX/lib/python3.12/site-packages/ttnn"
-TT_METAL_PROFILER_DIR = "$PIXI_PROJECT_ROOT/artifacts/profiler"
+TT_METAL_PROFILER_DIR = "${TT_METAL_PROFILER_DIR:-$PIXI_PROJECT_ROOT/artifacts/profiler}"
 
 [tool.pixi.pypi-dependencies]
 # This repository's package (src/tt_models), editable.
