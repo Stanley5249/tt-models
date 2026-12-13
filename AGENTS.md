@@ -27,7 +27,7 @@ Follow the [backend configuration rules](https://github.com/Stanley5249/vllm-ten
 
 ## Documentation
 
-- Review changed prose with `unslop` when available. Follow existing examples for layout.
+- Follow existing examples for layout.
 - Keep model constraints and the decisions behind them in the [Gemma 4](docs/serving.md#architecture) and [Qwen4](docs/qwen4.md#architecture) guides. Use reports to explain how an optimization worked and link to the experiments behind it.
 - Keep advice while it affects a choice. When guidance changes, preserve the evidence in the dated record. Quote only measurements that help readers choose.
 - Keep project instructions self-contained. Put verified TT terms and reusable techniques in the Tenstorrent skill with sources and conditions.
