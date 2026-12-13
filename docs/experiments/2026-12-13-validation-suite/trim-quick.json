@@ -1,0 +1,57 @@
+{
+ "tier": "quick",
+ "commit": "d93c41674aeb1bfb79d5c4d31a1fe41a7640271c",
+ "dirty": true,
+ "steps": {
+  "kl-short": {
+   "exit": 0,
+   "seconds": 26.5
+  },
+  "serve": {
+   "exit": 0,
+   "seconds": 29.0
+  },
+  "serve_check": {
+   "exit": 0,
+   "seconds": 38.1
+  },
+  "replay-fix-bug-1": {
+   "exit": 0,
+   "seconds": 49.0
+  },
+  "stop": {
+   "exit": 0,
+   "seconds": 2.0
+  }
+ },
+ "serve_args": [],
+ "pythonpath": "/home/st418/repo/vllm-tenstorrent/src",
+ "model": "qwen4",
+ "kl": {
+  "short": {
+   "4": {
+    "positions": 337,
+    "kl": 0.06482036249439765,
+    "kl_p99": 0.6143762101919037,
+    "top1": 0.8902077078819275
+   }
+  }
+ },
+ "serve_check": "PASS",
+ "replay": {
+  "fix-bug": [
+   {
+    "overall_tok_s": 83.43,
+    "decode_tok_s": 109.82,
+    "ttft_s": 11.98,
+    "kept": 21
+   }
+  ]
+ },
+ "seconds": 145,
+ "failed": [],
+ "same_logits": {
+  "short": 0.0
+ },
+ "worse": []
+}
