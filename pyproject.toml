@@ -109,12 +109,13 @@ project-includes = ["src", "scripts", "tests"]
 # attributes; treat it as untyped rather than report every op.
 replace-imports-with-any = ["ttnn", "ttnn.*"]
 # Resolve local helpers the same way scripts and pytest do.
-search-path = ["src", "scripts/accuracy", "scripts/serve", "tests"]
+search-path = ["src", "scripts", "scripts/accuracy", "scripts/serve", "tests"]
 
 [tool.pytest.ini_options]
 addopts = "-m 'not device'"
 markers = ["device: needs the N300 (run with `pytest -m device`)"]
 testpaths = ["tests"]
+pythonpath = ["scripts"]
 
 [tool.ruff.lint]
 select = ["ALL"]
