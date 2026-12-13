@@ -8,17 +8,10 @@ import pytest
 import torch
 import ttnn
 
-from tt_models.common.mesh import open_n300
 from tt_models.common.ops.placement import Placement
 from tt_models.models.qwen4.ops import qsa
 
 pytestmark = pytest.mark.device
-
-
-@pytest.fixture
-def mesh():
-    with open_n300() as m:
-        yield m
 
 
 def put(mesh, t, dtype, layout=ttnn.TILE_LAYOUT):

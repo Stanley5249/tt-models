@@ -9,7 +9,6 @@ import pytest
 import torch
 import ttnn
 
-from tt_models.common.mesh import open_n300
 from tt_models.common.ops.heads import heads_memory_config
 from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.program import grid_cores
@@ -18,12 +17,6 @@ from tt_models.models.qwen4.ops.kv_cache import fill_kv, shift_rows, write_kv
 pytestmark = pytest.mark.device
 
 BLOCKS, WIDTH, DIM = 12, 8, 256
-
-
-@pytest.fixture
-def mesh():
-    with open_n300() as m:
-        yield m
 
 
 def put(mesh, t, dtype, layout=ttnn.TILE_LAYOUT, memory=ttnn.DRAM_MEMORY_CONFIG):
