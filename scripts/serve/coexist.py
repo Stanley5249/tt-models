@@ -14,7 +14,13 @@ import json
 import time
 
 import httpx
-from capability import haystack
+from quality import novel_text, tokenizer
+
+
+def haystack(tokens: int) -> str:
+    """The first `tokens` tokens of the quality benchmark's novels."""
+    tok = tokenizer()
+    return tok.decode(tok.encode(novel_text()[: tokens * 6]).ids[:tokens])
 
 
 async def stream(client, url, prompt, n, marks):
