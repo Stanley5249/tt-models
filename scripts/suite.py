@@ -346,14 +346,18 @@ def same_logits(out: Path, base: Path, results: dict, base_results: dict) -> dic
         other = base / path.name
         if not other.exists():
             continue
+        text = path.stem.removeprefix("logits-")
+        # qwen4_kl.py saves the logits of the first width it runs
+        mine = list(results.get("kl", {}).get(text, {}))[:1]
+        theirs = list(base_results.get("kl", {}).get(text, {}))[:1]
+        if mine != theirs:
+            continue
         a, b = torch.load(other), torch.load(path)
         if any(not torch.equal(x["ids"], y["ids"]) for x, y in zip(a, b, strict=True)):
             continue
         p = torch.cat([x["logits"] for x in a]).double().log_softmax(-1)
         q = torch.cat([y["logits"] for y in b]).double().log_softmax(-1)
-        found[path.stem.removeprefix("logits-")] = (
-            (p.exp() * (p - q)).sum(-1).max().item()
-        )
+        found[text] = (p.exp() * (p - q)).sum(-1).max().item()
     return found
 
 
@@ -438,7 +442,7 @@ def main() -> None:
             suite.gemma_decode()
     elif not args.no_kl:
         suite.kl(
-            {"short": ["1", "2", "4", "8"], "long": ["4"]} if full else {"short": ["4"]}
+            {"short": ["4", "1", "2", "8"], "long": ["4"]} if full else {"short": ["4"]}
         )
     if args.tier != "kl":
         serve(suite, args, full=full)
