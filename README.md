@@ -1,52 +1,61 @@
 # tt-models
 
-TTNN model implementations served through vLLM on Tenstorrent hardware. Gemma 4 support covers 26B-A4B (Google's original BF16 checkpoint, packed to BFP4 and BFP8 on load) on a Wormhole N300, tensor-parallel over its two chips, with custom generic-op kernels where ttnn ops leave DRAM bandwidth unused.
+Serve language models on a Wormhole N300 with TTNN and [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent).
 
-[Serve Qwen4-35B-A3B on the N300d](docs/qwen4.md).
+| Model           | Guide                                             |
+| --------------- | ------------------------------------------------- |
+| Gemma 4 26B-A4B | [Serving and accuracy](docs/serving.md)           |
+| Qwen4-35B-A3B   | [Serving and speculative decoding](docs/qwen4.md) |
 
-## Setup
+## Prerequisites
 
-Use Linux x86-64 with glibc 2.34 or newer, a Wormhole N300 with the Tenstorrent kernel driver and tt-smi, and [Pixi](https://pixi.sh). Run `pixi global install just bun tombi` for the development commands. The project environment supplies Ruff and Pyrefly.
+- x86-64 Linux with glibc 2.34 or newer
+- [Pixi](https://pixi.prefix.dev/latest/installation/)
+- For serving, a Wormhole N300 (tested on N300d), the Tenstorrent driver, tt-smi and 1 GiB hugepages
 
-The [Pixi workspace](pyproject.toml) installs this package in editable mode with Python 3.12. The Tracy-enabled TTNN wheel and its native dependencies come from the same [tt-metal release](https://github.com/Stanley5249/tt-metal/releases/tag/v0.83.0-conda.2). The workspace also pins vLLM with its Rust frontend, CPU PyTorch and [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent). To move a pin, change it, run `pixi lock`, and run the checks in [docs/serving.md](docs/serving.md#checking-a-change). `just --list` shows every recurring command; machine-specific settings go in a git-ignored `.env` (see `.env.example`).
+## Quick start
 
-    pixi install
-    pixi run hf download google/gemma-4-26B-A4B-it
-    pixi run hf download google/gemma-4-26B-A4B-it-qat-q4_0-unquantized
+```sh
+pixi global install just
+pixi install
+```
 
-The Gemma 4 code reads checkpoints from the Hugging Face cache and never downloads them. The server loads the original checkpoint ([checkpoint comparison](docs/experiments/2026-12-05-gemma4-weight-sources.md)). The accuracy scripts take their input text and default reference from the QAT checkpoint, and the device tests use random weights but still read its `config.json`. Then start the server, which listens on 127.0.0.1:8000:
+Choose one model. If Hugging Face denies access, request access on the model page and run `pixi run hf auth login`.
 
-    just serve-gemma4          # Gemma 4 26B-A4B as model "gemma4"
+**Gemma 4**
 
-The first Gemma start converts the checkpoint into a ttnn weight cache under `cache/` and builds the prefill programs, which takes a while; later starts load the cache.
+```sh
+pixi run hf download google/gemma-4-26B-A4B-it
+just serve-gemma4
+```
 
-## Layout
+**Qwen4**
 
-| Path | What |
-| --- | --- |
-| `src/tt_models/common/` | Shared mesh, checkpoint indexing, weight loading and compute settings |
-| `src/tt_models/common/ops/` | Shared programs for weight streams, chip exchange, prefetch, heads and sampling, with kernels in `ops/kernels/` |
-| `src/tt_models/models/gemma4/` | Gemma 4 model, attention, MoE, KV cache, serving interface and HF reference |
-| `src/tt_models/models/qwen4/` | Qwen4 model, sparse attention, recurrent state, speculative decoding, serving interface and HF reference |
-| `scripts/suite.py` | One command that validates a change on the N300 against a baseline run |
-| `scripts/serve/` | Checks, quality and Pi replays against a running server |
-| `scripts/accuracy/` | Teacher-forced KL against reference logits and greedy checks |
-| `scripts/bench/` | Standalone Gemma 4 decode and prefill timing |
-| `scripts/profile/` | Tracy workloads and trace breakdowns |
-| `tests/` | pytest: host tests by default, `-m device` for the N300 |
-| `docs/serving.md`, `docs/qwen4.md` | How each backend works, what it supports, how to check a change |
-| `docs/experiments/` | One dated record per decision, with its data |
+Use the same revision as the [server recipe](justfile).
 
-A new model goes in `src/tt_models/models/<name>/`, with a class that implements vllm-tenstorrent's `Model` interface, registered for its Hugging Face architecture under `[project.entry-points."vllm_tenstorrent.models"]` in `pyproject.toml`. Code that two models share moves to `common/`.
+```sh
+pixi run hf download Qwen/Qwen4-35B-A3B --revision e45bb9529f2e6c3f4c2c91984926a3e1619f296d
+just serve-qwen4
+```
 
-## Working on it
+The first run packs weights into `cache/`. Once the server starts, check the OpenAI-compatible API from another terminal.
 
-    just ci                                   # format, lint, types and host tests, 10 s
-    pixi run python scripts/suite.py quick artifacts/suite/<label> --baseline artifacts/suite/<base>
+```sh
+curl -fsS http://127.0.0.1:8000/v1/models
+```
 
-The suite takes about 2.5 minutes for Qwen4 and needs the N300 to itself. It checks the device KL and logits, the request lifecycle and one Pi replay against a baseline run, and `full` adds quality, all replays and long context in about 26 minutes. [AGENTS.md](AGENTS.md) lists which check fits which change.
+Look for `gemma4` or `qwen4`. Use that name in requests to `/v1/chat/completions`. To change the server address, set `HOST` or `PORT` in `.env` as shown in [.env.example](.env.example).
 
-Start with the [documentation index](docs/README.md). Keep raw runs in `artifacts/`. Summarize decisions in [experiment records](docs/experiments/README.md) and link to them from guides.
+## Development
+
+Run the host checks without a card.
+
+```sh
+pixi global install bun tombi
+just ci
+```
+
+See the [developer guide](docs/README.md#development) for device checks, model registration and dependency updates.
 
 ## License
 

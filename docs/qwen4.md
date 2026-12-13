@@ -1,6 +1,6 @@
 # Serving Qwen4-35B-A3B on an N300d
 
-Run `pixi install --locked`. Download the original BF16 checkpoint, then start the server, which listens on 127.0.0.1:8000:
+Run `pixi install`. Download the original BF16 checkpoint, then start the server, which listens on 127.0.0.1:8000:
 
     pixi run hf download Qwen/Qwen4-35B-A3B --revision e45bb9529f2e6c3f4c2c91984926a3e1619f296d
     just serve-qwen4      # 4 requests at once, each with a context of up to 160K

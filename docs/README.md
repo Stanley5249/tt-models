@@ -7,3 +7,11 @@
 - [Optimization reports](reports/README.md) explain how profiling led to changes and link to the supporting evidence.
 - [Experiment records](experiments/README.md) explain how to find and record measurements.
 - [Glossary](glossary.md) explains how a request runs and what the reported times measure.
+
+## Development
+
+Reserve the N300 before running device checks. Follow the [Gemma 4 checks](serving.md#checking-a-change) or the [Qwen4 baseline comparison](qwen4.md). Keep raw runs in `artifacts/` and link to experiment records from the model guides.
+
+Register each new model under its Hugging Face architecture in `vllm_tenstorrent.models` in [pyproject.toml](../pyproject.toml). Keep model code in `src/tt_models/models/<name>/` and move code shared by two models to `src/tt_models/common/`.
+
+When updating TTNN, take the wheel and the `tt-metal` Conda package from the same [release](https://github.com/Stanley5249/tt-metal/releases). Run `pixi lock` after changing the pins.

@@ -1,5 +1,7 @@
 # Serving Gemma 4 26B-A4B on an N300
 
+The server reads the [original BF16 checkpoint](experiments/2026-12-05-gemma4-weight-sources.md) from the local Hugging Face cache. [Download it before starting](../README.md#quick-start).
+
 The [Gemma 4 integration](experiments/2026-11-29-gemma4-integration.md) runs on [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent). The serving recipe uses vLLM's Python frontend by default. Set `VLLM_USE_RUST_FRONTEND=1` to use Rust. See the [frontend comparison](experiments/2026-12-05-gemma4-serving-frontend.md) and the [backend comparison](experiments/2026-12-05-vllm-tenstorrent-backend.md) for measurements.
 
     just serve-gemma4                                # 127.0.0.1:8000, model "gemma4"
@@ -71,6 +73,12 @@ Experts are BFP4 at LoFi; attention, MLP, LM head and KV cache are BFP8; the dec
 | Multimodal, speculative decoding, data parallel | No (no MTP heads in this checkpoint) |
 
 ## Checking a change
+
+Gemma 4 accuracy scripts use the QAT checkpoint for input text and the default reference. Device tests use random weights but still read its `config.json`.
+
+```sh
+pixi run hf download google/gemma-4-26B-A4B-it-qat-q4_0-unquantized
+```
 
 Run the suite from the repository root with no other job on the card. It runs the teacher-forced KL against the fp32 reference, standalone decode timing and tokens, then starts the server, runs the lifecycle checks and stops it, in about 2 minutes. Give it a baseline run of `main` to compare with ([validation record](experiments/2026-12-13-validation-suite.md)).
 
