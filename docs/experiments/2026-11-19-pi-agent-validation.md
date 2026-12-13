@@ -8,4 +8,4 @@
 
 **Decision.** Tool calling and reasoning work through vLLM's parsers, so they stay in `serve-gemma4`. The adapter limits listed fed the [serving investigation](2026-11-21-serving-investigation.md).
 
-**Data.** `2026-11-19-pi-agent-validation/report.zh-TW.md` (the original report, in Traditional Chinese). Its server logs were local and are not in the repository.
+**Data.** See the [English translation](2026-11-19-pi-agent-validation/report.md) or the [original report in Traditional Chinese](https://github.com/Stanley5249/tt-models/blob/05d1e5c7248bd1d469bbc477e406c34e7095b653/docs/experiments/2026-11-19-pi-agent-validation/report.zh-TW.md). The server logs were local and are not in the repository.
