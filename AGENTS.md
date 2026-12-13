@@ -1,10 +1,12 @@
 # tt-models
 
-Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/SKILL.md) for TTNN bring-up, kernel debugging, profiling and model validation.
+Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/SKILL.md) for N300d access and recovery, TTNN bring-up, kernel debugging, profiling and model validation.
 
 ## Checks
 
 Every device check needs the N300 to itself. `py` stands for `pixi run python`.
+
+Let `scripts/suite.py` stop its own server. For manual runs, follow [Stopping the server](docs/serving.md#stopping-the-server). Reset only an idle card and record each reset in `logs/card-resets.log`.
 
 | Change | Check | Time |
 | --- | --- | --- |
@@ -29,9 +31,3 @@ Follow vllm-tenstorrent's configuration rules in its `AGENTS.md`: vLLM settings 
 ## Privacy
 
 The repository is public. Commit authorship and the local paths in experiment logs are public on purpose. Never commit tokens, credentials or `.env`.
-
-## N300 access
-
-- Emulate BFP formats in torch for CPU-only checks. Even a host conversion with `ttnn.from_torch` can start the cluster on this setup.
-- Let `scripts/suite.py` stop its own server. For a [manual server](docs/serving.md#stopping-the-server), signal only the Python `vllm serve` process you started.
-- If the next device job fails at startup with "Timeout waiting for Ethernet core service remote IO request", check that the card is idle before resetting it with `tt-smi -r`. Log the reset in `logs/card-resets.log`.
