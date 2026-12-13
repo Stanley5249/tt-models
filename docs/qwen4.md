@@ -38,8 +38,6 @@ Use a fresh output directory for each run. The suite keeps the baseline logits. 
 
 A step runs 1, 2, 4 or 8 consecutive tokens of each of 1, 2, 4 or 8 requests (lanes) as rows: the other programs see one tile of rows, and the GDN program reads each lane's state. Each of the 40 layers mixes the four residual streams into the block input (`ops/hyper.py`), runs the Gated DeltaNet (`linear_attention.py`, `ops/gdn.py`) or attention block (`attention.py`), mixes again and runs the MoE block (`moe.py`). Layer 1 also adds the PLE block's n-gram features (`ple_block.py`), whose rows the host looks up (`ple.py`) while layer 0 runs. The streams stay replicated on both chips; the blocks split their heads and experts over the chips and exchange partial sums. The layers after the PLE layer run next to the shared weight prefetcher in `tt_models/common/ops/`. A step is three traces, and the host writes the next step's inputs while one runs.
 
-Short greedy requests can diverge between solo and batched runs, because steps of different widths round differently. Changing the width moves a token's logprob by up to 2.4 nats on the KL texts. Every solo-batched divergence measured so far picked a token at most 0.26 nats below the solo best, so the isolation check accepts a divergence at a token in the solo top 5 and less than 2 nats below the best ([record](experiments/2026-12-13-validation-suite.md)).
-
 The GDN cache keeps the recurrent state before the last step and what each of its tokens adds, so the next step commits the accepted rows first and a rejected draft costs nothing to undo.
 
 ### MTP
@@ -50,7 +48,7 @@ The MTP layer drafts the token after the next from the target's residual streams
 
 Each lane holds one request's GDN states and PLE history, 56 MB per chip. The attention caches are vLLM's paged KV blocks, so vLLM's prefix cache tells the model how many tokens of a request are already computed. Running requests keep lanes 0 to n - 1, because a step costs as much as its highest lane. A new request takes the lane whose sequence it continues, as the next turn of a conversation does. Otherwise the model restores the longest snapshot that the request starts with, or starts over.
 
-The model compares the scheduler’s committed prefix with the lane’s int32 token history before reusing state. A slot number alone cannot identify a request because vLLM can recycle it immediately. A normal verification step converts only the new tokens to a Python list.
+A KV hit alone cannot restore GDN state or PLE history. vLLM can recycle a slot immediately, so [check the entire committed prefix](../src/tt_models/models/qwen4/tenstorrent.py) before reusing a lane. Only the new tokens need conversion to a Python list.
 
 The prefix cache holds whole blocks of 64 tokens, so each lane also keeps its state at the last block boundary it crossed: in a device slot for the first `device_marks` lanes (1 by default) if the DRAM left after a minimal KV cache holds one, else in host memory, which stalls the device for about 20 ms per 64 tokens. The model also saves snapshots before the last token of the four latest prompts and at prompt positions 1024, 2048, 4096 and so on, so a conversation whose history changes, or that shares a system prompt with another, reuses most of it. Snapshots live in host memory (`host_snapshots` in `additional_config.tenstorrent`, 8 by default), so the KV cache gets the DRAM. A host snapshot costs about 1 ms to save, because it reads in command-queue order into reused buffers, and 9 ms to restore. `snapshots` adds device slots, 0 by default ([record](experiments/2026-12-09-qwen4-agent-serving-round-2.md)).
 
@@ -62,6 +60,14 @@ QSA keeps the top 2048 tokens of a context in groups of four. Up to 2051 tokens 
 
 Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weights are BFP8. The KV cache is BFP8 (`kv_dtype`, one type or K's and V's, such as "bfp8/bfp4"), the MTP layer's KV cache BFP4 (`draft_kv_dtype`), the QSA indexer keys BFP8 (`idx_dtype`), and the GDN states FP32. A token takes 6086 bytes of cache per chip, or 4822 with BFP4 values ([record](experiments/2026-12-11-qwen4-round-9.md)). The MTP draft head uses a BFP4 copy of the first 65,536 rows of the LM head.
 
+### Request isolation
+
+Short greedy requests can diverge between solo and batched runs, because steps of different widths round differently. Changing the width moves a token's logprob by up to 2.4 nats on the KL texts. Every solo-batched divergence measured so far picked a token at most 0.26 nats below the solo best, so the isolation check accepts a divergence at a token in the solo top 5 and less than 2 nats below the best ([record](experiments/2026-12-13-validation-suite.md)).
+
+### Prefill program reuse
+
+Pass the token offset at runtime. Using the offset as a program attribute compiled new kernels at each position. Their binaries stayed in DRAM for the life of the server. A [long retrieval test](experiments/2026-12-11-qwen4-round-9.md) ran out of memory after earlier requests had left those binaries in memory. Check reuse across different offsets on the same server.
+
 ## Limits
 
 - A decode step of one lane at 3K takes 25.0 ms: the target graph about 19 ms on the device, mostly chains of small programs and the experts' DRAM reads, and the drafts 4 ms ([bounds](experiments/2026-12-09-qwen4-decode-bounds.md), [round 5](experiments/2026-12-09-qwen4-round-5.md)).
@@ -72,8 +78,7 @@ Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weig
 - A prefill pass of up to 128 tokens costs about 195 ms, of which its layers outside attention take 130 ms on the device ([record](experiments/2026-12-10-qwen4-round-8.md)). An agent turn of up to 1024 new tokens runs one pass ([record](experiments/2026-12-09-qwen4-round-6.md)).
 - The KV cache holds about 167K tokens for all lanes together with four, 203K with one.
 - 256K tokens fit only with BFP4 values, which raise the KL of a 6K text from 0.036 to 0.041 and of a 64K text from 0.074 to 0.116. A 190K prompt takes about 160 s to prefill and a 256K one about 235 s ([record](experiments/2026-12-12-qwen4-round-11.md)). A decode step of one lane takes 25.9 ms at 4K and 30.2 ms at 190K ([record](experiments/2026-12-12-qwen4-round-10.md)).
-- Every program in ttnn's cache keeps its kernel binaries in DRAM until the server stops, so prefill ops must not take a pass's position as an attribute: a position-dependent op leaks DRAM with every new position ([record](experiments/2026-12-11-qwen4-round-9.md)).
 - Requests that need vLLM's sampler decode more slowly under MTP, about 107 tok/s for greedy with logprobs, because each step reads full logits.
 - The streamed `tool_choice: "required"` request returns the tool call as text: vLLM's streaming front end gives it no grammar and does not parse it.
 
-Measurements: [round 11](experiments/2026-12-12-qwen4-round-11.md), [round 10](experiments/2026-12-12-qwen4-round-10.md), [round 9](experiments/2026-12-11-qwen4-round-9.md), [round 8](experiments/2026-12-10-qwen4-round-8.md), [round 7](experiments/2026-12-10-qwen4-round-7.md), [round 6](experiments/2026-12-09-qwen4-round-6.md), [decode bounds](experiments/2026-12-09-qwen4-decode-bounds.md), [serving round 3](experiments/2026-12-09-qwen4-serving-round-3.md), [agent serving round 2](experiments/2026-12-09-qwen4-agent-serving-round-2.md), [agentic serving record](experiments/2026-12-09-qwen4-agentic-serving.md), [consolidation record](experiments/2026-12-08-qwen4-consolidation.md).
+Follow the [Qwen4 optimization rounds](experiments/README.md#qwen4-optimization-rounds) to trace how these limits changed.

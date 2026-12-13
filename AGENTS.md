@@ -27,8 +27,11 @@ Follow the [backend configuration rules](https://github.com/Stanley5249/vllm-ten
 
 ## Documentation
 
-- Review changed prose with `unslop` when available.
-- Use [docs/glossary.md](docs/glossary.md) for shared terminology. Define terms there and explain them briefly on first use when a report needs it.
+- Review changed prose with `unslop` when available. Follow existing examples for layout.
+- Keep model constraints and the decisions behind them in the [Gemma 4](docs/serving.md#architecture) and [Qwen4](docs/qwen4.md#architecture) guides. Use reports to explain how an optimization worked and link to the experiments behind it.
+- Keep advice while it affects a choice. When guidance changes, preserve the evidence in the dated record. Quote only measurements that help readers choose.
+- Keep project instructions self-contained. Put verified TT terms and reusable techniques in the Tenstorrent skill with sources and conditions.
+- Explain recurring inference terms in the [glossary](docs/glossary.md). Keep historical timer details with the report. Explain unfamiliar terms on first use.
 - Keep runs under `artifacts/`. Include only the suite metrics needed for the [experiment record](docs/experiments/README.md).
 - Follow the [evidence and cleanup rules](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/references/profiling.md#keep-evidence-for-a-decision). Verify that a clean checkout suffices to review the result. You may remove obsolete outputs from earlier runs under those rules.
 

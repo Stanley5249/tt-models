@@ -1,93 +1,121 @@
-# 使用 tt-scope 分析的 Gemma 4 推論最佳化：附錄
+# Gemma 4 measurements and limits
 
-[回主文](gemma4-optimization-with-tt-scope.md)
+[Back to the report](gemma4-optimization-with-tt-scope.md)
 
-## tt-scope 操作細節
+## Decode timers
 
-2026-11-19 用 tt-scope v0.4.0 對 batch size 1 錄製 9 次 Tracy captures，每次 3 個 decode steps，再把 operations 依 chip 與所屬 layer 分組。在 Metal Trace replay 下，報表的 `OP TO OP LATENCY` 包含 host 在 replays 之間的時間。這一欄加總約 395 ms，但整個 decode step 約 34 ms。Agent 改用 device firmware 的 start/end cycles 重算，得到 replay 內的 gaps 合計約 0.8 ms，之後改查各 kernels 的耗時。[分析紀錄][findings] [分析腳本][breakdown]
+The [glossary](../glossary.md) explains what a decode step does. The benchmarks below stop at different points in that step.
 
-Agent 依未開 profiler 時改動前與改動後的計時或服務測試，決定是否採用改動。
+- **Time inside `model.decode`.** The [November benchmark][oldtimer] called the model directly, outside vLLM. The call prepared inputs, copied them to the device, ran the model and returned logits to the host with the default soft cap. The timer excluded prompt prefill, the first warmup step and the final choice of token by `argmax`.
+- **Time through token selection.** The [2026-11-25 audit][audit] included the choice of the winning token when it compared greedy decoding paths. Its separate input and communication tests stopped at full logits readback.
+- **Replay time.** The [single-request experiments][r2] timed a blocking call to `execute_trace` on the host without the profiler. A capture's sum of kernel durations on one chip measures different work and can count overlapping intervals more than once.
 
-Batch size 4 調查當時執行的命令：
+The [2026-11-29 integration](../experiments/2026-11-29-gemma4-integration.md) changed the benchmark. In the [current script](../../scripts/bench/decode.py), both modes execute a traced step and read tokens back. The `fed` timer also includes sending tokens, positions and page tables to the device. In `chained` mode the device supplies its own next input. The `logits` option adds full logits readback. Prefill and warmup are outside the reported sample. The default is five warmup steps.
+
+## How tt-scope informed the changes
+
+The 2026-11-19 analysis grouped operations by chip and layer across nine Tracy captures from tt-scope v0.4.0. Each capture covered three decode steps at batch size one. Adding the report's `OP TO OP LATENCY` column gave about 395 ms for a step that lasted about 34 ms. The first operation included time before the replay. Using firmware start and end cycles gave about 0.8 ms of gaps within the replay, so the agent investigated kernel time next. [Analysis][findings] and [script][breakdown]
+
+The agent used unprofiled timings or serving tests to decide which changes to keep. The [original capture at batch size four][rawbatch] used this command:
 
 ```sh
 pixi run tt-scope tracy scripts/profile_workload.py --programs 8000 -- --batch 4 --decode-steps 2 --trace
 ```
 
-現行腳本已移到 `scripts/profile/workload.py`。`--programs` 設定 profiler buffer 能容納的 programs 數。2026-11-22 的 batch size 4 Tracy capture 在 8,000 與 12,000 時都有 cores 遺失 markers，所以這組 capture 改用 `--programs 20000`。[原始命令][rawbatch] [現行腳本][workload] [2026-11-22 capture][stack]
+The script [now lives under `scripts/profile/`][workload]. The `--programs` option sizes the profiler buffer. On [2026-11-22][stack], some cores lost markers at both 8,000 and 12,000 programs, so the capture at batch size four used 20,000.
 
-當時 tt-scope 的 ops report 沒有提供全部分組，operation 數改變時，`trace_breakdown.py` 的分組也要跟著更新。自訂 `ttnn.generic_op` 在報表中名稱相同，要再以 tensor shape 與 core count 辨認。2026-11-25 的調查也錄了 Memory capture 和 NoC trace，但現有紀錄無法說明主文哪一項加速來自這兩種 capture。[分析腳本][breakdown] [2026-11-23 調查][round3] [Capture 與分段計時][reassessment]
+At the time, tt-scope's operations report lacked some of the groupings needed for the analysis. When the operation count per layer changed, the [analysis script][breakdown] needed a new grouping. Several custom operations appeared as `ttnn.generic_op`, so we used tensor shapes and core counts to [tell them apart][round3]. The [2026-11-25 investigation][reassessment] also captured memory and NoC traffic. The records do not tie a specific speedup to either capture.
 
-## 各項的量測條件
+## Measurement conditions
 
-- **Runtime**：2026-11-22 起，runtime 改用 tt-scope 0.5.0 提供的版本，TTNN 從 0.81.1 換成 0.82.0，tt-scope 從 0.4.0 換成 0.5.0，兩邊都使用 vLLM 0.32.0。以[換版前的程式][0d46091]比較，換版後 concurrency 1 的服務 TPOT 為 18.10–18.16 → 17.46–17.47 ms，這是軟體版本變更的效果，不是最佳化。[紀錄][stack]
-- **Logits readback 不傳 padding rows**：2026-11-17 的實驗。[紀錄][r1]
-- **按 DRAM bank 讀取 expert weights**：2026-11-19 先用於 batch size 1，replay time 為 30.1 → 24.1 ms。[Commit][775e4ec] [紀錄][r2] 2026-11-21 延伸到 batch size 2–4。[Commit][0e65f24] Batch size 4 的 Tracy capture 中，`ttnn.sparse_matmul` 占 chip 0 kernel time 的 20.5 ms，85 GB/s 是以 32 個 expert slots 估算。改動後 gate/up 的 reader kernels 每次讀取 6 KB。比較改動前後的 Tracy capture，chip 0 的 kernel time 合計為 50.86 → 31.45 ms，gate/up 的讀取速度約 204 GB/s，down projection 約 226 GB/s。同一 commit 也讓 dense MLP 改用這組 kernels，所以主文未開 profiler 的 decode latency 涵蓋兩者。[改動前 capture][rawbatch] [改動後 capture][rawbatchafter] [紀錄][batched]
-- **Hidden state 改放進 3 個 tiles**：2026-11-19 先用於 batch size 1，2026-11-21 延伸到 batch size 2–4。[Batch size 1 commit][dab3331] [Batch size 2–4 commit][333c5e8] Batch size 4 的 Tracy capture 中，改動前另有 60 次 all-gather 約占 3.3 ms。比較改動前後的 Tracy capture，chip 0 的 operations 為 1,778 → 784，kernel time 合計為 30.55 → 24.83 ms。Concurrency 4 的 output throughput 為 96.9 → 111.3 tokens/s。主文的 decode latency 未開 profiler，它與服務 TPOT 的比較都包含[自訂 router 延伸到 batch size 2–4][7a3ccaf] 的改動，residual 也由 BF16 改為 FP32，所以兩組數字不能全部歸因於 hidden state 的排列或 fusion。[改動前 capture][rawboundary] [改動後 capture][rawboundaryafter] [紀錄][boundaries]
-- **每個 expert 的 weights 只讀一次**：2026-11-23 的實驗。[Commit][0499452] Distinct experts 數來自 `expert_stream_check.py` 的 kernel test。這個 test 以 `torch.randn` 產生 hidden states，經 RMSNorm 後使用實際模型權重，所以結果不代表實際 prompts。Batch size 4 的 32 次 expert 選擇涉及 29–30 個 distinct experts。[測試腳本][expertcheck] 同一 commit 也把 `STREAM_ROWS` 從 4 擴至 16，router 改按 expert tiles 分配工作，batch size 超過 10 時 tail op 減少分給每個 request 的 cores，batch size 9–15 時 attention 以 `permute` 串接 heads，所以 batch size 4 的 decode latency 差距不全來自共用讀取。Concurrency 16 時，每個 request 的 TPOT 由 30.08 升到 51.54 ms。[紀錄][shared]
-- **多個 requests 的 prefill 放進同一個 batch**：2026-11-23 的實驗。[Commit][c375703] Adapter 只把 prefill 片段不超過 `PREFILL_CHUNK` 個 tokens 的 requests 分組，每組合計的 padded rows 不超過 `PREFILL_CHUNK`，較長的片段各自執行。2 個各 1,500 tokens 的 prompts，prefill 耗時只有 1.99 → 1.88 秒。主文的 TTFT 比較也包含 [router top-k 分散到多核心][7c565e5] 的改動。[紀錄][round3]
-- **Greedy decoding 只傳回每段的最高 logit**：[Commit][bf41a37] 2026-11-23 對 16 個 concurrent requests 的 server 錄製的 `py-spy` stack samples 中，`decode_forward` 內有 89% 的 samples 包含 `LmHead.read`，這段時間包含等待 device 完成運算與讀回 logits。[紀錄][round3] 2026-11-25 的 audit 在[加入 small all-gather 後的程式][e87dbd9]上交錯測試三種 token selection 方法。主文的 41.24 ms 是 host 讀回未經 softcap 的完整 logits 後執行 PyTorch argmax，改用 NumPy argmax 則為 39.54 ms。單一 thread 的 CPU 測試中，對 16 個 requests 的 logits 執行 PyTorch argmax 需 2.518 ms。[分段計時與 CPU 測試][reassessment]三種方法逐 request、逐 decode step 共比對 6,048 次，選出的 token 都一致。Concurrency 16 的服務 TPOT 為 44.32 → 39.36 ms，這組比較也包含 RoPE input reuse 與 small all-gather，見下方「2026-11-25 audit 的服務結果」。[Audit][audit] [read_greedy][greedycode] [啟用條件][adaptercode]
-- **Router fusion**：2026-11-17 的實驗。[Commit][f32639d] [紀錄][r1]
-- **Expert gate/up padding**：2026-11-17 的實驗，與 router fusion 在同一個 commit。[Commit][f32639d] [紀錄][r1]
-- **QKV processing**：2026-11-17 的實驗。[Commit][ea2e6a0] 另一個 commit 讓 QKV 的後處理保持 FP32，4 段各 128 個 decode steps 的 KL 為 0.394 → 0.340。[Commit][1573ed6] [紀錄][r1]
-- **Prefill 先按 expert 整理 tokens**：2026-11-17 的實驗。[Commit][b85f4ab] 8,192-token prefill 為 20.8 → 5.5 秒。512-token 的 KL 為 0.351 → 0.355，在量測雜訊範圍內。[紀錄][r1]
-- **只計算 active requests**：2026-11-17 的實驗。[Commit][807f056] [紀錄][r1]
-- **Top-k sampler**：2026-11-17 的實驗。[Commit][99cc25a] Adapter 的 top-k sampling 約需 1 ms。Commit 當時，沒有設定 top-k 的 requests 也交給 vLLM sampler，本文描述的程式改以 1,024 個 candidates 處理這類 requests。Concurrency 4 的 output throughput 為 28.6 → 60.9 tokens/s。[紀錄][r1]
-- **All-reduce 改寫**：2026-11-19 的實驗。[Commit][2104d70] Microbenchmark 中，改寫後處理 2,816 個值的 padded row 需 34 µs。[紀錄][r2]
-- **Dense MLP 按 DRAM bank 讀取**：2026-11-19 的實驗。[Commit][350a68c] [紀錄][r2]
-- **自訂 router**：2026-11-19 用於 batch size 1，每 layer 為 71 → 36 µs，batch size 1 的 replay time 為 17.7 → 16.7 ms。[Commit][fd5a079] [紀錄][r2] 2026-11-21 延伸到 batch size 2–4。改動前 batch size 2–4 仍用 `topk_router_gpt`，每 layer 69–72 µs，另有四個 reshape 與 typecast operations。改動後 batch size 3–4 每 layer 為 54–68 µs。[Commit][7a3ccaf] [紀錄][multirouter]
-- **只對選出的 tokens 做 softcap**：2026-11-21 的實驗。[Commit][8aa505e] 要求 logprobs 或改走 vLLM host sampler 時，host 仍對完整 logits 做 softcap。Concurrency 1 的服務 TPOT 為 18.46 → 18.14 ms。[紀錄][softcap]
-- **Q/K RMSNorm、RoPE 與 host 輸入**：2026-11-23 的實驗。[Commit][87f99ff] Fuse 後的 operation 每 layer 需 28–47 µs。[紀錄][round3]
-- **Router top-k 分散到多核心**：2026-11-23 的實驗。[Commit][7c565e5] Batch size 16 時，router operation 為 145 → 69 µs。[紀錄][round3]
-- **SDPA K chunk size**：2026-11-23 的實驗。[Commit][0875726] [Bounds 修正 commit][4750c35] [紀錄][round3]
-- **各 chip 依自己的 DRAM bank 位置選擇讀取 cores**：2026-11-19 的紀錄顯示，沿用 chip 0 的讀取 cores 配置時 chip 1 較慢。[紀錄][r2] 2026-11-21 交換兩顆 chips 的配置，確認原因是兩顆 chips 的 harvesting 不同，當時的改動收益太小而撤回。[紀錄][placement] 2026-11-23 再分別修正 LM head 與 expert kernels。 LM head 改用依各 chip 配置的讀取 kernels 後，chip 1 的 LM head operation 為 2.41 → 1.68 ms。[LM head commit][41ef565] Expert kernels 也改成依各 chip 配置後，batch size 4 以 `model.decode` 計時的 decode latency 為 23.21 → 22.78 ms。[Expert commit][ed12310] [紀錄][round3]
-- **Attention output projection 直接輸出 3-tile hidden state**：2026-11-23 的實驗。[Commit][1b4b150] [紀錄][round3]
-- **RoPE input reuse**：2026-11-25 的實驗。[Commit][9d2b250] [紀錄][reassessment]
-- **Small all-gather**：2026-11-25 的實驗。[Commit][e87dbd9] Microbenchmark 中，3-tile all-gather 的耗時為 10.94 → 7.97 µs，6-tile all-gather 為 12.03 → 10.28 µs。[紀錄][reassessment]
+On 2026-11-22, TTNN changed from 0.81.1 to 0.82.0 and tt-scope from 0.4.0 to 0.5.0. Both runs used vLLM 0.32.0. With the [same model code][0d46091], TPOT at concurrency one fell from 18.10–18.16 to 17.46–17.47 ms. The [runtime change][stack] alone accounts for that comparison.
 
-## 服務穩定性改動
+### Reading fewer weights and moving less data
 
-以下只有 prefill warm-up 與 prefill/decode scheduling 有改動前後的速度量測，其餘是正確性修正，已納入最終程式。
+**Logits readback.** The [2026-11-17 test][r1] timed the transfer separately from trace execution.
 
-- **Prefill warm-up**：服務計時顯示，新輸入長度的第一個 request 要等 device programs 編譯。把 prefill 長度分到固定的 buckets，並預先編譯每個 bucket 後，8 個新長度、只生成一個 token 的 chat request 平均全程耗時 **3.4–4.9 → 1.17–1.37 秒**。Expert chunk 數依 routing 而變，新的 chunk 數仍要建置一次 program，約 0.4 秒。[紀錄][buckets]
-- **KV cache 全部改由 vLLM 管理**：原本 vLLM 只以 pages 管理 5 個 global attention layers 的 KV cache。其餘 25 個 sliding-window attention layers 的 K/V 也放在 device DRAM。`vllm_adapter.py` 為每個 batch slot 管理一個 1,024-token ring buffer，所以 prefix caching、chunked prefill 與 preemption 無法涵蓋全部 layers。全部改由 vLLM 管理後，測試中可重用 6,144-token prefix，256 個新輸入 tokens 的 TTFT 為 **323 ms**。這個 prefix 長度沒有改動前的量測，不計算加速比。[紀錄][kv]
-- **Prefill/decode scheduling**：8,192-token prompt 在另一個 request 輸出途中到達時，進行中 request 的輸出會停頓。原本每次 decode 前跑兩個 2,048-token prefill chunks，改為只跑一個後，進行中 request 的最長停頓 **3.38 → 1.72 秒**，8,192-token prompt 的 TTFT **6.53 → 6.56 秒**，各三次測試。[紀錄][interleave]
-- **Trace allocation safety**：Agent 在 vLLM server 外，依 server 的呼叫順序，用匯出的 prefill 與 decode inputs 執行[改動前的程式][2a525b3]，重現了 replay 覆寫 device buffers 的問題。這些 buffers 是在 Metal Trace capture 之後才配置的。改為提前配置 constants 與 decode inputs，並移除 prefill 中 `ttnn.all_reduce` 依 shape 快取的 semaphores，修復已重現的錯誤輸出與卡住問題。[紀錄][safety]
-- **Greedy kernel initialization**：Audit 的程式檢查發現 readback program 在首次使用時才建立。改在 Metal Trace capture 前建立，新增的 regression test 在舊版失敗。vLLM 的 warm-up 原本就會先建立這個 program，所以服務沒有遇到這個問題。[紀錄][audit]
-- **Q/K RoPE scratch 與 PyTorch thread 數**：Code review 發現，Q/K RoPE scratch 有越界寫入，PyTorch thread 數的設定也有競態。兩者都已修正。[紀錄][round3]
-- **Q4_0 routing**：Code review 發現，Q4_0 prefill 原用 `topk_router_gpt`，它的 expert IDs 輸出沒有附上這次選中的 distinct experts 數量，而共用的權重讀取 kernels 需要這個數量。改用 decode router。[紀錄][round3]
-- **SDPA page-table bounds**：Code review 發現，KV pool 較小使 page table 寬度為奇數時，SDPA 的 128-position chunk 可能讀到 page table 之外。[修正][4750c35]後只在 page table entries 數乘上 KV block size 可被 128 整除時才讀 128 個 positions。[紀錄][round3]
+**Expert reads by DRAM bank.** On 2026-11-19 the [single-request kernels][775e4ec] cut [replay time from 30.1 to 24.1 ms][r2]. The [2026-11-21 extension][0e65f24] handled batches of two to four. In the [original capture at batch size four][rawbatch], `ttnn.sparse_matmul` took 20.5 ms of kernel time on chip 0. The 85 GB/s estimate assumed 32 expert slots.
 
-## 2026-11-25 audit 的服務結果
+The new gate and up readers fetched 6 KB at a time. In the [second capture][rawbatchafter], total kernel time on chip 0 fell from 50.86 to 31.45 ms. Reads reached about 204 GB/s for gate and up and 226 GB/s for the down projection. The [unprofiled decode comparison][batched] included the dense MLP switch.
 
-下表是 2026-11-25 audit 中三項改動的合計效果：greedy readback、RoPE input reuse 和 small all-gather。數字不是各項的獨立收益。
+**Three-tile layout.** The [2026-11-19 version][dab3331] handled one request and the [2026-11-21 version][333c5e8] handled two to four. At batch size four, the [original capture][rawboundary] showed 60 all-gathers taking about 3.3 ms. Against the [new capture][rawboundaryafter], chip 0 went from 1,778 operations to 784 and from 30.55 to 24.83 ms of total kernel time.
 
-量測條件為 CPU governor 設為 performance、128 input／128 output tokens、chat endpoint 與 greedy，丟棄一次 warm-up，每點取三個 seeds 的平均。改動前為 [audit 前的程式][f87908f]，改動後為 audit 後的程式，各啟動一次 server，先測改動後。[設定與原始資料][audit]
+At concurrency four, throughput rose from 96.9 to 111.3 tokens/s. The [unprofiled decode and serving comparisons][boundaries] included the [multi-request router][7a3ccaf] and the change from BF16 to FP32 residuals. They cannot isolate the gain from packing and combining operations.
 
-| Concurrent requests | TPOT 改動前 → 後 | Output throughput 改動前 → 後 |
-| ------------------: | ---------------: | ----------------------------: |
-|                   1 | 16.49 → 16.09 ms |        54.95 → 56.16 tokens/s |
-|                   4 | 23.67 → 22.41 ms |      144.05 → 151.35 tokens/s |
-|                   8 | 31.23 → 28.92 ms |      212.13 → 226.17 tokens/s |
-|                  16 | 44.32 → 39.36 ms |      288.77 → 316.76 tokens/s |
+**Shared expert reads.** The [2026-11-23 kernel test][expertcheck] used `torch.randn` to generate hidden states, then applied RMSNorm and real model weights. At batch size four, 32 selections reached 29 to 30 distinct experts. These counts describe synthetic inputs, not a prompt workload.
 
-任一 active request 使用 sampling 或要求 logprobs 時，整批都讀回完整 logits，greedy readback 不適用。[Audit][audit]
+The [same change][0499452] raised `STREAM_ROWS` from 4 to 16 and split router work by expert tile. Above ten requests, fewer cores handled each request's final operations. At batch sizes 9 to 15, attention joined heads with `permute`. Sharing reads alone cannot explain the [latency change at batch size four][shared].
 
-## 未採用的最佳化
+**Batched prefill.** On 2026-11-23 the [adapter][c375703] grouped chunks up to `PREFILL_CHUNK` tokens, with the same limit on total padded rows per group. Longer chunks ran separately. Two prompts of 1,500 tokens each improved only from 1.99 to 1.88 seconds. The [TTFT comparison][round3] from 2.92 to 1.39 seconds also included [parallel top-k selection][7c565e5]. The [full series of changes][round3] took TTFT from 12.2 seconds to 1.46 seconds at the same concurrency. These comparisons end at different revisions.
 
-- **Lower-precision LM head**：LM head 每個 decode step 都要從 DRAM 讀取整個 BFP8 權重，所以嘗試把權重改為 BFP4。在改用自訂 LM head kernels 之前，batch size 1 以 `model.decode` 計時的 decode latency 為 **17.05 → 15.95 ms**，但在相同的三個 seeds 上，KL 都比 BFP8 差，平均 **0.4436 → 0.4572**。預設保留 BFP8，BFP4 仍可手動選用。[紀錄][round3]
-- **Async all-reduce／更多 links**：Microbenchmark 嘗試 `all_reduce_async` 與 `num_links=2` 兩種跨 chip 傳輸，兩者都曾讓 device 卡住，未保留。[紀錄][r2]
-- **兩個權重讀取 kernels 放進同一個 program**：嘗試把兩個 DRAM-bound 的讀取 kernels 放進同一個 program 以減少 operations。放進同一個 program 後比依序執行慢，未保留。[紀錄][r2]
-- **在 device 上完成 sampling**：2026-11-21 評估在 device 上完成 sampling，讓 async decode 把 host 工作與下一個 decode step 重疊。估計 batch size 1 每個 decode step 只省約 0.6–1 ms，卻需要保留 per-core top-k 的自訂 LM head kernel，以及放在 device 上的 embedding，所以沒有建置。[紀錄][sampling]
+### Routing, attention and scheduling
 
-## 正確性與驗證限制
+On 2026-11-17, [router fusion and gate/up padding][f32639d] shipped together. The [QKV change][ea2e6a0] combined operations. A [separate change][1573ed6] kept QKV post-processing in FP32 and reduced KL divergence against the reference from 0.394 to 0.340 over four sequences of 128 decode steps. Lower KL means the model's predicted distribution was closer to the reference. [Measurements][r1]
 
-2026-11-17 與 2026-11-19 的實驗用 FP32 reference 檢查模型品質。[初始品質][r1] [Batch size 1 品質][r2] 2026-11-25 audit 確認受測的完整 logits hashes 一致。128 筆單獨送出的服務回覆與改動前逐 token 一致。每批 16 個 concurrent chat requests，共 80 筆回覆中有 **78** 筆在改動前與改動後一致。Concurrent raw-text 測試在兩版各自重跑時也會變動。Concurrent 與單獨執行可能因 batch 的數值捨入而不同，所以這些測試不能證明所有輸入都完全等價。[2026-11-25 audit][audit]
+[Grouping prompt tokens by expert][b85f4ab] cut 8,192-token prefill from 20.8 to 5.5 seconds. At 512 tokens, KL moved from 0.351 to 0.355, within the [observed noise][r1].
 
-2026-11-25 audit 未重測約 300 個 token 位置之後的速度，也未重跑 preemption 情境。從[本文描述的程式][head]可看出兩項風險。Batched prefill 可能產生單一 request warm-up 未涵蓋的 shape。Exp underflow 使正值少於 top-k 個時，router 可能留下重複的 expert IDs。本文引用的紀錄沒有在這個版本上重現這兩種情況，所以兩者仍待 device 驗證。[Batched prefill 分組][groupcode] [Warm-up code][warmupcode] [Router code][routercode]
+The same day's [active-row change][807f056] skipped padding in decode. The [top-k sampler][99cc25a] took about 1 ms in the adapter. Requests without top-k originally used vLLM's sampler. The [reported revision][head] used 1,024 candidates for them. At concurrency four, [output rose from 28.6 to 60.9 tokens/s][r1].
 
-現有量測無法單獨估計 tt-scope 對效能的影響。
+On 2026-11-19, the [new all-reduce][2104d70] took 34 µs for a padded row of 2,816 values. The [dense MLP][350a68c] also adopted bank-specific readers. At batch size one the [custom router][fd5a079] cut routing from 71 to 36 µs per layer and [replay from 17.7 to 16.7 ms][r2].
 
+On 2026-11-21, batches of two to four still used `topk_router_gpt` at 69 to 72 µs per layer plus four reshape and type conversion operations. The [new router][7a3ccaf] took [54 to 68 µs per layer at batch sizes three and four][multirouter]. With the [deferred soft cap][8aa505e], the host still transformed all logits for log probabilities or vLLM host sampling. At concurrency one, [TPOT fell from 18.46 to 18.14 ms][softcap].
+
+On 2026-11-23, [combined normalization and rotation][87f99ff] took 28 to 47 µs per layer. [Parallel top-k selection][7c565e5] brought the router at batch size 16 from 145 to 69 µs. The [attention change][0875726] increased the key chunk size subject to a [bounds check][4750c35]. The [output projection][1b4b150] wrote packed tiles directly. [Measurements][round3]
+
+### Choosing reader cores
+
+The [2026-11-19 traces][r2] showed that chip 1 was slower when both chips used chip 0's reader placement. [Swapping placements on 2026-11-21][placement] traced the difference to the sets of disabled cores. The initial gain was too small to keep.
+
+On 2026-11-23 the [output head change][41ef565] reduced the time for the LM head operation on chip 1 from 2.41 to 1.68 ms. Applying [chip-specific placement to the experts][ed12310] reduced the time inside `model.decode` at batch size four from [23.21 to 22.78 ms][round3].
+
+## Greedy decoding audit
+
+On 2026-11-23, 89% of `py-spy` samples inside `decode_forward` with 16 concurrent requests included `LmHead.read`. That call also waited for the device, so the [samples][round3] could not isolate transfer time.
+
+The 2026-11-25 [audit][audit] alternated three token selection methods on the [same revision][e87dbd9]. At batch size 16, reading all logits without the soft cap and using PyTorch `argmax` took 41.24 ms for the step. NumPy took 39.54 ms. [PyTorch selection alone][reassessment] took 2.518 ms on one CPU thread. The [device-assisted path][bf41a37] took 36.01 ms. All three methods chose the same token in 6,048 comparisons across requests and steps.
+
+The [greedy reader][greedycode] requires [every active request][adaptercode] to use greedy decoding without log probabilities. Otherwise the entire batch returns full logits.
+
+The serving results below combine greedy readback, [RoPE input reuse][9d2b250] and [smaller all-gathers][e87dbd9]. In the [microbenchmarks][reassessment], transfer time fell from 10.94 to 7.97 µs for three tiles and from 12.03 to 10.28 µs for six tiles.
+
+The [audit][audit] used the chat endpoint, greedy decoding, 128 input and 128 output tokens, and the CPU governor set to `performance`. Each version started one server. The new version ran first, followed by the [previous version][f87908f]. Each point averages three seeds after one warmup.
+
+| Concurrent requests | TPOT before (ms) | After (ms) | Output before (tokens/s) | After (tokens/s) |
+| --: | --: | --: | --: | --: |
+| 1 | 16.49 | 16.09 | 54.95 | 56.16 |
+| 4 | 23.67 | 22.41 | 144.05 | 151.35 |
+| 8 | 31.23 | 28.92 | 212.13 | 226.17 |
+| 16 | 44.32 | 39.36 | 288.77 | 316.76 |
+
+## Serving reliability
+
+**Warmup.** A new prompt length could trigger compilation. Precompiling length buckets reduced mean end-to-end time for eight new lengths with one output token each from 3.4–4.9 to 1.17–1.37 seconds. A new number of expert chunks still cost [about 0.4 seconds][buckets] on first use.
+
+**KV ownership.** vLLM originally paged only five global attention layers. The adapter kept the other 25 layers in 1,024-token ring buffers in device DRAM, one per slot. Prefix caching, chunked prefill and preemption could not cover all layers. After [moving all layers to vLLM][kv], a request reused a 6,144-token prefix and reached its first output in 323 ms for 256 new input tokens. There was no matching earlier measurement.
+
+**Scheduling.** A new 8,192-token prompt could stall a response in progress. Running one 2,048-token prefill chunk before decode instead of two cut the longest pause from 3.38 to 1.72 seconds. TTFT for the arriving prompt moved from 6.53 to 6.56 seconds. [Three trials per setting][interleave]
+
+**Trace allocation.** Replaying exported server inputs in order outside vLLM reproduced hangs and wrong outputs on the [old revision][2a525b3]. Replay overwrote buffers allocated after capture. [Allocating constants and decode inputs earlier][safety] and removing shape-cached `ttnn.all_reduce` semaphores from prefill fixed the reproduced failures.
+
+**Greedy reader initialization.** Building the readback program on first use was too late. The [regression test][audit] failed on the old version. The fix built the program before trace capture. Server warmup already did so.
+
+**Additional fixes.** Review found an out-of-bounds write in Q/K RoPE scratch space and a race when setting the PyTorch thread count. Q4_0 prefill switched to the decode router because `topk_router_gpt` omitted the distinct expert count needed for shared reads. A small KV pool could also leave an odd page table width. The [bounds fix][4750c35] allows 128-position reads only when the page count times block size is divisible by 128. [Investigation][round3]
+
+## Options we did not adopt
+
+- **BFP4 output head.** Before the custom kernels, the time inside `model.decode` for one request fell from 17.05 to 15.95 ms. KL got worse on all three seeds, averaging 0.4436 with BFP8 and 0.4572 with BFP4. [BFP8 stayed the default][round3], with BFP4 optional.
+- **Alternative transfers.** Both `all_reduce_async` and `num_links=2` hung the device in [microbenchmarks][r2]. Combining two memory-bound reader kernels into one program also ran slower than running them in sequence.
+- **Device sampling.** On 2026-11-21, overlapping host work with the next decode step promised only [an estimated 0.6 to 1 ms][sampling] per step at batch size one. It required a custom output head that kept per-core candidates and a device embedding. The experiment stopped at the estimate.
+
+## Validation limits
+
+The [2026-11-17][r1] and [2026-11-19][r2] checks used an FP32 reference. In the [2026-11-25 audit][audit], hashes of the full logits matched. For requests sent one at a time, all 128 responses matched the [previous version][f87908f] token for token. In batches of 16 concurrent chat requests, 78 of 80 responses matched that version. Concurrent raw-text tests varied even on repeats of the same build. Batch rounding can change outputs, so these results do not establish equivalence for every input.
+
+The audit did not retest speed beyond about 300 token positions or repeat preemption tests. Code review of the [reported revision][head] raised two unconfirmed risks. [Batched prefill][groupcode] could create a shape missing from [single-request warmup][warmupcode]. The [router][routercode] could leave duplicate expert IDs if exponential underflow left fewer than k positive values. The cited records do not establish whether either case occurs on that revision. Both still need a device check.
+
+These experiments did not isolate the cost of running tt-scope itself.
+
+[oldtimer]: https://github.com/Stanley5249/tt-models/blob/342e751a47665fda8e52bf407cb13f7f544d10a1/scripts/bench/decode.py#L51-L68
 [findings]: ../experiments/2026-11-19-tt-scope-findings.md
 [breakdown]: ../../scripts/profile/trace_breakdown.py
 [workload]: ../../scripts/profile/workload.py

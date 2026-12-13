@@ -17,7 +17,9 @@ vllm-tenstorrent, a vLLM platform plugin, runs the scheduler's steps through `sr
 
 ### KV cache
 
-vLLM owns every layer's KV cache ([hybrid KV cache](experiments/2026-11-21-hybrid-kv-cache.md)). Sliding layers are `SlidingWindowSpec` and global layers `FullAttentionSpec`; vLLM's hybrid manager forms 5 sliding groups and 1 global group with their own page tables, and the i-th layer of every group shares one K and one V buffer (`kv_cache.py`). With `--block-size 64` the sliding groups use 64-token blocks and the global group 128-token blocks, so every view holds the same bytes per block. Every layer reads and writes at absolute positions through its group's page table. The model keeps no per-request state, so preemption, resumption, prefix hits and batch-row moves need no model code. Sliding groups index their page tables by absolute position, also after vLLM frees the blocks behind the window, so the model refuses a pool with fewer blocks than `--max-model-len` / 64. The `kv_pool_gib` key of `--additional-config.tenstorrent` sets the pool size per chip (2.0 by default: the weights take 9.1 of 11.87 GiB, and prefill passes need about 0.5 GiB).
+Keep request state in vLLM's KV blocks. A request can move to a different batch row or resume after preemption, so a row cannot own state. The [hybrid cache check](experiments/2026-11-21-hybrid-kv-cache.md) forced preemption and compared the resumed outputs with solo runs.
+
+Use absolute token positions even after vLLM frees blocks behind a sliding window. Sliding layers are `SlidingWindowSpec` and global layers `FullAttentionSpec`; vLLM's hybrid manager forms 5 sliding groups and 1 global group with their own page tables, and the i-th layer of every group shares one K and one V buffer (`kv_cache.py`). With `--block-size 64` the sliding groups use 64-token blocks and the global group 128-token blocks, so every view holds the same bytes per block. Each layer uses its group's page table. To cover every absolute position, the model refuses a pool with fewer blocks than `--max-model-len` / 64. The `kv_pool_gib` key of `--additional-config.tenstorrent` sets the pool size per chip (2.0 by default: the weights take 9.1 of 11.87 GiB, and prefill passes need about 0.5 GiB).
 
 ### Prefill
 
@@ -87,15 +89,21 @@ A change that keeps the numerics repeats every KL row and decoded token, which t
 | Preemption | `just serve-gemma4 google/gemma-4-26B-A4B-it --max-model-len 4096 --additional-config.tenstorrent.kv_pool_gib 0.2`, then `py scripts/serve/serve_check.py preempt` |
 | Forced tool calls | `py scripts/serve/serve_check.py tools` against the Python frontend |
 
-Accuracy changes need 3 seeds ([experiments](experiments/README.md)).
+Accuracy changes need [three seeds](experiments/README.md#compare-measurements).
 
 ## Profiling
 
-    pixi run tt-scope tracy scripts/profile/workload.py --programs 20000 -- --batch 4 --decode-steps 2 --trace
-    pixi run tt-scope report "artifacts/runs/$RUN"                                              # RUN: the capture's folder name
+Run the [profiling workload](../scripts/profile/workload.py) under a Tracy collector that supports TT-Metal device events. For example, use these workload arguments for a batch of four:
+
+    pixi run python scripts/profile/workload.py --batch 4 --decode-steps 2 --trace
+
+The command runs the workload on the card. The collector must record the trace and export the operations report separately. Save the CSV with its phase signposts as `artifacts/runs/$RUN/report/ops_perf_results.csv`, then run:
+
     pixi run python scripts/profile/trace_breakdown.py "artifacts/runs/$RUN" --phase decode1
 
-`trace_breakdown.py` recomputes op time and gaps from device firmware cycles, because tt-scope's op-to-op latency is host time under trace replay ([tt-scope findings](experiments/2026-11-19-tt-scope-findings.md)). The `timing` key of `--additional-config.tenstorrent` logs every step's prefill and decode time, and `kill -USR1` on the engine process prints the stacks of its threads.
+Use [`trace_breakdown.py`](../scripts/profile/trace_breakdown.py) with `--layer-ops` to group operations by decoder layer. The script computes gaps from firmware cycles because the first operation's [reported latency](glossary.md#what-the-profiler-sees) can include the wait before replay.
+
+For a running server, set `timing` in `--additional-config.tenstorrent` to log host time for prefill and decode submission. The decode timer stops when the host submits the work. Use the device trace for execution time.
 
 ## Open work
 
