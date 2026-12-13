@@ -12,7 +12,7 @@ vllm-tenstorrent, a vLLM platform plugin, runs the scheduler's steps through `sr
 
 ### KV cache
 
-vLLM owns every layer's KV cache ([hybrid KV cache](experiments/2026-11-21-hybrid-kv-cache.md)). Sliding layers are `SlidingWindowSpec` and global layers `FullAttentionSpec`; vLLM's hybrid manager forms 5 sliding groups and 1 global group with their own page tables, and the i-th layer of every group shares one K and one V buffer (`kv_cache.py`). With `--block-size 64` the sliding groups use 64-token blocks and the global group 128-token blocks, so every view holds the same bytes per block. Every layer reads and writes at absolute positions through its group's page table. The model keeps no per-request state, so preemption, resumption, prefix hits and batch-row moves need no model code. Sliding groups index their page tables by absolute position, also after vLLM frees the blocks behind the window, so the model refuses a pool with fewer blocks than `--max-model-len` / 64. `GEMMA4_KV_POOL_GIB` sets the pool size per chip (2.0 by default: the weights take 9.1 of 11.87 GiB, and prefill passes need about 0.5 GiB).
+vLLM owns every layer's KV cache ([hybrid KV cache](experiments/2026-11-21-hybrid-kv-cache.md)). Sliding layers are `SlidingWindowSpec` and global layers `FullAttentionSpec`; vLLM's hybrid manager forms 5 sliding groups and 1 global group with their own page tables, and the i-th layer of every group shares one K and one V buffer (`kv_cache.py`). With `--block-size 64` the sliding groups use 64-token blocks and the global group 128-token blocks, so every view holds the same bytes per block. Every layer reads and writes at absolute positions through its group's page table. The model keeps no per-request state, so preemption, resumption, prefix hits and batch-row moves need no model code. Sliding groups index their page tables by absolute position, also after vLLM frees the blocks behind the window, so the model refuses a pool with fewer blocks than `--max-model-len` / 64. The `kv_pool_gib` key of `--additional-config.tenstorrent` sets the pool size per chip (2.0 by default: the weights take 9.1 of 11.87 GiB, and prefill passes need about 0.5 GiB).
 
 ### Prefill
 
@@ -65,22 +65,24 @@ Experts are BFP4 at LoFi; attention, MLP, LM head and KV cache are BFP8; the dec
 
 ## Checking a change
 
-Run what the change can affect, from the repository root, with no other job on the card. `py` stands for `pixi run python`.
+Run the suite from the repository root with no other job on the card. It runs the teacher-forced KL against the fp32 reference, standalone decode timing and tokens, then starts the server, runs the lifecycle checks and stops it, in about 2 minutes. Give it a baseline run of `main` to compare with ([validation record](experiments/2026-12-13-validation-suite.md)).
+
+    git worktree add .agents/worktrees/baseline main
+    pixi run python scripts/suite.py quick artifacts/suite/main-gemma --model gemma4 --src .agents/worktrees/baseline
+    pixi run python scripts/suite.py quick artifacts/suite/<label> --model gemma4 --baseline artifacts/suite/main-gemma
+
+A change that keeps the numerics repeats every KL row and decoded token, which the comparison reports under `same_logits`. Other checks, where `py` stands for `pixi run python`:
 
 | What | Command |
 | --- | --- |
-| Format, lint, types | `just check` |
-| Host logic | `just test` |
 | Device paths, random weights | `just test -m device` |
 | Greedy step against full-logit argmax | `py scripts/accuracy/greedy_check.py --steps 100` |
-| Decode accuracy against fp32 | `py scripts/accuracy/compare.py --decode-steps 128 --offsets 0 1024 2048 3072 --trace --perturb <k>` for k = 0..2 |
+| Decode accuracy against fp32, three seeds | `py scripts/accuracy/compare.py --decode-steps 128 --offsets 0 1024 2048 3072 --trace --perturb <k>` for k = 0..2 |
 | Standalone speed | `py scripts/bench/decode.py --batches 1 4 16 --steps 100 [--kind sample]`, `py scripts/bench/prefill.py` |
-| Decode stalls | `py scripts/bench/stress.py --rows 16 --waves 200` |
-| Serving lifecycle | `py scripts/serve/serve_check.py` against a running server |
 | Preemption | `just serve-gemma4 google/gemma-4-26B-A4B-it --max-model-len 4096 --additional-config.tenstorrent.kv_pool_gib 0.2`, then `py scripts/serve/serve_check.py preempt` |
-| Serving speed | `py scripts/serve/bench_tis.py <label> c1-128-128-n8 c16-128-128-n64-sampled c1-2048-128-n4 c16-1024-256-n32-sampled` |
+| Forced tool calls | `py scripts/serve/serve_check.py tools` against the Python frontend |
 
-Accuracy needs 3 seeds and speed a baseline run ([experiments](experiments/README.md)). A change that keeps the numerics leaves `compare.py`'s metrics identical.
+Accuracy changes need 3 seeds ([experiments](experiments/README.md)).
 
 ## Profiling
 
@@ -88,7 +90,7 @@ Accuracy needs 3 seeds and speed a baseline run ([experiments](experiments/READM
     pixi run tt-scope report "artifacts/runs/$RUN"                                              # RUN: the capture's folder name
     pixi run python scripts/profile/trace_breakdown.py "artifacts/runs/$RUN" --phase decode1
 
-`trace_breakdown.py` recomputes op time and gaps from device firmware cycles, because tt-scope's op-to-op latency is host time under trace replay ([tt-scope findings](experiments/2026-11-19-tt-scope-findings.md)). Other tools: `scripts/profile/memory_report.py` (per-chip DRAM), `scripts/bench/soak.py` (DRAM growth over many traced steps), server logs with `GEMMA4_TIMING=1` (per-call prefill time), and `kill -USR1` on the engine process, which prints the stacks of its threads.
+`trace_breakdown.py` recomputes op time and gaps from device firmware cycles, because tt-scope's op-to-op latency is host time under trace replay ([tt-scope findings](experiments/2026-11-19-tt-scope-findings.md)). The `timing` key of `--additional-config.tenstorrent` logs every step's prefill and decode time, and `kill -USR1` on the engine process prints the stacks of its threads.
 
 ## Open work
 

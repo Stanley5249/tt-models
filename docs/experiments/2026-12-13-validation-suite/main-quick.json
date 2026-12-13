@@ -1,0 +1,47 @@
+{
+ "tier": "quick",
+ "commit": "c6ccffde1c4e97f79b8504ea52e287d0e211ae12",
+ "dirty": false,
+ "steps": {
+  "kl-short": {
+   "exit": 0,
+   "seconds": 68.9
+  },
+  "serve": {
+   "exit": 0,
+   "seconds": 75.1
+  },
+  "serve_check": {
+   "exit": 0,
+   "seconds": 38.5
+  },
+  "replay-fix-bug-1": {
+   "exit": 0,
+   "seconds": 49.5
+  }
+ },
+ "serve_args": [],
+ "kl": {
+  "short": {
+   "4": {
+    "positions": 337,
+    "kl": 0.06482036249439765,
+    "kl_p99": 0.6143762101919037,
+    "top1": 0.8902077078819275
+   }
+  }
+ },
+ "serve_check": "PASS",
+ "replay": {
+  "fix-bug": [
+   {
+    "overall_tok_s": 82.67,
+    "decode_tok_s": 109.04,
+    "ttft_s": 12.17,
+    "kept": 21
+   }
+  ]
+ },
+ "seconds": 353,
+ "failed": []
+}

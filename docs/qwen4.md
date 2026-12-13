@@ -18,11 +18,13 @@ To measure an agent workload, replay a captured Pi session; each request continu
 
     pixi run python scripts/serve/replay.py scripts/serve/sessions/pi-fix-bug.jsonl.gz
 
-To check a change, run the regression suite against the server, about 25 minutes: request lifecycle checks, quality with three seeds (48 facts and 6 variable chains in 32K and 112K of a novel, MATH-500 level 5 with thinking, coding, tool calls), both Pi replays and a 32K prompt arriving next to a decoding stream. Compare its `summary.json` with the [last record](experiments/2026-12-12-qwen4-round-11.md). The teacher-forced KL against the BF16 checkpoint runs without a server, with `scripts/accuracy/qwen4_kl.py device`.
+To check a change, run the suite with the N300 free. It starts and stops the server itself ([record](experiments/2026-12-13-validation-suite.md)):
 
-    pixi run python scripts/serve/regress.py artifacts/regress/<label>
+    git worktree add .agents/worktrees/baseline main
+    pixi run python scripts/suite.py quick artifacts/suite/main --src .agents/worktrees/baseline
+    pixi run python scripts/suite.py quick artifacts/suite/<label> --baseline artifacts/suite/main
 
-A failed client makes the suite exit nonzero after the remaining checks. A client that runs for more than 30 minutes stops the suite and leaves its output in the corresponding text log. Check the quality scores separately against the baseline.
+`quick` takes about 2.5 minutes: the teacher-forced KL of four short texts against the BF16 checkpoint, the request lifecycle checks and one replay of the Pi fix-bug session. `full` takes about 26 minutes: KL at every step width and on a 6K text, quality with three seeds (48 facts and 6 variable chains in 32K and 112K of a novel, MATH-500 level 5 with thinking, coding, tool calls), three alternating replays of both Pi sessions, a 32K prompt next to a decoding stream and a 161K retrieval. The comparison flags higher KL, lower top-1, replays more than 3% slower (2% for the medians of `full`) and quality scores more than one item lower. The device is deterministic, so a change that keeps the numerics shows a KL of 0 between the two runs' device logits.
 
 ## Architecture
 
@@ -32,7 +34,7 @@ A failed client makes the suite exit nonzero after the remaining checks. A clien
 
 A step runs 1, 2, 4 or 8 consecutive tokens of each of 1, 2, 4 or 8 requests (lanes) as rows: the other programs see one tile of rows, and the GDN program reads each lane's state. Each of the 40 layers mixes the four residual streams into the block input (`ops/hyper.py`), runs the Gated DeltaNet (`linear_attention.py`, `ops/gdn.py`) or attention block (`attention.py`), mixes again and runs the MoE block (`moe.py`). Layer 1 also adds the PLE block's n-gram features (`ple_block.py`), whose rows the host looks up (`ple.py`) while layer 0 runs. The streams stay replicated on both chips; the blocks split their heads and experts over the chips and exchange partial sums. The layers after the PLE layer run next to the shared weight prefetcher in `tt_models/common/ops/`. A step is three traces, and the host writes the next step's inputs while one runs.
 
-Short greedy requests can diverge between solo and batched runs within the first 16 generated tokens. Different step widths change the grouping of recurrent updates. The [isolation checks](experiments/2026-12-12-shared-serving.md) reproduce some of the differences on one lane. The cause of the earliest divergence remains open.
+Short greedy requests can diverge between solo and batched runs, because steps of different widths round differently. Changing the width moves a token's logprob by up to 2.4 nats on the KL texts. Every solo-batched divergence measured so far picked a token at most 0.26 nats below the solo best, so the isolation check accepts a divergence at a token in the solo top 5 and less than 2 nats below the best ([record](experiments/2026-12-13-validation-suite.md)).
 
 The GDN cache keeps the recurrent state before the last step and what each of its tokens adds, so the next step commits the accepted rows first and a rejected draft costs nothing to undo.
 
