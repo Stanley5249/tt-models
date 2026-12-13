@@ -43,7 +43,6 @@ build-backend = "uv_build"
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
-requires-pixi = ">=0.81"
 # The ttnn wheel needs glibc 2.34; Ubuntu 22.04 has 2.35.
 platforms = [{ subdir = "linux-64", glibc = "2.34" }]
 
