@@ -7,13 +7,14 @@ what else the server is doing.
 Needs a running `just serve-gemma4`, or another server with `--model`. Every check but tools compares greedy token ids
 with the same request run alone:
 
-- isolation: sixteen chat requests at once (four prompts, each stopping at four
+- isolation: sixteen chat prompts at once (four prompts, each stopping at four
   lengths), so decode replays every active row count up to 16 while the others are
-  mid-sequence and rows share experts. Row counts round differently, and which
-  one computed a step depends on arrival timing; so a request may take another
-  branch at a near-tie later on. Cross-request contamination garbles a request
-  at once, so this check needs the first 16 tokens to agree and reports later
-  divergences;
+  mid-sequence and rows share experts. Steps of different widths round differently,
+  so a request may take another branch at a near-tie. The reference runs each alone
+  with its top-5 logprobs; a batched request passes if it agrees up to its first
+  difference, where its token is among the reference's top 5 and less than TIE below
+  the best. It catches another request's state only where that moves a token by more
+  than TIE;
 - raw: a raw token prompt (no <bos>, flat logits, the investigation's failing
   case), with temperature 0 set explicitly;
 - arrival: an 8K-token prompt arrives while a stream decodes; reports the
@@ -58,6 +59,11 @@ PROMPTS = [
 ]
 LENGTHS = [64, 48, 32, 16]
 GREEDY = {"temperature": 0}
+# The largest logprob gap to the best token at which a step of another width may pick another
+# token. Over the KL texts, 122 such flips between widths 1, 4 and 8 picked a token at most 1.5
+# nats below the best, always among the top 5.
+TIE = 2.0
+TOP = 5
 
 
 def post(url: str, path: str, body: Mapping[str, object], *, stream: bool = False):
@@ -191,18 +197,70 @@ def document(n_chars: int) -> str:
     return (text * (n_chars // len(text) + 1))[:n_chars]
 
 
+def chat_ids(url: str, prompt: str) -> list[int]:
+    """The token ids of a one-turn chat prompt, as the server's template builds it."""
+    return post(
+        url,
+        "/tokenize",
+        {
+            "model": MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "add_generation_prompt": True,
+        },
+    )["tokens"]
+
+
+def top_logprobs(
+    url: str, prompt: list[int], max_tokens: int
+) -> list[dict[int, float]]:
+    """A greedy completion alone: each position's TOP tokens and their logprobs."""
+    body = {
+        "model": MODEL,
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+        "logprobs": TOP,
+        "return_tokens_as_token_ids": True,
+        **GREEDY,
+    }
+    choice = post(url, "/v1/completions", body)["choices"][0]
+    return [
+        {int(k.split(":")[1]): v for k, v in cands.items()}
+        for cands in choice["logprobs"]["top_logprobs"]
+    ]
+
+
+def near_tie(name: str, ref: list[dict[int, float]], got: list[int]) -> bool:
+    """The outputs agree up to the first difference, where the batched token is among the
+    reference's TOP and less than TIE below its best.
+    """
+    for i, (cands, token) in enumerate(zip(ref, got)):
+        best = max(cands, key=cands.__getitem__)
+        if token == best:
+            continue
+        gap = cands[best] - cands[token] if token in cands else float("inf")
+        ok = gap < TIE
+        print(
+            f"[{'near-tie' if ok else 'DIFF'}] {name}: {i}/{len(ref)} tokens agree, then "
+            f"{token}, {gap:.3f} nats below the best token alone",
+            flush=True,
+        )
+        return ok
+    print(f"[same] {name}: {len(got)}/{len(ref)} tokens agree", flush=True)
+    return len(got) == len(ref)
+
+
 def check_isolation(url: str):
     requests = list(itertools.product(PROMPTS, LENGTHS))
-    prompts, lengths = [p for p, _ in requests], [n for _, n in requests]
-    alone = [chat(url, p, n) for p, n in requests]
+    prompts = {p: chat_ids(url, p) for p in PROMPTS}
+    alone = [top_logprobs(url, prompts[p], n) for p, n in requests]
     ok = True
     for rnd in range(2):  # the second round replays every captured trace again
         with ThreadPoolExecutor(len(requests)) as pool:
-            together = list(pool.map(chat, itertools.repeat(url), prompts, lengths))
-        for (p, n), a, b in zip(requests, alone, together):
-            ok &= compare(
-                f"concurrent round {rnd}: {p[:32]!r} x{n}", a, b, need=min(16, len(a))
+            together = list(
+                pool.map(lambda r: complete(url, prompts[r[0]], r[1]), requests)
             )
+        for (p, n), a, b in zip(requests, alone, together, strict=True):
+            ok &= near_tie(f"concurrent round {rnd}: {p[:32]!r} x{n}", a, b)
     return ok
 
 
