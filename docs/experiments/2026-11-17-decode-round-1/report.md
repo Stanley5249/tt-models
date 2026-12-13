@@ -13,7 +13,7 @@ vLLM serving (`scripts/bench.sh`, random prompts, server-default sampling). The 
 | 4 users, 512 / 256      |     4.48 -> 1.78 s |   131.5 -> 58.3 ms |               26.3 -> 61.5 |
 | 1 user, 8192 / 64       |     20.8 -> 5.37 s |    76.0 -> 37.0 ms |                 2.5 -> 8.3 |
 
-Raw files: `results/bench/baseline-5101e0e/`, `results/bench/final/`.
+Raw files: [baseline](baseline-5101e0e/) and [final](final/).
 
 Model decode latency outside vLLM, traced, host inputs in and logits out (`scripts/bench_decode.py --trace`):
 

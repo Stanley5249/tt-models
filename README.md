@@ -46,7 +46,7 @@ A new model goes in `src/tt_models/models/<name>/`, with a class that implements
 
 The suite takes about 2.5 minutes for Qwen4 and needs the N300 to itself. It checks the device KL and logits, the request lifecycle and one Pi replay against a baseline run, and `full` adds quality, all replays and long context in about 26 minutes. [AGENTS.md](AGENTS.md) lists which check fits which change.
 
-Start with the [documentation index](docs/README.md). Results go to `artifacts/` (not tracked) until they back a decision; then they move into a new doc under [docs/experiments/](docs/experiments/README.md), and README and guides link to it rather than quoting numbers.
+Start with the [documentation index](docs/README.md). Keep raw runs in `artifacts/`. Summarize decisions in [experiment records](docs/experiments/README.md) and link to them from guides.
 
 ## License
 

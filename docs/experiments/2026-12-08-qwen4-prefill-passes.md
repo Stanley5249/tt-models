@@ -4,8 +4,12 @@
 
 **Setup.** tt-models 3bb6d1 (passes) and fe04f1 (serving), vllm-tenstorrent 369258, N300d. Each pass gathers the decode layouts of weights and states into plain tensors (`ops/pages.py`), runs chunked SDPA, ttnn's chunked gated delta rule, a causal conv kernel (`ops/conv.py`) and Gemma's routed experts with the shared expert as a ninth route. The last prompt token still runs as a decode step.
 
+Generate fresh references before running the checks. These commands use the example texts at fe04f1. The original long input was not preserved with the measurements, so its exact scores may differ.
+
+    pixi run python scripts/accuracy/qwen4_kl.py reference artifacts/qwen4-kl/short.pt
+    pixi run python scripts/accuracy/qwen4_kl.py reference artifacts/qwen4-kl/long.pt --files docs/qwen4.md src/tt_models/models/qwen4/model.py --length 6144 --tail 512
     pixi run python scripts/accuracy/qwen4_kl.py device artifacts/qwen4-kl/short.pt --widths 1 --prefill 0 48 35,50
-    pixi run python scripts/accuracy/qwen4_kl.py device artifacts/qwen4-kl/long-qsa-bf16.pt --widths 1 --prefill 5632 3000,5632
+    pixi run python scripts/accuracy/qwen4_kl.py device artifacts/qwen4-kl/long.pt --widths 1 --prefill 5632 3000,5632
 
 `--prefill 35,50` prefills to 35, then rewinds the last decode step and continues with a pass that starts inside an attention grid row.
 

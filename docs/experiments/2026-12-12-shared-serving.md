@@ -1,6 +1,6 @@
 # Shared N300 serving code and request isolation
 
-Compared `c6ccffd` with `5d991d5` on the same N300d using vllm-tenstorrent `09ac209`. The local logs and JSON are in `artifacts/shared/`.
+Compared `c6ccffd` with `5d991d5` on the same N300d using vllm-tenstorrent `09ac209`.
 
 ## Scope
 

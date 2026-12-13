@@ -60,7 +60,7 @@ Variability: TPOT spread across repetitions is under 1% at every point; p99 ITL 
 
 ### Where our 18.2 ms goes [M]
 
-From the tt-scope `tracy` capture of the current code (`results/final/trace-breakdown-final.txt`, chip 0, kernel time per step), re-checked today with a blocking trace time of 15.55 ms:
+From the tt-scope `tracy` capture of the current code ([trace breakdown](../2026-11-19-decode-round-2/final/trace-breakdown-final.txt), chip 0, kernel time per step), re-checked today with a blocking trace time of 15.55 ms:
 
 | Part | ms/step | Share |
 | --- | --: | --: |
@@ -91,7 +91,7 @@ Our weight-streaming ops alone run at about 172 GB/s per chip, 60% of nominal. T
 ### Accuracy
 
 - Ours vs the fp32 HF reference of the same QAT checkpoint, teacher-forced decode, 6 seeds: top-1 78.3%, KL 0.368 **[M, from round 2]**.
-- Weight-only emulation over 512 tokens (`results/accuracy/precision_study*.json`, one run, noise ~0.05 KL) **[M]**: BFP4 experts + BFP8 dense: top-1 84.7%, KL 0.349. BFP8 everywhere: 90.2%, KL 0.131. HF BF16 compute: 91.4%, KL 0.163.
+- Weight-only emulation over 512 tokens ([precision study](../2026-11-17-weight-precision/), one run, noise ~0.05 KL) **[M]**: BFP4 experts + BFP8 dense: top-1 84.7%, KL 0.349. BFP8 everywhere: 90.2%, KL 0.131. HF BF16 compute: 91.4%, KL 0.163.
 - **[H]** The official QB2 precision (BFP8 experts, BF16 dense) should sit near or above the BFP8 row, so its logits are likely 2-3x closer to the reference than ours. The QAT checkpoint targets q4_0 (32-value blocks with a scale), not BFP4 (16-value shared exponent), so it does not guarantee BFP4 robustness.
 - Functional checks today **[M]**: decode vs prefill PCC 0.99998; four concurrent greedy requests match the same requests alone, twice (`scripts/vllm_consistency.py` PASS).
 - Official task-level evidence exists (Galaxy 26B-A4B GPQA Diamond 79.8; dedicated QB2 GPQA 9/10) **[P]**. We have none, so we cannot claim equal quality.
@@ -121,8 +121,8 @@ Missing on our side: prefix caching, chunked prefill, async decode, prefill trac
 
 ## Evidence
 
-- Serving: `results/compare/tis-match/` (vLLM bench JSON with per-request detail; `warmup` passes discarded), made by `scripts/bench_tis.sh`. Server log `logs/serve-compare.1316.log` (untracked). The server used the working tree's `pixi.toml`, which adds the gemma4 tool and reasoning parsers to `serve-gemma4`.
-- Standalone: `results/compare/standalone/` (`trace_time.txt`, `decode-b1.json`, `decode-b4.json`).
-- Official sources: `results/compare/official/` (TIS performance reference for 26B-A4B, the QB2 spec in force at the 2026-10-28 gate (TIS `4f529a6c`) and the current MTP-default spec). The QB2 gate came from tt-shield run 40120766326 at tt-metal `b6e3bd3e4a8`; the README rows cite tt-shield runs 39894754540 (Galaxy) and 39925769041 (T3K CI).
-- Estimates: `scripts/weight_traffic.py`, output in `results/compare/weight-traffic.txt`.
-- Profiles and accuracy: `results/final/`, `results/accuracy/`, `docs/decode-optimization-report.md`.
+- Serving: [tis-match/](tis-match/) (vLLM bench JSON with per-request detail; `warmup` passes discarded), made by `scripts/bench_tis.sh`. The server used the working tree's `pixi.toml`, which adds the gemma4 tool and reasoning parsers to `serve-gemma4`.
+- Standalone: [standalone/](standalone/) (`trace_time.txt`, `decode-b1.json`, `decode-b4.json`).
+- Official sources: [official/](official/) (TIS performance reference for 26B-A4B, the QB2 spec in force at the 2026-10-28 gate (TIS `4f529a6c`) and the current MTP-default spec). The QB2 gate came from tt-shield run 40120766326 at tt-metal `b6e3bd3e4a8`; the README rows cite tt-shield runs 39894754540 (Galaxy) and 39925769041 (T3K CI).
+- Estimates: `scripts/weight_traffic.py`, output in [weight-traffic.txt](weight-traffic.txt).
+- Profiles and accuracy: [decode report](../2026-11-19-decode-round-2/report.md) and [accuracy study](../2026-11-17-weight-precision/).

@@ -30,4 +30,4 @@ At four clients, mean TTFT per run ranged from 828 to 923 ms on Rust and from 1,
 
 **Budget decision.** Keep 1,024 tokens. In the two runs with matching seeds, 512 tokens lowered throughput by 24% and made pauses more frequent despite shorter individual prefill steps. The runs used the workstation's existing `powersave` governor, so the result applies to this workload and machine setup.
 
-**Data.** [Per-run metrics and step counts](2026-12-05-gemma4-serving-frontend/results.json). Raw client results and server logs are in the serving checkout's `artifacts/frontend/`.
+**Data.** [Per-run metrics and step counts](2026-12-05-gemma4-serving-frontend/results.json).

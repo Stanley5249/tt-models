@@ -1,6 +1,6 @@
 # Experiments
 
-One file per decision, named `YYYY-MM-DD-short-topic.md` after the day the decision was made. Data the doc cites sits in the folder of the same name. Keep measured results and their conditions in the experiment record. Reports can cite selected results. README and serving docs link to the records.
+One file per decision, named `YYYY-MM-DD-short-topic.md` after the day the decision was made. Write the result in Markdown. Add a matching folder only for small files needed to check the decision or reproduce a regression. Keep measured results and their conditions in the experiment record. Reports can cite selected results. README and serving docs link to the records.
 
 For the integrated Gemma 4 backend, start with [the integration record](2026-11-29-gemma4-integration.md). For Qwen4, start with [the consolidation record](2026-12-08-qwen4-consolidation.md), then [round 11](2026-12-12-qwen4-round-11.md), the latest optimization round, which links back to the earlier rounds. [The validation suite record](2026-12-13-validation-suite.md) explains how changes are checked now. For the earlier profiling work, start with [the optimization reports](../reports/README.md).
 
@@ -18,7 +18,7 @@ For the integrated Gemma 4 backend, start with [the integration record](2026-11-
 
     **Data.** `<same-name folder>/` or none.
 
-A doc is a record of its day. When a later change makes one obsolete, add a new doc that links back rather than editing the old numbers. Scripts that only served one experiment are removed from `scripts/`; the doc names the commit where they last existed (`git show <commit>:<path>`). Reports kept in a data folder cite script and result paths as they were at their commit.
+A doc is a record of its day. When a later change makes one obsolete, add a new doc that links back rather than editing the old numbers. Scripts that only served one experiment are removed from `scripts/`; the doc names the commit where they last existed (`git show <commit>:<path>`). Link to tracked evidence. Commands that read generated inputs must show how to create them.
 
 The measurement rules every doc follows:
 

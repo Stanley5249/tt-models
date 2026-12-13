@@ -17,13 +17,13 @@ Host for every number below: power profile `performance`, governor `performance`
 | vLLM 4 users, 512 / 256: TPOT, output tok/s | 58.2 ms, 61.7 | 58.8 ms, 60.9 |
 | Prefill 2048 tokens, standalone | 1.455 s | 1.509 s |
 
-Files: `results/final/` (standalone, trace breakdowns), `results/bench/final-base` and `results/bench/final` (vLLM, `vllm bench serve` format).
+Files: [final](final/) (standalone, trace breakdowns), [baseline](final-base/) and [final](final-serving/) (vLLM, `vllm bench serve` format).
 
 All the work targets batch 1. Batch 4 runs the old path and pays ~2% for the padded down weights the streams need; TTFT pays ~4% for the same reason (prefill slices the padding off).
 
 ## Correctness
 
-- Decode 4 segments x 128 steps teacher-forced against the fp32 HF reference, 6 seeds (seed 0 unperturbed, 1-5 with 2^-9 embedding noise; one run moves 0.04-0.07 KL): baseline top-1 77.7%, KL 0.387, top-5 overlap 3.58; final 78.3%, 0.368, 3.60. Files `results/accuracy/decode4x128-{wo-mlp,base-r2,final}-p*.json`. The FP32 residual stream and the more exact router (below) likely explain the small improvement.
+- Decode 4 segments x 128 steps teacher-forced against the fp32 HF reference, 6 seeds (seed 0 unperturbed, 1-5 with 2^-9 embedding noise; one run moves 0.04-0.07 KL): baseline top-1 77.7%, KL 0.387, top-5 overlap 3.58; final 78.3%, 0.368, 3.60. See the [initial baseline seeds](../2026-11-17-accuracy-noise-floor/) and the `decode4x128-base-r2` and `decode4x128-final` files beside this report. The FP32 residual stream and the more exact router (below) likely explain the small improvement.
 - `tests/smoke_consistency.py`: decode vs prefill PCC 0.99998 (b1), 0.99999 (b4), 0.99998 (1100-token sliding ring).
 - `scripts/greedy_check.py`: 4 chat prompts match the baseline's greedy tokens up to the end-of-turn token.
 - vLLM: `scripts/vllm_consistency.py` PASS (4 concurrent greedy requests equal the same requests alone).
@@ -57,7 +57,7 @@ Blocking trace execution at batch 1 after each step (measured at commit time):
 
 ## Ranked bottlenecks
 
-Per-layer device time on chip 0 (mean of 30 layers, `results/final/trace-breakdown-*.txt`):
+Per-layer device time on chip 0 (mean of 30 layers, [trace breakdowns](final/)):
 
 | Cost | Before (947 us/layer) | After (432 us/layer) |
 | --- | --: | --: |
@@ -103,7 +103,9 @@ Next steps, in expected value: on-device sampling (host), fusing the tails into 
     pixi run python scripts/trace_breakdown.py artifacts/runs/<run> --layer-ops 18 --head-ops 0
     pixi run python scripts/compare.py --decode-steps 128 --offsets 0 1024 2048 3072 --trace --perturb <seed>
     pixi run python tests/smoke_consistency.py --prompt-len 64 [--batch 4 | --prompt-len 1100]
-    pixi run python scripts/greedy_check.py --compare results/greedy/base.json
+    # Use the check script from f158df1 in both checkouts, with the same output path.
+    pixi run python scripts/greedy_check.py --save "$BASELINE_JSON"     # baseline
+    pixi run python scripts/greedy_check.py --compare "$BASELINE_JSON"  # candidate
     pixi run python scripts/soak.py
     pixi run serve-gemma4   # then: pixi run bash scripts/bench.sh <label>; pixi run python scripts/vllm_consistency.py
 

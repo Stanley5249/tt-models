@@ -21,4 +21,4 @@ Tokens/s per user is 1000 / mean TPOT. The runs of a point differed by less than
 
 **Decision.** These greedy points are the current serving numbers of the backend.
 
-**Data.** `2026-12-01-gemma4-serving/serving.json`: TPOT, TTFT, output throughput, p99 gap and failures per run, as in the integration's `serving.json`. The raw client files stay in `artifacts/serve/latest-1201/` (not tracked), because they hold the generated texts.
+**Data.** `2026-12-01-gemma4-serving/serving.json`: TPOT, TTFT, output throughput, p99 gap and failures per run, as in the integration's `serving.json`.

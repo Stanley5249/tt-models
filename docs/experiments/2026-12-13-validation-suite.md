@@ -62,7 +62,7 @@ The 50% target was not reachable without removing features. Kernels are 35% of t
 
 Kept. `scripts/suite.py` replaces `regress.py` and the per-round shell scripts. It refuses to start while another process holds the device or the port, stops the server with SIGTERM to `vllm serve`, and writes `results.json` with the commit, each step's time and the metrics. The candidate merges into `main`.
 
-Raw tt-scope captures under `artifacts/runs/` took 126 GB of the root disk, which was 93% full; they and five weight caches of retired checkpoint variants (90 GB) were deleted. The records keep the conclusions.
+Raw tt-scope captures took 126 GB of the root disk, which was 93% full; they and five weight caches of retired checkpoint variants (90 GB) were deleted. The records keep the conclusions.
 
 After the merge, `8341c12` installs vLLM from a prebuilt wheel of the same revision, `d865a2`, so a lock change no longer builds vLLM with cargo. The quick tiers for Qwen4 (134 s) and Gemma 4 (131 s) repeated the device logits exactly, and the replay and decode speeds stayed within 1% (`wheel-quick.json`, `wheel-gemma-quick.json`). The two rejected scheduler changes of the shared-serving record and the traced prefill of round 8 are now the tags `archive/qwen4-shared-serving` and `archive/qwen4-prefill-trace`.
 

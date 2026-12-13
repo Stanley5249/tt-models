@@ -46,4 +46,4 @@ The serving numbers above, except `new-fixed`, ran with the broken warmup. Greed
 
 **Decision.** Kept: the new backend matches the old one at every serving point and in the 1-client agentic run, and the 4-client agentic runs show no difference larger than their run-to-run noise. The old plugin is removed on this branch.
 
-**Data.** `2026-12-05-vllm-tenstorrent-backend/results.json`: per-run TTFT, TPOT, p99 gap, throughput and failures for `old-py`, `new-rs`, `new-grid2` and `new-fixed`, and every agentic run's summary with its count of gaps over 100 ms. It leaves out the `new-grid` attempts, whose host ran tests during the benchmark. The raw client files stay in `artifacts/serve/` and `artifacts/agentic/` (not tracked).
+**Data.** `2026-12-05-vllm-tenstorrent-backend/results.json`: per-run TTFT, TPOT, p99 gap, throughput and failures for `old-py`, `new-rs`, `new-grid2` and `new-fixed`, and every agentic run's summary with its count of gaps over 100 ms. It leaves out the `new-grid` attempts, whose host ran tests during the benchmark.

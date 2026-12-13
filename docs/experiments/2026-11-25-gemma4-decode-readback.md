@@ -56,4 +56,4 @@ The same-day FP32 reference comparison used `scripts/accuracy/compare.py --decod
 
 Full-vocabulary sampled readback and routed-expert DRAM traffic remain the largest opportunities at high concurrency. A single-user device optimization has to improve QKV, the boundary operations, or the LM head enough to beat the measured spread. The shorter greedy readback requires no extra trace or quantization.
 
-**Data.** [Serving repetitions](2026-11-25-gemma4-decode-readback/serving.json) and [FP32 reference repetitions](2026-11-25-gemma4-decode-readback/reference.json). Raw benchmark outputs and logs are in `artifacts/serve/session1125-base`, `artifacts/serve/session1125-final`, and `artifacts/session-1125`. The four fresh tt-scope captures under `artifacts/runs` have names ending in `session1125-b1`, `session1125-b16`, `session1125-memory`, and `session1125-noc`.
+**Data.** [Serving repetitions](2026-11-25-gemma4-decode-readback/serving.json) and [FP32 reference repetitions](2026-11-25-gemma4-decode-readback/reference.json).

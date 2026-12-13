@@ -69,4 +69,4 @@ Tried and not kept:
 
 **Decision.** All seven changes kept; `serve-gemma4` serves 16 users. Review by Sol 6.2 (medium) found a write past the q/k RoPE scratch buffer and a torch thread-count race (`b989662`), the Q4_0 prefill routing (`53cd396`), and an SDPA chunk that could read past an odd-width page table, a doubled host copy of the LM head weight and an unused dispatch branch (`4750c35`); all fixed.
 
-**Data.** `2026-11-23-decode-serving-round-3/`: `decode/` (the final standalone runs), `accuracy/` (per-change runs, named after the change), `serve/<label>/` (bench results and `summary.txt`). The earlier per-change runs were logs in `artifacts/`.
+**Data.** `2026-11-23-decode-serving-round-3/`: `decode/` (the final standalone runs), `accuracy/` (per-change runs, named after the change), `serve/<label>/` (bench results and `summary.txt`).

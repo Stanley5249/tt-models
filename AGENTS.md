@@ -17,7 +17,7 @@ Let `scripts/suite.py` stop its own server. For manual runs, follow [Stopping th
 | Kernels and ops | `pixi run pytest -m device` | 3 min |
 | Before merging to main, or a performance claim | `py scripts/suite.py full <out> --baseline <base>` | 26 min |
 
-Make the baseline from `main` with a worktree and `--src .agents/worktrees/baseline`. To check a vllm-tenstorrent change before pinning it, prefix the command with `PYTHONPATH=<vllm-tenstorrent checkout>/src`, so the server imports that checkout instead of the pinned copy; a change to its dependencies or entry points needs a real install. The suite exits nonzero on a failed step or a regression, and keeps every log in `<out>`. `results.json` there is the record to cite.
+Make the baseline from `main` with a worktree and `--src .agents/worktrees/baseline`. To check a vllm-tenstorrent change before pinning it, prefix the command with `PYTHONPATH=<vllm-tenstorrent checkout>/src`, so the server imports that checkout instead of the pinned copy; a change to its dependencies or entry points needs a real install. The suite exits nonzero on a failed step or a regression, and keeps every log in `<out>`. Use its `results.json` to extract the metrics for the record.
 
 ## Configuration
 
@@ -27,7 +27,8 @@ Follow the [backend configuration rules](https://github.com/Stanley5249/vllm-ten
 
 - Review changed prose with `unslop` when available.
 - Use [docs/glossary.md](docs/glossary.md) for shared terminology. Define terms there and explain them briefly on first use when a report needs it.
-- Keep runs under `artifacts/`. Save the suite's `results.json` with the [experiment record](docs/experiments/README.md). Delete raw profiler captures after verifying the record contains the evidence it cites.
+- Keep runs under `artifacts/`. Include only the suite metrics needed for the [experiment record](docs/experiments/README.md).
+- Follow the [evidence and cleanup rules](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/references/profiling.md#keep-evidence-for-a-decision). Verify that a clean checkout suffices to review the result. You may remove obsolete outputs from earlier runs under those rules.
 
 ## Privacy
 
