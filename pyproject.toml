@@ -72,9 +72,8 @@ tt-models = { path = ".", editable = true }
 tt-scope = { git = "https://github.com/Stanley5249/tt-scope.git", tag = "v0.6.0", extras = [
   "stable",
 ] }
-# The vLLM platform: Model Runner V2 on Tenstorrent devices. GitHub access to
-# the private repository is required to install this dependency.
-vllm-tenstorrent = { git = "https://github.com/Stanley5249/vllm-tenstorrent.git", rev = "09ac20996bebd61067ca5b2ab50350e3862b00e1" }
+# The vLLM platform: Model Runner V2 on Tenstorrent devices.
+vllm-tenstorrent = { git = "https://github.com/Stanley5249/vllm-tenstorrent.git", rev = "dd348dd68f1456cbf80fbdf56a9142d559073f47" }
 # Upstream main d865a2 with Model Runner V2 and the Rust frontend, the
 # revision vllm-tenstorrent is tested with, as an `empty` target wheel.
 vllm = { url = "https://github.com/Stanley5249/vllm-tenstorrent/releases/download/vllm-build-d865a269/vllm-0.35.0rc1.dev271%2Bgd865a269a.empty-cp312-cp312-linux_x86_64.whl" }
