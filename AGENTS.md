@@ -1,5 +1,7 @@
 # tt-models
 
+Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/SKILL.md) for TTNN bring-up, kernel debugging, profiling and model validation.
+
 ## Checks
 
 Every device check needs the N300 to itself. `py` stands for `pixi run python`.
@@ -28,10 +30,8 @@ Follow vllm-tenstorrent's configuration rules in its `AGENTS.md`: vLLM settings 
 
 The repository is public. Commit authorship and the local paths in experiment logs are public on purpose. Never commit tokens, credentials or `.env`.
 
-## Common mistakes
+## N300 access
 
-Seen on this machine; the root causes are unknown.
-
-- After a server stops, the next device job can fail at init with "Timeout waiting for Ethernet core service remote IO request". Reset the card with `tt-smi -r` and log the reset in `logs/card-resets.log`.
-- A host-only ttnn conversion, such as `ttnn.from_torch(..., dtype=ttnn.bfloat4_b)` without a device, starts the device cluster and can break a device job running next to it. CPU-only code emulates BFP formats in torch instead, as `scripts/accuracy/head_bound.py` did at `787eb71`.
-- To stop a server that the suite did not start, send SIGTERM to the Python `vllm serve` process (`pgrep -f 'bin/vllm serve'`). Killing a wrapper such as `just` or the port's listener, the Rust frontend `vllm-rs`, leaves the engine holding the device. Then check that no `EngineCore` remains and the port is free.
+- Emulate BFP formats in torch for CPU-only checks. Even a host conversion with `ttnn.from_torch` can start the cluster on this setup.
+- Let `scripts/suite.py` stop its own server. For a [manual server](docs/serving.md#stopping-the-server), signal only the Python `vllm serve` process you started.
+- If the next device job fails at startup with "Timeout waiting for Ethernet core service remote IO request", check that the card is idle before resetting it with `tt-smi -r`. Log the reset in `logs/card-resets.log`.

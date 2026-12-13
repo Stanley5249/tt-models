@@ -3,8 +3,13 @@
 The [Gemma 4 integration](experiments/2026-11-29-gemma4-integration.md) runs on [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent). The serving recipe uses vLLM's Python frontend by default. Set `VLLM_USE_RUST_FRONTEND=1` to use Rust. See the [frontend comparison](experiments/2026-12-05-gemma4-serving-frontend.md) and the [backend comparison](experiments/2026-12-05-vllm-tenstorrent-backend.md) for measurements.
 
     just serve-gemma4                                # 127.0.0.1:8000, model "gemma4"
-    pixi run python scripts/serve/serve_check.py     # request lifecycle checks
-    kill $(pgrep -f 'bin/vllm serve')                # stop: the engine closes the mesh within --shutdown-timeout
+    pixi run python scripts/serve/serve_check.py     # run in a second terminal
+
+## Stopping the server
+
+For a manual run, identify the Python `vllm serve` process under your `just serve-gemma4` or `just serve-qwen4` launch. Use `ps -u "$USER" -o pid,ppid,tty,args --forest` to verify the process tree and model. If you cannot distinguish your server from another run, stop here.
+
+Send `kill -TERM <pid>` to that Python process. Stopping only the launcher or the optional Rust listener can leave `EngineCore` holding the N300. Allow the configured `--shutdown-timeout` for cleanup, then verify that the server's workers have exited and the port and card are free.
 
 ## Architecture
 
