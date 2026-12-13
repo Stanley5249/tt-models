@@ -3,7 +3,6 @@
   "layers": 30,
   "prompt_len": 128,
   "decode_steps": 128,
-  "out": "/home/st418/repo/tt-models/.agents/worktrees/gemma4-accuracy/artifacts/acc/base-p3.json",
   "trace": true,
   "offsets": [
    0,

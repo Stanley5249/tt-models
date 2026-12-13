@@ -4,6 +4,8 @@ One file per decision, named `YYYY-MM-DD-short-topic.md` after the day the decis
 
 For the integrated Gemma 4 backend, start with [the integration record](2026-11-29-gemma4-integration.md). For Qwen4, start with [the consolidation record](2026-12-08-qwen4-consolidation.md), then [round 11](2026-12-12-qwen4-round-11.md), the latest optimization round, which links back to the earlier rounds. [The validation suite record](2026-12-13-validation-suite.md) explains how changes are checked now. For the earlier profiling work, start with [the optimization reports](../reports/README.md).
 
+Saved results omit local output paths. A model or tokenizer ID followed by `@revision` identifies the Hugging Face snapshot used in the run.
+
 ## Record a decision
 
     # Title

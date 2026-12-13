@@ -13,8 +13,7 @@
   "message_max": "1024",
   "output_tokens": "128",
   "temperature": "0.0",
-  "seed": "0",
-  "out": "artifacts/agentic-qwen4"
+  "seed": "0"
  },
  "wall_s": 156.94751236999582,
  "summary": {

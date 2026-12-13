@@ -3,7 +3,6 @@
   "layers": 30,
   "prompt_len": 128,
   "decode_steps": 128,
-  "out": "artifacts/gemma-regress/kl-main.json",
   "trace": true,
   "offsets": [
    0,

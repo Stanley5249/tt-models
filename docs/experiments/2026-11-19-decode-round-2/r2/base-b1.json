@@ -5,8 +5,7 @@
   "steps": 32,
   "trace": true,
   "layers": null,
-  "precision": "",
-  "out": "results/decode/r2/base-b1.json"
+  "precision": ""
  },
  "median_ms": 33.0,
  "mean_ms": 33.09,

@@ -3,7 +3,6 @@
   "layers": 30,
   "prompt_len": 128,
   "decode_steps": 128,
-  "out": "/home/st418/repo/tt-models/.agents/worktrees/gemma4-accuracy/artifacts/acc/mixed-p0.json",
   "trace": true,
   "offsets": [
    0,
@@ -14,7 +13,7 @@
   "batch": 1,
   "perturb": 0,
   "precision": "",
-  "model": "/mnt/tt-data/checkpoints/gemma4-xylolabs-experts"
+  "model": "Google Gemma 4 with Xylolabs bfp4-mlp experts and router.per_expert_scale"
  },
  "rows": [
   {

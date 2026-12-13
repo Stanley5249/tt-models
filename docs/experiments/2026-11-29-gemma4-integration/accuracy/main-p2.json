@@ -3,7 +3,6 @@
   "layers": 30,
   "prompt_len": 128,
   "decode_steps": 128,
-  "out": "artifacts/integration/accuracy/main-p2.json",
   "trace": true,
   "offsets": [
    0,

@@ -3,7 +3,6 @@
   "layers": 30,
   "prompt_len": 128,
   "decode_steps": 128,
-  "out": "/home/st418/repo/tt-vllm/results/accuracy/decode128-base.json",
   "trace": true
  },
  "rows": [

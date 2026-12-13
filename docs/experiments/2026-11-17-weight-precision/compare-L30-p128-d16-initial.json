@@ -2,8 +2,7 @@
  "args": {
   "layers": 30,
   "prompt_len": 128,
-  "decode_steps": 16,
-  "out": "results/accuracy/compare-L30-p128-d16-initial.json"
+  "decode_steps": 16
  },
  "rows": [
   {

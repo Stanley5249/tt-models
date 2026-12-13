@@ -13,8 +13,7 @@
   "message_max": "1024",
   "output_tokens": "128",
   "temperature": "0.0",
-  "seed": "0",
-  "out": "/tmp/claude-1002/ag"
+  "seed": "0"
  },
  "wall_s": 72.2834470289963,
  "summary": {

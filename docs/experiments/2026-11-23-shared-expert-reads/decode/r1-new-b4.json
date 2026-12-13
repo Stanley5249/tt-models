@@ -5,8 +5,7 @@
   "steps": 128,
   "trace": true,
   "layers": null,
-  "precision": "",
-  "out": "artifacts/opt/r1-new-b4.json"
+  "precision": ""
  },
  "median_ms": 26.01,
  "mean_ms": 26.06,

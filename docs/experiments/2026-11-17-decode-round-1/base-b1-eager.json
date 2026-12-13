@@ -5,8 +5,7 @@
   "steps": 32,
   "trace": false,
   "layers": null,
-  "precision": "",
-  "out": "results/decode/base-b1-eager.json"
+  "precision": ""
  },
  "median_ms": 68.18,
  "mean_ms": 68.23,

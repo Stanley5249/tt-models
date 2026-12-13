@@ -85,8 +85,7 @@
     "message_max": "1024",
     "output_tokens": "128",
     "temperature": "0.0",
-    "seed": "0",
-    "out": "artifacts/agentic"
+    "seed": "0"
    },
    "wall_s": 67.05638369300868,
    "summary": {
@@ -127,8 +126,7 @@
     "message_max": "1024",
     "output_tokens": "128",
     "temperature": "0.0",
-    "seed": "0",
-    "out": "artifacts/agentic"
+    "seed": "0"
    },
    "wall_s": 58.67110224699718,
    "summary": {

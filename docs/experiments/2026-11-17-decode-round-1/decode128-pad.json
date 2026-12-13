@@ -3,7 +3,6 @@
   "layers": 30,
   "prompt_len": 128,
   "decode_steps": 128,
-  "out": "results/accuracy/decode128-pad.json",
   "trace": true
  },
  "rows": [

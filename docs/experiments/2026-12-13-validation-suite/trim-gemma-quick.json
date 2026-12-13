@@ -25,7 +25,7 @@
   }
  },
  "serve_args": [],
- "pythonpath": "/home/st418/repo/vllm-tenstorrent/src",
+ "pythonpath": "../vllm-tenstorrent/src",
  "model": "gemma4",
  "kl": {
   "gemma": {

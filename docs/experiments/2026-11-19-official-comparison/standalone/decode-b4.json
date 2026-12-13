@@ -5,8 +5,7 @@
   "steps": 128,
   "trace": true,
   "layers": null,
-  "precision": "",
-  "out": "results/compare/standalone/decode-b4.json"
+  "precision": ""
  },
  "median_ms": 56.64,
  "mean_ms": 56.6,

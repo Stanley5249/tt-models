@@ -3,7 +3,6 @@
   "layers": 30,
   "prompt_len": 128,
   "decode_steps": 128,
-  "out": "/tmp/claude-1002/-home-st418-repo-tt-vllm/254367da-5c7b-4483-bf8d-1a399f283ea5/scratchpad/b2-head-ttnnar.json",
   "trace": true,
   "offsets": [
    0,

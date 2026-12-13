@@ -3,7 +3,7 @@
   "label": "qwen4-prefix-4k",
   "base_url": "http://127.0.0.1:8123",
   "model": "qwen4",
-  "tokenizer": "/home/st418/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+  "tokenizer": "Qwen/Qwen4-35B-A3B@e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
   "trust_remote_code": "True",
   "clients": "1",
   "conversations": "2",
@@ -13,8 +13,7 @@
   "message_max": "128",
   "output_tokens": "16",
   "temperature": "0.0",
-  "seed": "0",
-  "out": "/tmp/q4-n300-agentic"
+  "seed": "0"
  },
  "wall_s": 180.11028234900004,
  "summary": {

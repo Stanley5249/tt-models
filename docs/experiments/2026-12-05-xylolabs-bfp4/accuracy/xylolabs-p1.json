@@ -3,7 +3,6 @@
   "layers": 30,
   "prompt_len": 128,
   "decode_steps": 128,
-  "out": "artifacts/xylolabs/cand-p1.json",
   "trace": true,
   "offsets": [
    0,
@@ -14,7 +13,7 @@
   "batch": 1,
   "perturb": 1,
   "precision": "",
-  "model": "/home/st418/.cache/huggingface/hub/models--Xylolabs--gemma-4-26B-A4B-it-qat-q4_0-unquantized-Tenstorrent-Tensix/snapshots/2a871af8a6449b380b33a6aed591b814c25a0982/bfp4-mlp"
+  "model": "Xylolabs/gemma-4-26B-A4B-it-qat-q4_0-unquantized-Tenstorrent-Tensix@2a871af8a6449b380b33a6aed591b814c25a0982/bfp4-mlp"
  },
  "rows": [
   {
