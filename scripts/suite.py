@@ -4,6 +4,7 @@ server with request checks and Pi replays, compared against a baseline run.
     pixi run python scripts/suite.py quick artifacts/suite/<label> [--baseline artifacts/suite/<base>]
     pixi run python scripts/suite.py full artifacts/suite/<label> [--baseline ...] [-- <serve args>]
 
+- kl, about 30 seconds: only the KL step of quick, for changes that must keep the numerics;
 - quick, about 4 minutes: KL of the four short texts at width 4, then `just serve-qwen4`, the
   lifecycle checks and one replay of the Pi fix-bug session;
 - full, about 40 minutes: KL of the short texts at widths 1, 2, 4 and 8 and of the long text,
@@ -36,7 +37,7 @@ SCRIPTS = ROOT / "scripts"
 KL_TEXTS = ROOT / "cache/qwen4-kl"
 DEVICE = "/dev/tenstorrent/0"
 # A single replay from a fresh server repeated within 1%; the medians of three within 0.5%.
-REPLAY_TOLERANCE = {"quick": 0.03, "full": 0.02}
+REPLAY_TOLERANCE = {"kl": 0.03, "quick": 0.03, "full": 0.02}
 KL_TOLERANCE = 0.02  # relative; the device is deterministic, so any change shows
 TOP1_TOLERANCE = 0.01
 DECODE_TOLERANCE = 0.03  # Gemma's mean step time, from 100 steps after warm-up
@@ -92,8 +93,11 @@ class Server:
             if b"bin/vllm serve" in cmd:
                 os.kill(pid, signal.SIGTERM)
         t0 = time.perf_counter()
-        while self.pids() and time.perf_counter() - t0 < timeout:
-            time.sleep(1)
+        # Reaping `just` matters: as a zombie it would stay in the session's process list.
+        while (
+            self.proc.poll() is None or self.pids()
+        ) and time.perf_counter() - t0 < timeout:
+            time.sleep(0.5)
         for pid in self.pids():
             os.kill(pid, signal.SIGKILL)
         self.proc.wait()
@@ -379,9 +383,29 @@ def server_steps(suite: Suite, url: str, model: str, *, full: bool) -> None:
         suite.replay(url, "fix-bug", 1)
 
 
+def serve(suite: Suite, args: argparse.Namespace, *, full: bool) -> None:
+    server = Server(args.model, args.serve_args, args.out / "server.log", args.port)
+    try:
+        suite.results["steps"]["serve"] = {
+            "exit": 0,
+            "seconds": round(server.wait(), 1),
+        }
+        server_steps(suite, server.url, args.model, full=full)
+    except (RuntimeError, TimeoutError) as error:
+        print(error, file=sys.stderr)
+        suite.failed.append("serve")
+    finally:
+        t0 = time.perf_counter()
+        server.stop()
+        suite.results["steps"]["stop"] = {
+            "exit": 0,
+            "seconds": round(time.perf_counter() - t0, 1),
+        }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("tier", choices=["quick", "full"])
+    ap.add_argument("tier", choices=["kl", "quick", "full"])
     ap.add_argument("--model", choices=["qwen4", "gemma4"], default="qwen4")
     ap.add_argument("out", type=Path)
     ap.add_argument("--baseline", type=Path, help="an earlier run's directory")
@@ -410,23 +434,14 @@ def main() -> None:
     if gemma:
         if not args.no_kl:
             suite.gemma_kl(["0", "1024", "2048", "3072"] if full else ["0", "1024"])
-        suite.gemma_decode()
+        if args.tier != "kl":
+            suite.gemma_decode()
     elif not args.no_kl:
         suite.kl(
             {"short": ["1", "2", "4", "8"], "long": ["4"]} if full else {"short": ["4"]}
         )
-    server = Server(args.model, args.serve_args, args.out / "server.log", args.port)
-    try:
-        suite.results["steps"]["serve"] = {
-            "exit": 0,
-            "seconds": round(server.wait(), 1),
-        }
-        server_steps(suite, server.url, args.model, full=full)
-    except (RuntimeError, TimeoutError) as error:
-        print(error, file=sys.stderr)
-        suite.failed.append("serve")
-    finally:
-        server.stop()
+    if args.tier != "kl":
+        serve(suite, args, full=full)
     suite.results["seconds"] = round(time.perf_counter() - t0)
     suite.results["failed"] = suite.failed
     worse: list[str] = []
@@ -436,6 +451,11 @@ def main() -> None:
         suite.results["same_logits"] = same_logits(
             args.out, args.baseline, suite.results, base
         )
+        if args.tier == "kl" and any(
+            v is False or (not isinstance(v, bool) and v != 0)
+            for v in suite.results["same_logits"].values()
+        ):
+            worse.append("same_logits")
         suite.results["worse"] = worse
         print("max KL to the baseline's device logits:", suite.results["same_logits"])
     (args.out / "results.json").write_text(json.dumps(suite.results, indent=1) + "\n")
