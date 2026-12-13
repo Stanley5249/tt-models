@@ -5,12 +5,14 @@ annealing with a fixed seed such that concurrent streams share as few links as p
 short: the latency of a read counts, because only few reads are in flight.
 """
 
+import functools
 import math
 import random
 from collections import Counter
 from dataclasses import dataclass
 
 NOC_X, NOC_Y = 10, 12  # the NoC torus of a Wormhole chip
+STEPS = 40000  # annealing steps of a search
 
 
 def links(source: tuple, target: tuple, noc: int) -> list[tuple]:
@@ -42,7 +44,7 @@ def links(source: tuple, target: tuple, noc: int) -> list[tuple]:
     return out
 
 
-@dataclass
+@dataclass(frozen=True)
 class Streams:
     """Per bank b: `workers[b][w]` read from it over NoC w % 2, or get its data from `prefetch[b]`,
     which reads over NoC `prefetch_noc[b]` and writes over the other one."""
@@ -131,9 +133,21 @@ class _Annealer:
 
 
 def choose_streams(banks: list, coords: dict, decode: list, spare: list) -> Streams:
-    """coords: {logical core: physical core}; workers come from `decode`, prefetchers from `spare`."""
-    annealer = _Annealer(banks, coords, decode, spare)
-    annealer.run(steps=40000)
+    """coords: {logical core: physical core}; workers come from `decode`, prefetchers from `spare`.
+
+    The search has a fixed seed, so equal inputs give equal streams. It takes about 2.5 s of
+    host time per chip, so a process that builds several models, such as the device tests,
+    searches once per chip.
+    """
+    return _choose(
+        tuple(banks), tuple(sorted(coords.items())), tuple(decode), tuple(spare)
+    )
+
+
+@functools.cache
+def _choose(banks: tuple, coords: tuple, decode: tuple, spare: tuple) -> Streams:
+    annealer = _Annealer(list(banks), dict(coords), list(decode), list(spare))
+    annealer.run(steps=STEPS)
     state, n = annealer.state, len(banks)
     return Streams(
         [[state["worker", b, w] for w in range(2)] for b in range(n)],

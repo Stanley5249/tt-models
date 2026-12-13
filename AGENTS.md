@@ -16,7 +16,7 @@ Reset only an idle card. Record the reason, action and outcome in the session no
 | Qwen4 code that must keep its numerics | `py scripts/suite.py kl <out> --baseline <base>`, which fails unless the device logits repeat | 30 s |
 | Qwen4 model or serving code | `py scripts/suite.py quick <out> --baseline <base>` | 2.5 min |
 | Gemma 4 or shared code | `py scripts/suite.py quick <out> --model gemma4 --baseline <base>` | 2 min |
-| Kernels and ops | `pixi run pytest -m device` | 3 min |
+| Kernels and ops | `pixi run pytest -m device` | 50 s |
 | Before merging to main, or a performance claim | `py scripts/suite.py full <out> --baseline <base>` | 26 min |
 
 Make the baseline from `main` with a worktree and `--src .agents/worktrees/baseline`. To check a vllm-tenstorrent change before pinning it, prefix the command with `PYTHONPATH=<vllm-tenstorrent checkout>/src`, so the server imports that checkout instead of the pinned copy; a change to its dependencies or entry points needs a real install. The suite exits nonzero on a failed step or a regression, and keeps every log in `<out>`. It prints each step's output as it arrives and a heartbeat every minute with the engine's steps and requests from `/metrics`. A step whose requests see no engine step for 5 minutes stops as stalled. This needs `/metrics` to answer; otherwise the step's timeout applies. Before stopping, the suite asks EngineCore to print its stacks into `server.log` if the worker registered the signal, which the pinned vllm-tenstorrent does not do yet. Use the `PYTHONPATH` override above for stack dumps and check for the worker's "Send SIGUSR1" line. Record which runner each side of a comparison loaded, and use the same one for both. Use its `results.json` to extract the metrics for the record.

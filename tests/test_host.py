@@ -147,3 +147,26 @@ def test_gemma4_config_rejects_unknown_keys():
     assert Gemma4Config.model_validate({"kv_pool_gib": "0.2"}).kv_pool_gib == 0.2
     with pytest.raises(ValidationError):
         Gemma4Config.model_validate({"kv_pool": 1})
+
+
+def test_stream_choice_is_cached_and_unchanged(monkeypatch: pytest.MonkeyPatch):
+    from tt_models.common.ops import routes
+
+    monkeypatch.setattr(routes, "STEPS", 2000)
+    banks = [(0, 0), (0, 11), (5, 0), (5, 11)]
+    workers = [(x, y) for y in range(3) for x in range(4)]
+    spare = [(4, y) for y in range(4)]
+    coords = {c: (c[0] + 1, c[1] + 1) for c in workers + spare}
+    routes._choose.cache_clear()
+    first = routes.choose_streams(banks, coords, workers, spare)
+    again = routes.choose_streams(banks, dict(reversed(coords.items())), workers, spare)
+    assert again is first
+    annealer = routes._Annealer(banks, coords, workers, spare)
+    annealer.run(steps=2000)
+    n = len(banks)
+    assert first.workers == [
+        [annealer.state["worker", b, w] for w in range(2)] for b in range(n)
+    ]
+    assert first.prefetch == [annealer.state["prefetch", b, 0] for b in range(n)]
+    assert first.prefetch_noc == [annealer.state["noc", b, 0] for b in range(n)]
+    routes._choose.cache_clear()
