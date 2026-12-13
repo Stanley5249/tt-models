@@ -3,10 +3,12 @@ set dotenv-load
 
 host := env("HOST", "127.0.0.1")
 port := env("PORT", "8000")
+# Optional command to run before vllm serve in the Pixi environment.
+launcher := env("LAUNCHER", "")
 
 # Serve Gemma 4 26B-A4B as model "gemma4"; extra vllm serve flags pass through.
 serve-gemma4 checkpoint="google/gemma-4-26B-A4B-it" *args:
-    pixi run vllm serve "{{ checkpoint }}" \
+    pixi run {{ launcher }} vllm serve "{{ checkpoint }}" \
         --host "{{ host }}" \
         --port "{{ port }}" \
         --served-model-name gemma4 \
@@ -27,7 +29,7 @@ serve-gemma4 checkpoint="google/gemma-4-26B-A4B-it" *args:
 # 160K for 4 and 64K for 8; prompts run in chunks of up to 1024 tokens, so other requests decode between their passes;
 # extra vllm serve flags pass through.
 serve-qwen4 drafts="3" seqs="4" checkpoint="Qwen/Qwen4-35B-A3B" revision="e45bb9529f2e6c3f4c2c91984926a3e1619f296d" *args:
-    OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 pixi run vllm serve "{{ checkpoint }}" \
+    OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 pixi run {{ launcher }} vllm serve "{{ checkpoint }}" \
         --revision "{{ revision }}" \
         --tokenizer-revision "{{ revision }}" \
         --host "{{ host }}" \

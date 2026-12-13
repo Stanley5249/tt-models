@@ -2,7 +2,7 @@
 
 The server reads the [original BF16 checkpoint](experiments/2026-12-05-gemma4-weight-sources.md) from the local Hugging Face cache. [Download it before starting](../README.md#quick-start).
 
-The [Gemma 4 integration](experiments/2026-11-29-gemma4-integration.md) runs on [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent). The serving recipe uses vLLM's Python frontend by default. Set `VLLM_USE_RUST_FRONTEND=1` to use Rust. See the [frontend comparison](experiments/2026-12-05-gemma4-serving-frontend.md) and the [backend comparison](experiments/2026-12-05-vllm-tenstorrent-backend.md) for measurements.
+The [Gemma 4 integration](experiments/2026-11-29-gemma4-integration.md) runs on [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent). Use the Python frontend for `just serve-gemma4`. The pinned Rust frontend rejects `--tool-parser-plugin`. To use Rust, set `VLLM_USE_RUST_FRONTEND=1` and run `vllm serve` without the plugin flag and its path. See the [frontend comparison](experiments/2026-12-05-gemma4-serving-frontend.md) and the [backend comparison](experiments/2026-12-05-vllm-tenstorrent-backend.md) for measurements.
 
     just serve-gemma4                                # 127.0.0.1:8000, model "gemma4"
     pixi run python scripts/serve/serve_check.py     # run in a second terminal
@@ -45,7 +45,7 @@ vllm-tenstorrent decides per request: logprobs, penalties, min-p, min-tokens, to
 
 ### Tool choice
 
-On the Python frontend, `tool_parser.py` replaces vLLM's `gemma4` parser with one that adds xgrammar's `gemma_4` structural tag, so required and named tool calls are enforced. The Rust frontend ignores Python plugins and keeps the built-in `gemma4` parser, which supports automatic tool choice only (vllm-project/vllm#53363). Use `pixi run python scripts/serve/serve_check.py tools` to verify forced calls over the Python frontend.
+On the Python frontend, `tool_parser.py` replaces vLLM's `gemma4` parser with one that adds xgrammar's `gemma_4` structural tag, so required and named tool calls are enforced. Without the plugin, as on the Rust frontend, the built-in `gemma4` parser supports automatic tool choice only (vllm-project/vllm#53363). Use `pixi run python scripts/serve/serve_check.py tools` to verify forced calls over the Python frontend.
 
 ### Precision
 
@@ -100,6 +100,8 @@ A change that keeps the numerics repeats every KL row and decoded token, which t
 Accuracy changes need [three seeds](experiments/README.md#compare-measurements).
 
 ## Profiling
+
+Set `LAUNCHER` to wrap either server inside the Pixi environment. For example, `LAUNCHER="/usr/bin/time -v" just serve-gemma4` reports resource use when the server exits. Leave it unset for a normal run.
 
 Run the [profiling workload](../scripts/profile/workload.py) under a Tracy collector that supports TT-Metal device events. For example, use these workload arguments for a batch of four:
 
