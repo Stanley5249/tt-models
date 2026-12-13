@@ -4,8 +4,11 @@ __pycache__/
 
 # Local runtime state: weight caches, script outputs, logs
 cache/
+/cache
 artifacts/
+/artifacts
 logs/
+/logs
 
 # Machine settings for the justfile (see .env.example)
 .env
