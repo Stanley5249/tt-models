@@ -428,9 +428,11 @@ def main() -> None:
     (args.out / "results.json").unlink(missing_ok=True)
     if args.src:
         # The server and the KL step import tt_models from here before the editable install.
-        os.environ["PYTHONPATH"] = str(args.src.resolve() / "src")
+        paths = [str(args.src.resolve() / "src"), os.environ.get("PYTHONPATH")]
+        os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
     suite = Suite(args.out, args.tier, args.src or ROOT)
     suite.results["serve_args"] = args.serve_args
+    suite.results["pythonpath"] = os.environ.get("PYTHONPATH", "")
     t0 = time.perf_counter()
     full = args.tier == "full"
     gemma = args.model == "gemma4"

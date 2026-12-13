@@ -13,7 +13,7 @@ Every device check needs the N300 to itself. `py` stands for `pixi run python`.
 | Kernels and ops | `pixi run pytest -m device` | 3 min |
 | Before merging to main, or a performance claim | `py scripts/suite.py full <out> --baseline <base>` | 26 min |
 
-Make the baseline from `main` with a worktree and `--src .agents/worktrees/baseline`. The suite exits nonzero on a failed step or a regression, and keeps every log in `<out>`. `results.json` there is the record to cite.
+Make the baseline from `main` with a worktree and `--src .agents/worktrees/baseline`. To check a vllm-tenstorrent change before pinning it, prefix the command with `PYTHONPATH=<vllm-tenstorrent checkout>/src`, so the server imports that checkout instead of the pinned copy; a change to its dependencies or entry points needs a real install. The suite exits nonzero on a failed step or a regression, and keeps every log in `<out>`. `results.json` there is the record to cite.
 
 ## Configuration
 
