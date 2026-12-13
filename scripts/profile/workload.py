@@ -1,7 +1,6 @@
-"""Fixed workload for tt-scope captures: one prefill, then greedy decode steps.
+"""Fixed workload for Tracy captures: one prefill, then greedy decode steps.
 
-    pixi run tt-scope tracy scripts/profile/workload.py -- --prompt-len 128 \\
-        --decode-steps 2
+    pixi run python scripts/profile/workload.py --prompt-len 128 --decode-steps 2
 
 Signposts mark the phases so the per-op CSV can be split by phase.
 """

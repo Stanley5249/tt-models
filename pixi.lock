@@ -50,7 +50,6 @@ environments:
       - pypi: ./
       - pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl
       - pypi: direct+https://github.com/Stanley5249/vllm-tenstorrent/releases/download/vllm-build-d865a269/vllm-0.35.0rc1.dev271%2Bgd865a269a.empty-cp312-cp312-linux_x86_64.whl
-      - pypi: git+https://github.com/Stanley5249/tt-scope.git?tag=v0.6.0#59a5db571bcd7044286454d4acc20d641f1cb0fe
       - pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=dd348dd68f1456cbf80fbdf56a9142d559073f47#dd348dd68f1456cbf80fbdf56a9142d559073f47
       - pypi: https://download-r2.pytorch.org/whl/cpu/torch-2.14.1%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://download-r2.pytorch.org/whl/cpu/torchvision-0.29.2%2Bcpu-py3-none-manylinux_2_28_x86_64.whl
@@ -817,23 +816,6 @@ packages:
   - opentelemetry-semantic-conventions-ai>=0.4.1 ; extra == 'otel'
   - vllm-gguf-plugin>=0.0.2 ; extra == 'extra-quant'
   requires_python: '>=3.11,<3.15'
-- pypi: git+https://github.com/Stanley5249/tt-scope.git?tag=v0.6.0#59a5db571bcd7044286454d4acc20d641f1cb0fe
-  name: tt-scope
-  version: 0.6.0
-  requires_dist:
-  - pydantic>=2.13.5,<3
-  - starlette>=1.7.0,<2
-  - torch>=2.11.0,<2.12
-  - torchvision>=0.26.0,<0.27
-  - ttnn
-  - uvicorn>=0.54.0,<0.55
-  - websockets>=17.1,<18
-  - ttnn @ https://github.com/Stanley5249/tt-metal/releases/download/v0.85.0-dev20261206-conda.1/ttnn-0.85.0.dev20261206%2Bconda.1-cp312-cp312-linux_x86_64.whl ; extra == 'nightly'
-  - ttnn @ https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl ; extra == 'stable'
-  - transformers>=5.16.1,<5.17 ; extra == 'vllm'
-  - vllm @ git+https://github.com/vllm-project/vllm.git@v0.32.0 ; extra == 'vllm'
-  - vllm-tt-plugin @ git+https://github.com/tenstorrent/vllm-tt-plugin.git@0c12fd04f7a9b8d96169f5df4f0928e544e12fa9 ; extra == 'vllm'
-  requires_python: '>=3.12,<3.13'
 - pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=dd348dd68f1456cbf80fbdf56a9142d559073f47#dd348dd68f1456cbf80fbdf56a9142d559073f47
   name: vllm-tenstorrent
   version: 0.1.0

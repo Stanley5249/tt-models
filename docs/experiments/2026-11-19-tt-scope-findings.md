@@ -2,7 +2,7 @@
 
 **Question.** Where did the profiler itself slow down or mislead the round-2 decode work, and what would fix it?
 
-**Setup.** tt-scope v0.4.0 (`e9f5941`), ttnn 0.81.1+conda.8, N300. Nine `tracy` captures of a traced batch-1 decode step (`scripts/profile/workload.py --trace`), 3 steps each, 2,199 down to 574 ops per chip, during [round 2](2026-11-19-decode-round-2.md).
+**Setup.** tt-scope v0.4.0, ttnn 0.81.1+conda.8, N300. Nine `tracy` captures of a traced batch-1 decode step (`scripts/profile/workload.py --trace`), 3 steps each, 2,199 down to 574 ops per chip, during [round 2](2026-11-19-decode-round-2.md).
 
 **Result.** Ten items, ranked by cost, below. The two that changed the work: op-to-op latency means nothing under trace replay (gaps were 0.8 ms per step, not the 395 ms the column summed to), and there was no per-layer fold, so `scripts/profile/trace_breakdown.py` recomputes both from device firmware cycles.
 
@@ -57,9 +57,9 @@
 - **Reproduce:** the first capture printed `fail marker warnings` above eight `ok` lines, then "the check failed"; grepping for the summary showed only the `ok` lines at first.
 - **Fix:** print failures last or repeat them next to "the check failed".
 
-### 8. Running from ~/repo/tt-scope doesn't work for a project with its own deps (low)
+### 8. Running from the profiler workspace doesn't work for a project with its own deps (low)
 
-- **Trying to do:** follow the brief and run `pixi run tt-scope ...` from `~/repo/tt-scope`.
+- **Trying to do:** follow the brief and run `pixi run tt-scope ...` from the profiler workspace.
 - **Impact:** that environment lacks the model's dependencies (transformers, this package). I used the tt-scope pinned in tt-vllm's own environment instead.
 - **Fix:** document "install tt-scope into the workload's environment" as the supported path, or let `tt-scope tracy --python <env python>` pick the target env.
 

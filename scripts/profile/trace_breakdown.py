@@ -1,10 +1,11 @@
-"""Device time breakdown of traced decode steps from a tt-scope ops report.
+"""Device time breakdown from a TT-Metal operations report.
 
-    pixi run tt-scope report artifacts/runs/<run>
+Save the CSV with phase signposts as <run>/report/ops_perf_results.csv.
+
     pixi run python scripts/profile/trace_breakdown.py artifacts/runs/<run> \\
         [--phase decode1] [--layer-ops 73]
 
-Under trace replay the CSV's OP TO OP LATENCY is host time between replays, so
+The first OP TO OP LATENCY can include the wait before a replay, so
 gaps are recomputed from device firmware cycles: span = last FW end - first FW
 start, gap = FW start of op i - FW end of op i-1 (dispatch, launch, and waits).
 With --layer-ops, ops are folded by position inside a decoder layer, which

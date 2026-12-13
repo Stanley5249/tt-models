@@ -1,6 +1,6 @@
 # Gemma 4 26B-A4B on N300: single-user decode, round 2
 
-Baseline is `5887694` (start of this round), final is `f158df1`. Both use the QAT checkpoint with BFP4 experts and BFP8 elsewhere on one N300d (1x2 mesh), ttnn 0.81.1+conda.8, profiled with tt-scope v0.4.0 (`e9f5941`).
+Baseline is `5887694` (start of this round), final is `f158df1`. Both use the QAT checkpoint with BFP4 experts and BFP8 elsewhere on one N300d (1x2 mesh), ttnn 0.81.1+conda.8, profiled with tt-scope v0.4.0.
 
 Host for every number below: power profile `performance`, governor `performance` on all 20 CPUs (EPP default). Baseline and final were measured back to back under this setting. Earlier numbers in commit messages were taken under `powersave` / `balanced` and are not directly comparable for host-side times.
 

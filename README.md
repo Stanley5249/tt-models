@@ -8,7 +8,7 @@ TTNN model implementations served through vLLM on Tenstorrent hardware. Gemma 4 
 
 Use Linux x86-64 with glibc 2.34 or newer, a Wormhole N300 with the Tenstorrent kernel driver and tt-smi, and [Pixi](https://pixi.sh). Run `pixi global install just bun tombi` for the development commands. The project environment supplies Ruff and Pyrefly.
 
-The pixi workspace in `pyproject.toml` holds Python 3.12 and this package, installed editable. The Tracy-enabled ttnn wheel and the tt-scope profiler come from one [tt-scope](https://github.com/Stanley5249/tt-scope) release tag through `tt-scope[stable]`; a prebuilt wheel of vLLM main with its Rust frontend, CPU torch and [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent) are pinned in `pyproject.toml`. To move a pin, change it, run `pixi lock`, and run the checks in [docs/serving.md](docs/serving.md#checking-a-change). `just --list` shows every recurring command; machine-specific settings go in a git-ignored `.env` (see `.env.example`).
+The [Pixi workspace](pyproject.toml) installs this package in editable mode with Python 3.12. The Tracy-enabled TTNN wheel and its native dependencies come from the same [tt-metal release](https://github.com/Stanley5249/tt-metal/releases/tag/v0.83.0-conda.2). The workspace also pins vLLM with its Rust frontend, CPU PyTorch and [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent). To move a pin, change it, run `pixi lock`, and run the checks in [docs/serving.md](docs/serving.md#checking-a-change). `just --list` shows every recurring command; machine-specific settings go in a git-ignored `.env` (see `.env.example`).
 
     pixi install
     pixi run hf download google/gemma-4-26B-A4B-it
@@ -32,7 +32,7 @@ The first Gemma start converts the checkpoint into a ttnn weight cache under `ca
 | `scripts/serve/` | Checks, quality and Pi replays against a running server |
 | `scripts/accuracy/` | Teacher-forced KL against reference logits and greedy checks |
 | `scripts/bench/` | Standalone Gemma 4 decode and prefill timing |
-| `scripts/profile/` | tt-scope workloads and trace breakdowns |
+| `scripts/profile/` | Tracy workloads and trace breakdowns |
 | `tests/` | pytest: host tests by default, `-m device` for the N300 |
 | `docs/serving.md`, `docs/qwen4.md` | How each backend works, what it supports, how to check a change |
 | `docs/experiments/` | One dated record per decision, with its data |

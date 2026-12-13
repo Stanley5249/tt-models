@@ -5,8 +5,7 @@ description = "Tenstorrent model implementations served through vLLM and vllm-te
 requires-python = ">=3.12"
 license = "MIT OR Apache-2.0"
 license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
-# What src/ imports. The workspace below picks the builds of ttnn, vLLM, and
-# vllm-tenstorrent, and tt-scope pins the rest of the Tenstorrent stack.
+# The workspace below selects the TTNN, vLLM and platform builds.
 dependencies = [
   "huggingface-hub>=2.6.0,<3",
   "loguru>=0.8.0,<0.9",
@@ -46,9 +45,7 @@ channels = ["conda-forge"]
 # The ttnn wheel needs glibc 2.34; Ubuntu 22.04 has 2.35.
 platforms = [{ subdir = "linux-64", glibc = "2.34" }]
 
-# tt-scope's metadata carries the Python stack, but pixi cannot share conda
-# packages, so this copies the tt-metal pin of tt-scope's stable channel: a
-# metapackage of the native libraries the ttnn wheel loads. Move both together.
+# Pin the native libraries and the TTNN wheel to the same tt-metal release.
 [tool.pixi.dependencies]
 python = "3.12.*"
 tt-metal = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/tt-metal-0.83.0%2Bconda.2-0.conda", sha256 = "955668d6800abac9d78475c7c6a3db94801352b8d164d24244d5f7593d3ff9fe" }
@@ -58,7 +55,7 @@ LD_LIBRARY_PATH = "$CONDA_PREFIX/lib"
 # tt-metal's fabric, inspector, and watcher logs; without it they land in
 # generated/ under the working directory.
 TT_METAL_LOGS_PATH = "${TT_METAL_LOGS_PATH:-$PIXI_PROJECT_ROOT/artifacts/logs}"
-# The wheel's kernels, firmware, and Tracy tools; tt-scope reads these.
+# The wheel contains the kernels, firmware and Tracy tools.
 TT_METAL_RUNTIME_ROOT = "$CONDA_PREFIX/lib/python3.12/site-packages/ttnn/"
 TT_METAL_HOME = "$CONDA_PREFIX/lib/python3.12/site-packages/ttnn"
 TT_METAL_PROFILER_DIR = "${TT_METAL_PROFILER_DIR:-$PIXI_PROJECT_ROOT/artifacts/profiler}"
@@ -66,12 +63,7 @@ TT_METAL_PROFILER_DIR = "${TT_METAL_PROFILER_DIR:-$PIXI_PROJECT_ROOT/artifacts/p
 [tool.pixi.pypi-dependencies]
 # This repository's package (src/tt_models), editable.
 tt-models = { path = ".", editable = true }
-# The Tracy-enabled ttnn wheel of tt-scope's stable channel and the profiler
-# itself, at the versions tt-scope's tag pins. Its `vllm` extra pins vLLM 0.32
-# and vllm-tt-plugin, which this backend replaces.
-tt-scope = { git = "https://github.com/Stanley5249/tt-scope.git", tag = "v0.6.0", extras = [
-  "stable",
-] }
+ttnn = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl" }
 # The vLLM platform: Model Runner V2 on Tenstorrent devices.
 vllm-tenstorrent = { git = "https://github.com/Stanley5249/vllm-tenstorrent.git", rev = "dd348dd68f1456cbf80fbdf56a9142d559073f47" }
 # Upstream main d865a2 with Model Runner V2 and the Rust frontend, the
@@ -81,15 +73,11 @@ vllm = { url = "https://github.com/Stanley5249/vllm-tenstorrent/releases/downloa
 torch = { version = ">=2.14.0,<2.15", index = "https://download.pytorch.org/whl/cpu" }
 torchvision = { version = ">=0.29.0,<0.30", index = "https://download.pytorch.org/whl/cpu" }
 
-# pixi applies overrides only from the workspace it solves, so the first one
-# repeats tt-scope's. No numpy override: an override replaces every package's
-# numpy requirement, so the resolver could then pick packages that need numpy
-# 2. Without one, ttnn's numpy<2 holds.
+# Keep TTNN's numpy<2 constraint when resolving the vLLM dependencies.
 [tool.pixi.pypi-options.dependency-overrides]
 # vLLM asks for >=4.13, which needs numpy 2 (vllm-tt-plugin docs/vllm-overrides.txt).
 opencv-python-headless = "==4.11.*"
-# tt-scope asks for the CPU torch 2.11 that tt-metal is tested with; vLLM's
-# main branch builds against 2.14.
+# Match the CPU builds used by the vLLM wheel.
 torch = { version = ">=2.14.0,<2.15", index = "https://download.pytorch.org/whl/cpu" }
 torchvision = { version = ">=0.29.0,<0.30", index = "https://download.pytorch.org/whl/cpu" }
 
