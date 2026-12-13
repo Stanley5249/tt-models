@@ -53,12 +53,6 @@ def tiles_wide(t: torch.Tensor) -> torch.Tensor:
     return t.permute(1, 0, 2).reshape(1, 1, TILE, -1)
 
 
-def state_tiles(state: torch.Tensor) -> torch.Tensor:
-    """[..., 128, 128] -> [N, 32, 32] tiles in (i, j) order per matrix."""
-    s = state.reshape(-1, D_T, TILE, D_T, TILE).permute(0, 1, 3, 2, 4)
-    return s.reshape(-1, TILE, TILE)
-
-
 @dataclass
 class GdnWeights:
     """Device weights of one layer's core, different on every chip."""
@@ -189,13 +183,6 @@ class GatedDeltaNet:
     def head_tiles(self, n: int) -> int:
         """Pages of a per-head tensor of `n` tiles per head."""
         return int(self.head_pages(n).max()) + 1
-
-    def to_heads(self, t: torch.Tensor) -> torch.Tensor:
-        """[hv, n, 32, 32] -> [head_tiles(n), 32, 32] in page order, zeros in unused pages."""
-        n = t.shape[1]
-        out = torch.zeros(self.head_tiles(n), TILE, TILE, dtype=t.dtype)
-        out[self.head_pages(n).reshape(-1)] = t.reshape(-1, TILE, TILE)
-        return out
 
     def cache(self) -> GdnCache:
         chips = self.mesh.get_num_devices()

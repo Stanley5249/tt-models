@@ -25,7 +25,6 @@ and `restore` brings it back into a lane whose attention caches hold the snapsho
 import ctypes
 import json
 import os
-import time
 import warnings
 from array import array
 from dataclasses import dataclass, field, replace
@@ -1671,24 +1670,3 @@ class Qwen4TT:
                 lane=lane,
             )
         return out
-
-    def generate(
-        self, prompt: list[int], count: int, depth: int = 0, fresh: bool = True
-    ):
-        """Greedy decode of `count` tokens after `prompt` in lane 0 with `depth` drafts per step,
-        on the traces of `prepare`; without `fresh`, from the committed tokens, which start
-        `prompt`. Returns (tokens, target steps of the decode, decode seconds)."""
-        if fresh:
-            self.reset(0)
-        assert prompt[: self.position] == self.tokens
-        result = self.prefill(prompt, len(prompt), depth)
-        assert result is not None
-        got, drafts = result
-        out = [got[-1]]
-        steps = 0
-        t0 = time.perf_counter()
-        while len(out) < count:
-            got, drafts = self.advance([out[-1], *drafts], verify=True, depth=depth)
-            out += got
-            steps += 1
-        return out[:count], steps, time.perf_counter() - t0

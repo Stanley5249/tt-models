@@ -8,28 +8,14 @@ from typing import TYPE_CHECKING
 import ttnn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Generator
 
     from vllm_tenstorrent.model import MeshSpec
-
-_PER_MESH: list[Callable[[], None]] = []
 
 # L1 for kernel binaries and arguments, as `worker_l1_size` leaves it under vLLM.
 # With the default of 69 KB the Gemma 4 decode programs evict each other, and the
 # device idles while the dispatcher sends them again.
 KERNEL_CONFIG = 172 * 1024
-
-
-def per_mesh_cache[K, V]() -> dict[K, V]:
-    """A module-level cache of mesh-bound objects, keyed by id(mesh).
-
-    open_n300 clears every such cache when it closes its mesh, because a later
-    mesh can reuse the closed one's id while the cached objects still point at
-    the old device. (Under vLLM the plugin owns one mesh per process.)
-    """
-    cache: dict[K, V] = {}
-    _PER_MESH.append(cache.clear)
-    return cache
 
 
 def n300_spec(trace_region_size: int) -> MeshSpec:
@@ -57,7 +43,5 @@ def open_n300(trace_region_size: int = 0) -> Generator[ttnn.MeshDevice]:
     try:
         yield mesh
     finally:
-        for clear in _PER_MESH:
-            clear()
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
