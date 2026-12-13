@@ -1,0 +1,122 @@
+{
+  "retrieval": {
+    "32768": {
+      "facts": 143,
+      "chains": 16,
+      "of": [
+        144,
+        18
+      ],
+      "first_s": 21.0
+    },
+    "114688": {
+      "facts": 143,
+      "chains": 17,
+      "of": [
+        144,
+        18
+      ],
+      "first_s": 86.1
+    },
+    "rows": [
+      {
+        "length": 32768,
+        "seed": 0,
+        "prompt_tokens": 30865,
+        "first_s": 21.13,
+        "turn_s": 0.38,
+        "facts": 47,
+        "chains": 5,
+        "missed_depths": [
+          0.059,
+          0.098
+        ]
+      },
+      {
+        "length": 32768,
+        "seed": 1,
+        "prompt_tokens": 30968,
+        "first_s": 21.02,
+        "turn_s": 0.48,
+        "facts": 48,
+        "chains": 5,
+        "missed_depths": [
+          0.204
+        ]
+      },
+      {
+        "length": 32768,
+        "seed": 2,
+        "prompt_tokens": 30979,
+        "first_s": 20.84,
+        "turn_s": 0.45,
+        "facts": 48,
+        "chains": 6,
+        "missed_depths": []
+      },
+      {
+        "length": 114688,
+        "seed": 0,
+        "prompt_tokens": 112856,
+        "first_s": 86.95,
+        "turn_s": 0.51,
+        "facts": 48,
+        "chains": 5,
+        "missed_depths": [
+          0.235
+        ]
+      },
+      {
+        "length": 114688,
+        "seed": 1,
+        "prompt_tokens": 112827,
+        "first_s": 86.11,
+        "turn_s": 0.51,
+        "facts": 48,
+        "chains": 6,
+        "missed_depths": []
+      },
+      {
+        "length": 114688,
+        "seed": 2,
+        "prompt_tokens": 112872,
+        "first_s": 85.21,
+        "turn_s": 0.57,
+        "facts": 47,
+        "chains": 6,
+        "missed_depths": [
+          0.118
+        ]
+      }
+    ],
+    "seconds": 469
+  },
+  "math": {
+    "of": 24,
+    "mean_correct": 22.67,
+    "seeds": {
+      "0": {
+        "correct": 23,
+        "mean_tokens": 1553
+      },
+      "1": {
+        "correct": 23,
+        "mean_tokens": 1535
+      },
+      "2": {
+        "correct": 22,
+        "mean_tokens": 1404
+      }
+    },
+    "seconds": 525
+  },
+  "coding": {
+    "passed": 9,
+    "of": 10
+  },
+  "tools": {
+    "passed": 6,
+    "of": 6
+  },
+  "seconds": 1005
+}

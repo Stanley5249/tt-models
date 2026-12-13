@@ -1,0 +1,13 @@
+10.37s call     tests/test_device.py::test_greedy_head_ties
+4.07s call     tests/test_device.py::test_decode_matches_prefill[64-16]
+3.59s call     tests/test_device.py::test_chunked_prefill_and_prefix_hit
+3.17s call     tests/test_device.py::test_prefill_many_matches_prefill
+3.09s call     tests/test_device.py::test_decode_matches_prefill[64-1]
+3.07s call     tests/test_device.py::test_decode_matches_prefill[64-4]
+3.06s call     tests/test_device.py::test_traced_steps_and_row_isolation[16]
+3.00s call     tests/test_device.py::test_traced_steps_and_row_isolation[4]
+2.88s call     tests/test_device.py::test_decode_matches_prefill[1100-1]
+2.76s call     tests/test_device.py::test_inactive_rows_leave_live_kv_alone
+0.83s call     tests/test_qwen4_qsa_select.py::test_prefill_select[60000-0.0-0]
+0.78s call     tests/test_qwen4_qsa_select.py::test_prefill_select[60000-0.0-3]
+46 passed, 29 deselected in 46.04s

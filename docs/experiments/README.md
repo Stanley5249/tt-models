@@ -1,6 +1,6 @@
 # Experiments
 
-Use the guides for current [Gemma 4](../serving.md) and [Qwen4](../qwen4.md) settings. Each record describes the build it tested. For a regression, start with the [validation suite](2026-12-13-validation-suite.md) and [request isolation investigation](2026-12-12-shared-serving.md).
+Use the guides for current [Gemma 4](../serving.md) and [Qwen4](../qwen4.md) settings. Each record describes the build it tested. For a regression, start with the [validation suite](2026-12-13-validation-suite.md) and [request isolation investigation](2026-12-12-shared-serving.md). The [development loop](2026-12-14-dev-loop.md) shows where the suite spent its time and which changes helped.
 
 ## Gemma 4
 
