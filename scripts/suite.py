@@ -11,8 +11,12 @@ server with request checks and Pi replays, compared against a baseline run.
   every lifecycle check, quality with three seeds, three alternating replays of both Pi sessions,
   a 32K prompt next to a decoding stream and one 161K retrieval.
 
-The suite keeps each step's log. `results.json` collects the metrics, the commit
-and each step's time. The server starts in its own session and stops with SIGTERM to `vllm serve`,
+The suite keeps each step's log and prints its standard output as it arrives. While a step runs,
+a heartbeat line every minute shows the elapsed time and, once the server is up, the engine
+steps, running and waiting requests and generated tokens from vLLM's /metrics. The engine step
+counter advances on every prefill chunk too, so a slow step keeps it moving: a step whose requests
+see no engine step for `--stall-after` seconds is stopped as stalled, and a step stops at once when
+the server exits. `results.json` collects the metrics, the commit and each step's time. The server starts in its own session and stops with SIGTERM to `vllm serve`,
 so no process keeps the device. With `--baseline`, the suite prints each metric next to the
 baseline's and exits nonzero on a regression: higher KL, lower top-1, slower replays or lower
 quality scores beyond the tolerances below. A successful Qwen4 comparison drops byte-identical copies of baseline
@@ -27,11 +31,14 @@ import signal
 import statistics
 import subprocess
 import sys
+import threading
 import time
-import urllib.request
+from collections import defaultdict
 from pathlib import Path
 
+import httpx
 import torch
+from pydantic import BaseModel, ConfigDict, Field
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -42,6 +49,10 @@ REPLAY_TOLERANCE = {"kl": 0.03, "quick": 0.03, "full": 0.02}
 KL_TOLERANCE = 0.02  # relative; the device is deterministic, so any change shows
 TOP1_TOLERANCE = 0.01
 DECODE_TOLERANCE = 0.03  # Gemma's mean step time, from 100 steps after warm-up
+HEARTBEAT = 60.0  # seconds between progress lines of a running step
+POLL = 5.0  # seconds between checks of a running step
+# An engine step, prefill chunks included, takes at most a few seconds; warm-up is not a step.
+STALL_AFTER = 300.0
 
 
 class Server:
@@ -63,16 +74,41 @@ class Server:
 
     def wait(self, timeout: float = 1200) -> float:
         t0 = time.perf_counter()
+        beat = t0 + HEARTBEAT
         while time.perf_counter() - t0 < timeout:
             if self.proc.poll() is not None:
-                tail = self.log.read_text().splitlines()[-20:]
-                raise RuntimeError("the server exited:\n" + "\n".join(tail))
+                raise RuntimeError("the server exited:\n" + "\n".join(self.tail(20)))
             try:
-                with urllib.request.urlopen(f"{self.url}/health", timeout=2):  # noqa: S310
-                    return time.perf_counter() - t0
-            except OSError:
+                httpx.get(f"{self.url}/health", timeout=2).raise_for_status()
+            except httpx.HTTPError:
                 time.sleep(1)
+            else:
+                return time.perf_counter() - t0
+            if time.perf_counter() >= beat:
+                beat += HEARTBEAT
+                last = (self.tail(1) or [""])[0][:160]
+                print(f"serve: {beat - t0 - HEARTBEAT:.0f} s, log: {last}", flush=True)
         raise TimeoutError(f"the server was not ready after {timeout:.0f} s")
+
+    def tail(self, n: int) -> list[str]:
+        return self.log.read_text(errors="replace").splitlines()[-n:]
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def dump_stacks(self) -> None:
+        """Ask EngineCore to print its Python stacks into the log, if its worker offers it
+        (vllm-tenstorrent's `install_stack_dumps`); SIGUSR1 would kill one that does not."""
+        if "to print its stacks" not in self.log.read_text(errors="replace"):
+            return
+        for pid in self.pids():
+            try:
+                cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+            except OSError:
+                continue
+            if b"EngineCore" in cmd:
+                os.kill(pid, signal.SIGUSR1)
+                time.sleep(2)
 
     def pids(self) -> list[int]:
         out = subprocess.run(  # noqa: S603
@@ -104,6 +140,78 @@ class Server:
         self.proc.wait()
 
 
+class Engine(BaseModel):
+    """The counters in vLLM's /metrics that every model and frontend serves, summed over the
+    label sets. The step counter also advances on each prefill chunk."""
+
+    model_config = ConfigDict(validate_by_name=True)  # aliases are the metric names
+
+    steps: float = Field(0, alias="vllm:iteration_tokens_total_count")
+    running: float = Field(0, alias="vllm:num_requests_running")
+    waiting: float = Field(0, alias="vllm:num_requests_waiting")
+    generated: float = Field(0, alias="vllm:generation_tokens_total")
+
+    @classmethod
+    def parse(cls, text: str) -> "Engine":
+        totals: defaultdict[str, float] = defaultdict(float)
+        for line in text.splitlines():
+            if line and not line.startswith("#"):
+                name, _, value = line.rpartition(" ")
+                totals[name.partition("{")[0]] += float(value)
+        return cls.model_validate(totals)
+
+    @property
+    def busy(self) -> bool:
+        return self.running + self.waiting > 0
+
+
+class Progress:
+    """Whether the engine moves, from samples of /metrics."""
+
+    def __init__(self, url: str, stall_after: float):
+        self.url = url
+        self.stall_after = stall_after
+        self.last: Engine | None = None
+        self.beat: Engine | None = None  # the sample at the last heartbeat
+        self.moved = (
+            time.monotonic()
+        )  # when the step counter last advanced, or the engine idled
+
+    def sample(self) -> Engine | None:
+        try:
+            r = httpx.get(f"{self.url}/metrics", timeout=5)
+            r.raise_for_status()
+        except httpx.HTTPError:
+            return None
+        return Engine.parse(r.text)
+
+    def idle_seconds(self) -> float | None:
+        """Seconds since the engine last stepped while requests waited on it; None if the
+        metrics did not answer."""
+        now = time.monotonic()
+        got = self.sample()
+        if got is None:
+            return None
+        if not got.busy or self.last is None or got.steps != self.last.steps:
+            self.moved = now
+        self.last = got
+        return now - self.moved
+
+    def line(self) -> str:
+        """The state since the last heartbeat."""
+        now, before = self.last, self.beat or self.last
+        self.beat = now
+        if now is None or before is None:
+            return "no metrics"
+        idle = time.monotonic() - self.moved
+        return (
+            f"{now.running:.0f} running, {now.waiting:.0f} waiting, "
+            f"{now.steps - before.steps:.0f} engine steps and "
+            f"{now.generated - before.generated:.0f} tokens out since the last line"
+            + (f", no step for {idle:.0f} s" if idle >= HEARTBEAT else "")
+        )
+
+
 def busy(port: int | None = None) -> None:
     """Refuse to start while another process holds the device or the port."""
     fuser = ["fuser", "-s", DEVICE]
@@ -131,35 +239,92 @@ class Suite:
             "steps": {},
         }
         self.failed: list[str] = []
+        self.server: Server | None = None
+        self.progress: Progress | None = None
 
     def run(self, name: str, script: str, *args: str, timeout: float = 1800) -> str:
-        """Run one of our scripts; its output goes to <name>.txt."""
+        """Run one of our scripts. Its output goes to <name>.txt as it arrives, and its standard
+        output to the console too; returns the standard output."""
         t0 = time.perf_counter()
-        log = self.out / f"{name}.txt"
-        try:
-            r = subprocess.run(  # noqa: S603 - our own scripts
-                [sys.executable, str(SCRIPTS / script), *args],
-                capture_output=True,
+        stdout: list[str] = []
+        with (self.out / f"{name}.txt").open("w") as log:
+            proc = subprocess.Popen(  # noqa: S603 - our own scripts
+                [sys.executable, "-u", str(SCRIPTS / script), *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                check=False,
-                timeout=timeout,
+                errors="replace",
                 cwd=ROOT,
             )
-            text, code = r.stdout + r.stderr, r.returncode
-            stdout = r.stdout
-        except subprocess.TimeoutExpired as error:
-            text, code, stdout = (
-                str(error.stdout or "") + str(error.stderr or ""),
-                -1,
-                "",
-            )
-        log.write_text(text)
+            lock = threading.Lock()
+            pumps = [
+                threading.Thread(
+                    target=_pump, args=(proc.stdout, log, lock, name, stdout)
+                ),
+                threading.Thread(
+                    target=_pump, args=(proc.stderr, log, lock, None, None)
+                ),
+            ]
+            for p in pumps:
+                p.start()
+            reason = self.watch(name, proc, t0, timeout)
+            for p in pumps:
+                p.join()
+        code = proc.returncode if reason is None else -1
         seconds = round(time.perf_counter() - t0, 1)
         self.results["steps"][name] = {"exit": code, "seconds": seconds}
-        print(f"{name}: exit {code} in {seconds:.0f} s", flush=True)
+        if reason:
+            self.results["steps"][name]["reason"] = reason
+        print(
+            f"{name}: exit {code} in {seconds:.0f} s{f' ({reason})' if reason else ''}",
+            flush=True,
+        )
         if code:
             self.failed.append(name)
-        return stdout
+        return "".join(stdout)
+
+    def watch(
+        self, name: str, proc: subprocess.Popen, t0: float, timeout: float
+    ) -> str | None:
+        """Wait for a step, with a heartbeat; stop it and return why if it times out, the
+        engine stalls or the server exits."""
+        beat = t0 + HEARTBEAT
+        if self.progress:
+            self.progress.idle_seconds()
+            self.progress.beat = self.progress.last
+        while True:
+            try:
+                proc.wait(timeout=POLL)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                return None
+            now = time.perf_counter()
+            reason = None
+            if now - t0 > timeout:
+                reason = f"no exit after {timeout:.0f} s"
+            elif self.server and not self.server.alive():
+                reason = "the server exited"
+            elif self.progress:
+                idle = self.progress.idle_seconds()
+                if idle is not None and idle > self.progress.stall_after:
+                    reason = f"stalled: no engine step for {idle:.0f} s"
+            if reason:
+                print(f"{name}: {reason}; stopping it", flush=True)
+                if self.server:
+                    if reason.startswith("stalled"):
+                        self.server.dump_stacks()
+                    print(
+                        "\n".join("  server| " + x for x in self.server.tail(30)),
+                        flush=True,
+                    )
+                proc.kill()
+                proc.wait()
+                return reason
+            if now >= beat:
+                beat += HEARTBEAT
+                state = self.progress.line() if self.progress else "running"
+                print(f"{name}: {now - t0:.0f} s, {state}", flush=True)
 
     def kl(self, texts: dict[str, list[str]]) -> None:
         busy()
@@ -271,6 +436,20 @@ class Suite:
         lines = [x for x in text.splitlines() if x.startswith("{")]
         if lines:
             self.results["coexist"] = json.loads(lines[-1])
+
+
+def _pump(
+    stream, log, lock: threading.Lock, name: str | None, keep: list[str] | None
+) -> None:
+    """Copy a step's output to its log as it arrives; standard output also to the console."""
+    for line in stream:
+        with lock:
+            log.write(line)
+            log.flush()
+            if name is not None:
+                print(f"  {name}| {line}", end="", flush=True)
+        if keep is not None:
+            keep.append(line)
 
 
 def git(where: Path, *args: str) -> str:
@@ -395,11 +574,14 @@ def serve(suite: Suite, args: argparse.Namespace, *, full: bool) -> None:
             "exit": 0,
             "seconds": round(server.wait(), 1),
         }
+        suite.server = server
+        suite.progress = Progress(server.url, args.stall_after)
         server_steps(suite, server.url, args.model, full=full)
     except (RuntimeError, TimeoutError) as error:
         print(error, file=sys.stderr)
         suite.failed.append("serve")
     finally:
+        suite.server = suite.progress = None
         t0 = time.perf_counter()
         server.stop()
         suite.results["steps"]["stop"] = {
@@ -420,6 +602,12 @@ def parse_args() -> argparse.Namespace:
         help="keep duplicate Qwen4 logits to reuse this run as a baseline",
     )
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument(
+        "--stall-after",
+        type=float,
+        default=STALL_AFTER,
+        help="seconds without an engine step, while requests wait on it, that stop a step",
+    )
     ap.add_argument("--no-kl", action="store_true", help="skip the device KL step")
     ap.add_argument(
         "--src",

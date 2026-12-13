@@ -1,6 +1,7 @@
 import json
 import sys
 from pathlib import Path
+from typing import override
 
 import pytest
 import suite
@@ -105,3 +106,116 @@ def test_reject_stale_output_and_incomplete_baseline(
     with pytest.raises(SystemExit, match="2"):
         suite.main()
     assert not (tmp_path / "new").exists()
+
+
+class FakeEngine:
+    """A /metrics endpoint whose step counter advances on each scrape while `moving`."""
+
+    def __init__(self, moving: bool):
+        import http.server
+        import threading
+
+        engine = self
+        self.steps = 0
+        self.moving = moving
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if engine.moving:
+                    engine.steps += 1
+                body = (
+                    "# HELP vllm:num_requests_running running\n"
+                    'vllm:num_requests_running{engine="0"} 1.0\n'
+                    'vllm:num_requests_waiting{engine="0"} 0.0\n'
+                    'vllm:num_requests_waiting_by_reason{engine="0",reason="capacity"} 5.0\n'
+                    f'vllm:iteration_tokens_total_count{{engine="0"}} {engine.steps}.0\n'
+                    'vllm:generation_tokens_total{engine="0"} 10.0\n'
+                ).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        self.http = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.http.server_port}"
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+
+@pytest.mark.parametrize("moving", [True, False])
+def test_step_stops_only_when_the_engine_stalls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    moving: bool,
+):
+    (tmp_path / "client.py").write_text(
+        "import sys, time\nprint('first', flush=True)\n"
+        "print('to stderr', file=sys.stderr, flush=True)\ntime.sleep(1.5)\nprint('done')\n"
+    )
+    monkeypatch.setattr(suite, "SCRIPTS", tmp_path)
+    monkeypatch.setattr(suite, "POLL", 0.05)
+    monkeypatch.setattr(suite, "HEARTBEAT", 0.2)
+    monkeypatch.setattr(suite, "git", lambda *_: "")
+    engine = FakeEngine(moving)
+    s = suite.Suite(tmp_path, "quick", tmp_path)
+    s.progress = suite.Progress(engine.url, stall_after=0.5)
+    out = s.run("client", "client.py")
+    step = s.results["steps"]["client"]
+    console = capsys.readouterr().out
+    log = (tmp_path / "client.txt").read_text()
+    assert "  client| first" in console
+    assert "to stderr" in log
+    assert "to stderr" not in console
+    assert "1 running, 0 waiting" in console
+    if moving:
+        assert step["exit"] == 0
+        assert out == "first\ndone\n"
+        assert s.failed == []
+    else:
+        assert step["exit"] == -1
+        assert step["reason"].startswith("stalled: no engine step for")
+        assert "done" not in log
+        assert s.failed == ["client"]
+    engine.http.shutdown()
+
+
+def test_progress_ignores_an_idle_engine(monkeypatch: pytest.MonkeyPatch):
+    p = suite.Progress("http://unused", stall_after=0.1)
+    monkeypatch.setattr(p, "sample", lambda: suite.Engine(steps=3))
+    p.moved -= 10
+    idle = p.idle_seconds()
+    assert idle is not None
+    assert idle < 0.1
+    monkeypatch.setattr(p, "sample", lambda: None)
+    assert p.idle_seconds() is None
+
+
+def test_step_stops_when_the_server_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A SIGBUS or engine death ends the server; its clients stop at once, not after the
+    step timeout."""
+    (tmp_path / "client.py").write_text("import time\ntime.sleep(60)\n")
+    log = tmp_path / "server.log"
+    log.write_text("Fatal Python error: Bus error\n")
+    monkeypatch.setattr(suite, "SCRIPTS", tmp_path)
+    monkeypatch.setattr(suite, "POLL", 0.05)
+    monkeypatch.setattr(suite, "git", lambda *_: "")
+
+    class Dead:
+        def alive(self) -> bool:
+            return False
+
+        def tail(self, n: int) -> list[str]:
+            return log.read_text().splitlines()[-n:]
+
+    s = suite.Suite(tmp_path, "quick", tmp_path)
+    s.server = Dead()  # pyrefly: ignore[bad-assignment]
+    t0 = __import__("time").perf_counter()
+    s.run("client", "client.py")
+    assert __import__("time").perf_counter() - t0 < 10
+    assert s.results["steps"]["client"]["reason"] == "the server exited"
+    assert s.failed == ["client"]
