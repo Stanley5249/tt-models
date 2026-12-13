@@ -129,6 +129,10 @@
 | Shape | tensor 的維度大小。 |
 | Dense MLP | 不依 expert routing 選擇子網路的 MLP。 |
 | DRAM-bound | 效能主要受 DRAM 資料讀取或寫入限制。 |
+| Lane | Qwen4 serving 中一個 request 佔用的位置，保存它的 GDN 與 PLE 狀態；step 同時跑所有 lanes。 |
+| Step width | Qwen4 一個 step 中每個 lane 一次計算的 tokens 數，1、2、4 或 8。不同 width 的 rounding 不同。 |
+| Near-tie | 兩個 tokens 的 logprob 差距小到 rounding 改變就可能換掉 argmax 的位置。Isolation 檢查接受與 solo 差距小於 2 nats 的分歧。 |
+| Suite tier | `scripts/suite.py` 的檢查範圍：`kl` 只跑 device KL，`quick` 另加 lifecycle 檢查與一次 Pi replay，`full` 另加 quality、全部 replays 與長 context。 |
 
 計時範圍的可查證例子：
 

@@ -12,7 +12,10 @@ and tool calls, scored automatically, in about 10 minutes at the default sizes.
 - math: the first `--math` MATH-500 level-5 problems with an integer answer, with thinking, sampled
   at the checkpoint's defaults (temperature 1, top-k 20, top-p 0.95) with each seed, scored on the
   last number;
-- coding and tools: `capability.py`'s sets, greedy.
+- coding: ten Python functions from a docstring, each run against its unit tests in a subprocess;
+- tools: a weather and a clock tool, with prompts that need one, both or none of them.
+
+Coding and tools are greedy.
 
 The texts download once to `cache/texts/`. Each seed's results are kept, so that two servers
 compare per seed and as a mean.
@@ -24,21 +27,14 @@ import json
 import random
 import re
 import statistics
+import subprocess
+import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
 
 import httpx
-from capability import (
-    CLOCK,
-    CODING,
-    MODEL,
-    TOOLS,
-    WEATHER,
-    code_of,
-    last_number,
-    run_tests,
-)
 
 TEXTS = {
     "moby": "https://www.gutenberg.org/cache/epub/2701/pg2701.txt",
@@ -66,6 +62,238 @@ NAMES = [
 FACTS = 48  # of the 100 adjective-animal keys
 CHAINS = 6
 CHAIN = 5  # assignments per chain
+MODEL = "qwen4"
+
+CODING = [
+    (
+        (
+            "def is_palindrome(s: str) -> bool:\n"
+            '    """True if s reads the same backwards, ignoring case and non-alphanumerics."""'
+        ),
+        [
+            "assert is_palindrome('A man, a plan, a canal: Panama')",
+            "assert not is_palindrome('race a car')",
+            "assert is_palindrome('')",
+        ],
+    ),
+    (
+        (
+            "def merge_intervals(xs: list[list[int]]) -> list[list[int]]:\n"
+            '    """Merge overlapping closed intervals; return them sorted by start."""'
+        ),
+        [
+            "assert merge_intervals([[1,3],[2,6],[8,10],[15,18]]) == [[1,6],[8,10],[15,18]]",
+            "assert merge_intervals([[1,4],[4,5]]) == [[1,5]]",
+            "assert merge_intervals([]) == []",
+        ],
+    ),
+    (
+        'def roman(n: int) -> str:\n    """The Roman numeral of 1 <= n <= 3999."""',
+        [
+            "assert roman(1994) == 'MCMXCIV'",
+            "assert roman(3999) == 'MMMCMXCIX'",
+            "assert roman(4) == 'IV'",
+        ],
+    ),
+    (
+        (
+            "def lis(xs: list[int]) -> int:\n"
+            '    """The length of the longest strictly increasing subsequence."""'
+        ),
+        [
+            "assert lis([10,9,2,5,3,7,101,18]) == 4",
+            "assert lis([0,1,0,3,2,3]) == 4",
+            "assert lis([7,7,7]) == 1",
+            "assert lis([]) == 0",
+        ],
+    ),
+    (
+        (
+            "def word_freq(text: str, k: int) -> list[str]:\n"
+            '    """The k most frequent lowercase words, ties broken alphabetically."""'
+        ),
+        [
+            "assert word_freq('the cat the dog the cat', 2) == ['the', 'cat']",
+            "assert word_freq('b a c a b', 3) == ['a', 'b', 'c']",
+        ],
+    ),
+    (
+        (
+            "def balanced(s: str) -> bool:\n"
+            '    """True if the brackets ()[]{} in s are balanced; other characters are ignored."""'
+        ),
+        [
+            "assert balanced('a(b[c]{d}e)f')",
+            "assert not balanced('(]')",
+            "assert not balanced('((')",
+            "assert balanced('')",
+        ],
+    ),
+    (
+        (
+            "def rotate(m: list[list[int]]) -> list[list[int]]:\n"
+            '    """The square matrix m rotated 90 degrees clockwise, as a new matrix."""'
+        ),
+        [
+            "assert rotate([[1,2],[3,4]]) == [[3,1],[4,2]]",
+            "assert rotate([[1]]) == [[1]]",
+        ],
+    ),
+    (
+        (
+            "def edit_distance(a: str, b: str) -> int:\n"
+            '    """The Levenshtein distance between a and b."""'
+        ),
+        [
+            "assert edit_distance('kitten', 'sitting') == 3",
+            "assert edit_distance('', 'abc') == 3",
+            "assert edit_distance('flaw', 'lawn') == 2",
+        ],
+    ),
+    (
+        (
+            "def primes_below(n: int) -> list[int]:\n"
+            '    """All primes p < n, ascending."""'
+        ),
+        [
+            "assert primes_below(20) == [2,3,5,7,11,13,17,19]",
+            "assert primes_below(2) == []",
+        ],
+    ),
+    (
+        (
+            "def flatten(d: dict, sep: str = '.') -> dict:\n"
+            '    """Flatten nested dicts: {"a": {"b": 1}} -> {"a.b": 1}. Non-dict values are leaves."""'
+        ),
+        [
+            "assert flatten({'a': {'b': 1, 'c': {'d': 2}}, 'e': 3}) == {'a.b': 1, 'a.c.d': 2, 'e': 3}",
+            "assert flatten({}) == {}",
+            "assert flatten({'x': {'y': 1}}, '/') == {'x/y': 1}",
+        ],
+    ),
+]
+
+WEATHER = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Current weather of a city.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+    },
+}
+CLOCK = {
+    "type": "function",
+    "function": {
+        "name": "get_time",
+        "description": "Current local time in a time zone, such as Asia/Taipei.",
+        "parameters": {
+            "type": "object",
+            "properties": {"timezone": {"type": "string"}},
+            "required": ["timezone"],
+        },
+    },
+}
+TOOLS = [  # (prompt, the set of tools it must call; empty: a text answer)
+    ("What's the weather in Taipei right now?", {"get_weather"}),
+    ("What time is it in Tokyo? Use the timezone Asia/Tokyo.", {"get_time"}),
+    (
+        "I need both the weather in Paris and the local time there.",
+        {"get_weather", "get_time"},
+    ),
+    ("Explain in one sentence what a hash map is.", set()),
+    ("Is it raining in London?", {"get_weather"}),
+    ("Write a haiku about autumn.", set()),
+]
+
+
+async def chat(client, url, messages, max_tokens, thinking, sampling=None, tools=None):
+    body = {
+        "model": MODEL,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "chat_template_kwargs": {"enable_thinking": thinking},
+    }
+    body |= sampling or {"temperature": 0}
+    if tools:
+        body |= {"tools": tools, "tool_choice": "auto"}
+    t0 = time.perf_counter()
+    r = await client.post(url + "/v1/chat/completions", json=body)
+    r.raise_for_status()
+    d = r.json()
+    return d["choices"][0]["message"], d["usage"], time.perf_counter() - t0
+
+
+def code_of(text: str) -> str:
+    blocks = re.findall(r"```(?:python)?\n(.*?)```", text, re.DOTALL)
+    return max(blocks, key=len) if blocks else text
+
+
+def run_tests(code: str, tests: list[str]) -> bool:
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+        f.write(code + "\n\n" + "\n".join(tests) + "\n")
+    try:
+        r = subprocess.run(  # noqa: S603 - runs the model's code on purpose
+            [sys.executable, "-I", f.name],
+            check=False,
+            capture_output=True,
+            timeout=20,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    finally:
+        Path(f.name).unlink()
+    return r.returncode == 0
+
+
+def last_number(text: str) -> float | None:
+    nums = re.findall(r"-?\d[\d,]*\.?\d*", text.replace("$", ""))
+    if not nums:
+        return None
+    try:
+        return float(nums[-1].replace(",", "").rstrip("."))
+    except ValueError:
+        return None
+
+
+async def coding(ask):
+    async def one_code(sig, tests):
+        prompt = (
+            "Implement this Python function. Reply with one ```python block holding the "
+            f"complete function and any imports.\n\n{sig}\n"
+        )
+        msg, _, _ = await ask([{"role": "user", "content": prompt}], 2048, False)
+        return run_tests(code_of(msg.get("content") or ""), tests)
+
+    got = await asyncio.gather(*(one_code(s, t) for s, t in CODING))
+    return {"passed": sum(got), "of": len(got)}
+
+
+async def tools(ask):
+    async def one_tool(prompt, want):
+        msg, _, _ = await ask(
+            [{"role": "user", "content": prompt}],
+            1024,
+            False,
+            tools=[WEATHER, CLOCK],
+        )
+        calls = msg.get("tool_calls") or []
+        names = {c["function"]["name"] for c in calls}
+        try:
+            args_ok = all(
+                isinstance(json.loads(c["function"]["arguments"]), dict) for c in calls
+            )
+        except json.JSONDecodeError:
+            args_ok = False
+        if not want:
+            return not calls and bool(msg.get("content"))
+        return names == want and args_ok
+
+    got = await asyncio.gather(*(one_tool(p, w) for p, w in TOOLS))
+    return {"passed": sum(got), "of": len(got)}
 
 
 def fetch(name: str, url: str) -> str:
@@ -155,23 +383,6 @@ def retrieval_case(text: str, tok, length: int, seed: int):
     doc += body[at:]
     rng.shuffle(questions)
     return "\n\n".join(doc), questions
-
-
-async def chat(client, url, messages, max_tokens, thinking, sampling=None, tools=None):
-    body = {
-        "model": MODEL,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "chat_template_kwargs": {"enable_thinking": thinking},
-    }
-    body |= sampling or {"temperature": 0}
-    if tools:
-        body |= {"tools": tools, "tool_choice": "auto"}
-    t0 = time.perf_counter()
-    r = await client.post(url + "/v1/chat/completions", json=body)
-    r.raise_for_status()
-    d = r.json()
-    return d["choices"][0]["message"], d["usage"], time.perf_counter() - t0
 
 
 async def retrieval(client, url, tok, length: int, seed: int) -> dict:
@@ -296,45 +507,11 @@ async def main():
             }
 
         if "coding" in args.only:
-
-            async def one_code(sig, tests):
-                prompt = (
-                    "Implement this Python function. Reply with one ```python block holding the "
-                    f"complete function and any imports.\n\n{sig}\n"
-                )
-                msg, _, _ = await ask(
-                    [{"role": "user", "content": prompt}], 2048, False
-                )
-                return run_tests(code_of(msg.get("content") or ""), tests)
-
-            got = await asyncio.gather(*(one_code(s, t) for s, t in CODING))
-            result["coding"] = {"passed": sum(got), "of": len(got)}
+            result["coding"] = await coding(ask)
             print("coding", result["coding"], flush=True)
 
         if "tools" in args.only:
-
-            async def one_tool(prompt, want):
-                msg, _, _ = await ask(
-                    [{"role": "user", "content": prompt}],
-                    1024,
-                    False,
-                    tools=[WEATHER, CLOCK],
-                )
-                calls = msg.get("tool_calls") or []
-                names = {c["function"]["name"] for c in calls}
-                try:
-                    args_ok = all(
-                        isinstance(json.loads(c["function"]["arguments"]), dict)
-                        for c in calls
-                    )
-                except json.JSONDecodeError:
-                    args_ok = False
-                if not want:
-                    return not calls and bool(msg.get("content"))
-                return names == want and args_ok
-
-            got = await asyncio.gather(*(one_tool(p, w) for p, w in TOOLS))
-            result["tools"] = {"passed": sum(got), "of": len(got)}
+            result["tools"] = await tools(ask)
             print("tools", result["tools"], flush=True)
 
     result["seconds"] = round(time.perf_counter() - t_all)

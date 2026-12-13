@@ -222,8 +222,8 @@ def main() -> None:
     d.add_argument("--widths", type=int, nargs="+", default=[1, 2, 4, 8])
     d.add_argument("--prefill", nargs="+", default=["0"])
     d.add_argument("--out", type=Path)
-    d.add_argument("--kv-dtype", default="bf16", help="bf16, bfp8 or bfp4")
-    d.add_argument("--idx-dtype", default="bf16", help="bf16 or bfp8")
+    d.add_argument("--kv-dtype", default="bfp8", help="bf16, bfp8 or bfp4, as serving")
+    d.add_argument("--idx-dtype", default="bfp8", help="bf16 or bfp8, as serving")
     d.add_argument(
         "--save", type=Path, help="write the first run's logits as a reference file"
     )

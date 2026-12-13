@@ -9,7 +9,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
-#include "matmul_fidelity.hpp"
+#include "../../../../common/ops/kernels/matmul_fidelity.hpp"
 #include "hyper.hpp"
 #include "sfpu_rows.hpp"
 

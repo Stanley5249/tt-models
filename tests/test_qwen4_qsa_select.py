@@ -8,17 +8,10 @@ import pytest
 import torch
 import ttnn
 
-from tt_models.common.mesh import open_n300
-from tt_models.models.gemma4.ops.placement import Placement
+from tt_models.common.ops.placement import Placement
 from tt_models.models.qwen4.ops import qsa
 
 pytestmark = pytest.mark.device
-
-
-@pytest.fixture
-def mesh():
-    with open_n300() as m:
-        yield m
 
 
 def put(mesh, t, dtype, layout=ttnn.TILE_LAYOUT):
@@ -103,7 +96,7 @@ def test_select(mesh, rows, positions, levels):
 )
 def test_prefill_select(mesh, first, zeros, levels):
     """The rows of a chunk at positions first + row; past `count` they are padding."""
-    from tt_models.models.gemma4.ops.program import grid_cores
+    from tt_models.common.ops.program import grid_cores
 
     rows, count = 96, 90
     g = torch.Generator().manual_seed(int(zeros * 100) + levels)

@@ -1,0 +1,9 @@
+short w1 vs w4: 337 rows, 10 argmax flips at w1 margins [0.062, 0.125, 0.188, 0.25, 0.375, 0.375, 0.375, 0.438, 0.562, 0.812]; |d margin| p50 0.125 p99 1.062 max 1.250
+short w1 vs w8: 337 rows, 13 argmax flips at w1 margins [0.0, 0.062, 0.125, 0.125, 0.125, 0.188, 0.25, 0.25, 0.312, 0.375, 0.375, 0.438, 1.5]; |d margin| p50 0.125 p99 1.125 max 1.375
+long w1 vs w4: 511 rows, 9 argmax flips at w1 margins [0.0, 0.0, 0.125, 0.125, 0.375, 0.375, 0.75, 0.875, 0.875]; |d margin| p50 0.125 p99 1.250 max 2.438
+long w1 vs w8: 511 rows, 8 argmax flips at w1 margins [0.0, 0.125, 0.125, 0.125, 0.125, 0.125, 0.375, 0.5]; |d margin| p50 0.125 p99 1.125 max 2.125
+short w1 vs w4: flips to runner-up 9/10; KL mean 0.0135 p99 0.0983 max 0.2111
+short w1 vs w8: flips to runner-up 9/13; KL mean 0.0164 p99 0.1802 max 0.8156
+long w1 vs w4: flips to runner-up 7/9; KL mean 0.0063 p99 0.0819 max 0.1439
+long w1 vs w8: flips to runner-up 7/8; KL mean 0.0065 p99 0.0723 max 0.2899
+flips 122 max gap 1.5 gaps sorted top [0.938, 1.375, 1.375, 1.5, 1.5, 1.5] max rank 5

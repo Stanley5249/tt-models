@@ -11,10 +11,10 @@ the decode program's cache (`GdnCache`) through page gathers.
 import torch
 import ttnn
 
-from tt_models.models.gemma4.common import HIFI2, HIFI3, TILE, WeightLoader, all_reduce
-from tt_models.models.gemma4.ops.dram_linear import DramLinear, linear_blocks
-from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.gemma4.ops.prefetch import Item, Prefetcher
+from tt_models.common.device import HIFI2, HIFI3, TILE, WeightLoader, all_reduce
+from tt_models.common.ops.dram_linear import DramLinear, linear_blocks
+from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.prefetch import Item, Prefetcher
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.ops.conv import causal_conv, shift_tiles, tap_tiles
 from tt_models.models.qwen4.ops.gdn import CH, DIM, S_T, GatedDeltaNet, GdnCache

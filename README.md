@@ -24,27 +24,29 @@ The first Gemma start converts the checkpoint into a ttnn weight cache under `ca
 
 | Path | What |
 | --- | --- |
-| `src/tt_models/common/` | Model-independent helpers: opening the mesh |
-| `src/tt_models/models/gemma4/` | Gemma 4: model, attention, MoE, KV cache, vllm-tenstorrent model, HF reference |
-| `src/tt_models/models/gemma4/ops/` | The generic-op programs: weight streams, chip exchange, prefetch, heads, sampling; kernels in `ops/kernels/` |
-| `scripts/serve/` | Checks and benchmarks against a running server |
-| `scripts/accuracy/` | Teacher-forced accuracy against the fp32 reference, greedy checks, GPQA |
-| `scripts/bench/` | Standalone decode and prefill timing, soak and stall stress tests |
+| `src/tt_models/common/` | Shared mesh, checkpoint indexing, weight loading and compute settings |
+| `src/tt_models/common/ops/` | Shared programs for weight streams, chip exchange, prefetch, heads and sampling, with kernels in `ops/kernels/` |
+| `src/tt_models/models/gemma4/` | Gemma 4 model, attention, MoE, KV cache, serving interface and HF reference |
+| `src/tt_models/models/qwen4/` | Qwen4 model, sparse attention, recurrent state, speculative decoding, serving interface and HF reference |
+| `scripts/suite.py` | One command that validates a change on the N300 against a baseline run |
+| `scripts/serve/` | Checks, quality and Pi replays against a running server |
+| `scripts/accuracy/` | Teacher-forced KL against reference logits and greedy checks |
+| `scripts/bench/` | Standalone Gemma 4 decode and prefill timing |
 | `scripts/profile/` | tt-scope workloads and trace breakdowns |
 | `tests/` | pytest: host tests by default, `-m device` for the N300 |
-| `docs/serving.md` | How the backend works, what it supports, how to check a change |
+| `docs/serving.md`, `docs/qwen4.md` | How each backend works, what it supports, how to check a change |
 | `docs/experiments/` | One dated record per decision, with its data |
 
 A new model goes in `src/tt_models/models/<name>/`, with a class that implements vllm-tenstorrent's `Model` interface, registered for its Hugging Face architecture under `[project.entry-points."vllm_tenstorrent.models"]` in `pyproject.toml`. Code that two models share moves to `common/`.
 
 ## Working on it
 
-    just test                      # host tests
-    just test -m device            # device tests with random weights
-    just check                     # format checks, lint and type check
-    pixi run python scripts/accuracy/greedy_check.py --steps 100
+    just ci                                   # format, lint, types and host tests, 10 s
+    pixi run python scripts/suite.py quick artifacts/suite/<label> --baseline artifacts/suite/<base>
 
-Start with the [documentation index](docs/README.md). The [serving guide](docs/serving.md) maps checks to behaviors. Results go to `artifacts/` (not tracked) until they back a decision; then they move into a new doc under [docs/experiments/](docs/experiments/README.md), and README and guides link to it rather than quoting numbers. `AGENTS.md` holds device behaviour seen on this machine but not yet understood.
+The suite takes about 2.5 minutes for Qwen4 and needs the N300 to itself. It checks the device KL and logits, the request lifecycle and one Pi replay against a baseline run, and `full` adds quality, all replays and long context in about 26 minutes. [AGENTS.md](AGENTS.md) lists which check fits which change.
+
+Start with the [documentation index](docs/README.md). Results go to `artifacts/` (not tracked) until they back a decision; then they move into a new doc under [docs/experiments/](docs/experiments/README.md), and README and guides link to it rather than quoting numbers.
 
 ## License
 

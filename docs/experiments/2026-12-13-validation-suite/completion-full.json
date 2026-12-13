@@ -1,0 +1,224 @@
+{
+ "tier": "full",
+ "commit": "d98527fd1c6984b86f3e92da68dfc6b5210c03ee",
+ "dirty": true,
+ "steps": {
+  "kl-short": {
+   "exit": 0,
+   "seconds": 36.6
+  },
+  "kl-long": {
+   "exit": 0,
+   "seconds": 44.7
+  },
+  "serve": {
+   "exit": 0,
+   "seconds": 34.0
+  },
+  "serve_check": {
+   "exit": 0,
+   "seconds": 46.2
+  },
+  "quality": {
+   "exit": 0,
+   "seconds": 1003.9
+  },
+  "replay-fix-bug-1": {
+   "exit": 0,
+   "seconds": 48.8
+  },
+  "replay-explain-1": {
+   "exit": 0,
+   "seconds": 20.7
+  },
+  "replay-fix-bug-2": {
+   "exit": 0,
+   "seconds": 57.2
+  },
+  "replay-explain-2": {
+   "exit": 0,
+   "seconds": 22.8
+  },
+  "replay-fix-bug-3": {
+   "exit": 0,
+   "seconds": 48.9
+  },
+  "replay-explain-3": {
+   "exit": 0,
+   "seconds": 20.6
+  },
+  "coexist": {
+   "exit": 0,
+   "seconds": 40.3
+  },
+  "capacity": {
+   "exit": 0,
+   "seconds": 155.8
+  },
+  "stop": {
+   "exit": 0,
+   "seconds": 3.5
+  }
+ },
+ "serve_args": [],
+ "model": "qwen4",
+ "kl": {
+  "short": {
+   "1": {
+    "positions": 337,
+    "kl": 0.06815687618400984,
+    "kl_p99": 0.6286469441607511,
+    "top1": 0.9080118536949158
+   },
+   "2": {
+    "positions": 337,
+    "kl": 0.06900662193482582,
+    "kl_p99": 0.5887830705744344,
+    "top1": 0.9020771384239197
+   },
+   "4": {
+    "positions": 337,
+    "kl": 0.06482036249439765,
+    "kl_p99": 0.6143762101919037,
+    "top1": 0.8902077078819275
+   },
+   "8": {
+    "positions": 337,
+    "kl": 0.07274664069052242,
+    "kl_p99": 0.5312993628859748,
+    "top1": 0.8961424231529236
+   }
+  },
+  "long": {
+   "4": {
+    "positions": 511,
+    "kl": 0.037354604281156306,
+    "kl_p99": 0.3742021865832065,
+    "top1": 0.9569471478462219
+   }
+  }
+ },
+ "serve_check": "PASS",
+ "quality": {
+  "retrieval": {
+   "32768": {
+    "facts": 143,
+    "chains": 16,
+    "of": [
+     144,
+     18
+    ],
+    "first_s": 20.9
+   },
+   "114688": {
+    "facts": 143,
+    "chains": 17,
+    "of": [
+     144,
+     18
+    ],
+    "first_s": 86.2
+   },
+   "seconds": 469
+  },
+  "math": {
+   "of": 24,
+   "mean_correct": 22.67,
+   "seeds": {
+    "0": {
+     "correct": 23,
+     "mean_tokens": 1553
+    },
+    "1": {
+     "correct": 23,
+     "mean_tokens": 1535
+    },
+    "2": {
+     "correct": 22,
+     "mean_tokens": 1404
+    }
+   },
+   "seconds": 525
+  },
+  "coding": {
+   "passed": 9,
+   "of": 10
+  },
+  "tools": {
+   "passed": 6,
+   "of": 6
+  },
+  "seconds": 1004
+ },
+ "replay": {
+  "fix-bug": [
+   {
+    "overall_tok_s": 83.81,
+    "decode_tok_s": 109.86,
+    "ttft_s": 11.77,
+    "kept": 21
+   },
+   {
+    "overall_tok_s": 88.78,
+    "decode_tok_s": 108.63,
+    "ttft_s": 10.65,
+    "kept": 23
+   },
+   {
+    "overall_tok_s": 83.31,
+    "decode_tok_s": 108.47,
+    "ttft_s": 11.55,
+    "kept": 22
+   }
+  ],
+  "explain": [
+   {
+    "overall_tok_s": 83.47,
+    "decode_tok_s": 120.77,
+    "ttft_s": 6.43,
+    "kept": 5
+   },
+   {
+    "overall_tok_s": 85.69,
+    "decode_tok_s": 117.75,
+    "ttft_s": 6.25,
+    "kept": 5
+   },
+   {
+    "overall_tok_s": 85.23,
+    "decode_tok_s": 118.49,
+    "ttft_s": 5.82,
+    "kept": 5
+   }
+  ]
+ },
+ "coexist": {
+  "long_tokens": 32768,
+  "long_ttft_s": 24.95,
+  "long_steps_s": 27.5,
+  "short_steps_s_before": 45.1,
+  "short_steps_s_during": 2.32,
+  "short_max_gap_s": 0.99
+ },
+ "capacity": {
+  "retrieval": {
+   "161000": {
+    "facts": 48,
+    "chains": 6,
+    "of": [
+     48,
+     6
+    ],
+    "first_s": 127.5
+   },
+   "seconds": 155
+  },
+  "seconds": 156
+ },
+ "seconds": 1584,
+ "failed": [],
+ "same_logits": {
+  "short": 0.15074500395722507
+ },
+ "worse": []
+}

@@ -1,0 +1,39 @@
+"""Index individual tensors without mapping entire safetensors shards."""
+
+import json
+import math
+import struct
+from pathlib import Path
+
+import torch
+
+_DTYPES = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "I64": torch.int64,
+}
+
+
+class TensorIndex:
+    def __init__(self, root: Path):
+        self.root = root
+        self.weight_map: dict[str, str] = json.loads(
+            (root / "model.safetensors.index.json").read_bytes()
+        )["weight_map"]
+        self._headers: dict[Path, tuple[int, dict]] = {}
+
+    def region(self, name: str) -> tuple[Path, int, int, torch.dtype, list[int]]:
+        """Shard, absolute byte offset, byte count, dtype and shape of one tensor."""
+        path = self.root / self.weight_map[name]
+        if path not in self._headers:
+            with path.open("rb") as f:
+                (length,) = struct.unpack("<Q", f.read(8))
+                self._headers[path] = 8 + length, json.loads(f.read(length))
+        base, header = self._headers[path]
+        field = header[name]
+        start, end = field["data_offsets"]
+        dtype, shape = _DTYPES[field["dtype"]], field["shape"]
+        if start < 0 or end - start != math.prod(shape) * dtype.itemsize:
+            raise ValueError(f"Incorrect tensor size for {name}")
+        return path, base + start, end - start, dtype, shape

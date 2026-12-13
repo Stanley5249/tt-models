@@ -19,8 +19,8 @@ residual from and to `row_tiles`; prefill takes [1, S, T, H] rows.
 import torch
 import ttnn
 
-from tt_models.models.gemma4.common import HIFI3, TILE, WeightLoader
-from tt_models.models.gemma4.ops.program import grid_cores, row_tiles
+from tt_models.common.device import HIFI3, TILE, WeightLoader
+from tt_models.common.ops.program import grid_cores, row_tiles
 from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.ops.kv_cache import shift_rows
 

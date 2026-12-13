@@ -5,20 +5,16 @@ for both. This program writes each lane's rows into its K cache on the lane's K 
 cache on its V core, each in the type of its own cache.
 """
 
-from pathlib import Path
-
 import ttnn
 
-from tt_models.models.gemma4.ops.program import (
+from tt_models.common.ops.program import (
     TILE_BYTES,
     accessor_args,
     cb,
     core_set,
-    kernel,
-    source,
 )
+from tt_models.models.qwen4.ops import kernel
 
-KERNELS = Path(__file__).with_name("kernels")
 # a cache type's (bytes of a face row's values, bytes of shared exponents, BFP mantissa bits)
 FORMATS = {
     ttnn.bfloat16: (32, 0, 0),
@@ -73,9 +69,7 @@ def write_kv(
             )
     program = ttnn.ProgramDescriptor(
         kernels=[
-            kernel(
-                source(KERNELS, "kv_rows.cpp"), where, config, ct + [region] + acc, rt
-            )
+            kernel("kv_rows.cpp", where, config, ct + [region] + acc, rt)
             for where, config, ct, acc, rt in kernels
         ],
         semaphores=[],
@@ -120,7 +114,7 @@ def fill_kv(
     program = ttnn.ProgramDescriptor(
         kernels=[
             kernel(
-                source(KERNELS, "kv_fill.cpp"),
+                "kv_fill.cpp",
                 where,
                 config,
                 [page, row, exp, mbits, table_bytes, half, region] + acc,
@@ -170,7 +164,7 @@ def shift_rows(
     program = ttnn.ProgramDescriptor(
         kernels=[
             kernel(
-                source(KERNELS, "row_shift.cpp"),
+                "row_shift.cpp",
                 where,
                 ttnn.ReaderConfigDescriptor(),
                 [row_bytes, RS, rows, stage] + accessor_args(src, dst),

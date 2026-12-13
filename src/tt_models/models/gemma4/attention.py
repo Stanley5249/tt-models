@@ -16,8 +16,7 @@ from dataclasses import dataclass, field
 import torch
 import ttnn
 
-from tt_models.models.gemma4.checkpoint import attention_dims
-from tt_models.models.gemma4.common import (
+from tt_models.common.device import (
     DRAM,
     HIFI2,
     HIFI3,
@@ -28,11 +27,13 @@ from tt_models.models.gemma4.common import (
     matmul_config,
     norm_weight,
 )
+from tt_models.common.ops.dram_linear import DramLinear, linear_blocks
+from tt_models.common.ops.heads import concat_heads, qkv_heads
+from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.program import tile_rows
+from tt_models.common.ops.rope import apply_rope
+from tt_models.models.gemma4.checkpoint import attention_dims
 from tt_models.models.gemma4.kv_cache import LayerKv
-from tt_models.models.gemma4.ops.dram_linear import DramLinear, linear_blocks
-from tt_models.models.gemma4.ops.heads import concat_heads, qkv_heads
-from tt_models.models.gemma4.ops.placement import Placement
-from tt_models.models.gemma4.ops.program import tile_rows
 
 
 @dataclass(frozen=True)
@@ -69,29 +70,6 @@ class PrefillGroup:
     def deallocate(self):
         for t in [f[2] for f in self.fills] + [t for r in self.reads for t in r[2:]]:
             t.deallocate(True)
-
-
-def rotate_half(x: ttnn.Tensor) -> ttnn.Tensor:
-    half = x.shape[-1] // 2
-    shape = list(x.shape)
-    x1 = ttnn.slice(x, [0, 0, 0, 0], shape[:-1] + [half])
-    x2 = ttnn.slice(x, [0, 0, 0, half], shape)
-    neg = ttnn.neg(x2)
-    out = ttnn.concat([neg, x1], dim=-1)
-    for t in (x1, x2, neg):
-        t.deallocate(True)
-    return out
-
-
-def apply_rope(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
-    rot = rotate_half(x)
-    a = ttnn.mul(x, cos)
-    b = ttnn.mul(rot, sin)
-    rot.deallocate(True)
-    out = ttnn.add(a, b)
-    a.deallocate(True)
-    b.deallocate(True)
-    return out
 
 
 def head_norm(x: ttnn.Tensor, weight, eps: float, memory_config=DRAM) -> ttnn.Tensor:

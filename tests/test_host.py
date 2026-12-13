@@ -3,15 +3,15 @@
 import pytest
 import torch
 
-from tt_models.models.gemma4.kv_cache import kv_groups
-from tt_models.models.gemma4.model import PIECE_ROWS, TILE, padded_length
-from tt_models.models.gemma4.ops.sampling import (
+from tt_models.common.ops.sampling import (
     MAX_TOP_K,
     PARAMS,
     sample_host,
     sampling_params,
     uniform,
 )
+from tt_models.models.gemma4.kv_cache import kv_groups
+from tt_models.models.gemma4.model import PIECE_ROWS, TILE, padded_length
 
 
 def test_kv_groups_gemma4():
@@ -69,8 +69,8 @@ def test_weight_layouts_keep_bfp_blocks():
     # A checkpoint quantized for the [in, out] layout that the matmuls read, such as
     # Xylolabs' BFP4 GPTQ one, packs exactly only if each block of 16 output
     # channels of one input channel reaches the device as one tile-row block.
-    from tt_models.models.gemma4.ops.dram_linear import linear_blocks
-    from tt_models.models.gemma4.ops.feed_forward import down_blocks, gate_up_units
+    from tt_models.common.ops.dram_linear import linear_blocks
+    from tt_models.common.ops.feed_forward import down_blocks, gate_up_units
 
     E, H, inter, tp = 2, 256, 128, 2
     gate_up = torch.arange(E * 2 * inter * H, dtype=torch.float32).reshape(

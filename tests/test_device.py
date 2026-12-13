@@ -15,8 +15,8 @@ import ttnn
 from fake_checkpoint import FakeCheckpoint
 
 from tt_models.common.mesh import open_n300
+from tt_models.common.ops.lm_head import finish_step
 from tt_models.models.gemma4.model import GREEDY, LOGITS, SAMPLE, Gemma4TT
-from tt_models.models.gemma4.ops.lm_head import finish_step
 
 pytestmark = pytest.mark.device
 

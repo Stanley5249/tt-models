@@ -45,7 +45,7 @@ build-backend = "uv_build"
 channels = ["conda-forge"]
 requires-pixi = ">=0.81"
 # The ttnn wheel needs glibc 2.34; Ubuntu 22.04 has 2.35.
-platforms = [{ platform = "linux-64", glibc = "2.34" }]
+platforms = [{ subdir = "linux-64", glibc = "2.34" }]
 
 # tt-scope's metadata carries the Python stack, but pixi cannot share conda
 # packages, so this copies the tt-metal pin of tt-scope's stable channel: a
@@ -109,12 +109,13 @@ project-includes = ["src", "scripts", "tests"]
 # attributes; treat it as untyped rather than report every op.
 replace-imports-with-any = ["ttnn", "ttnn.*"]
 # Resolve local helpers the same way scripts and pytest do.
-search-path = ["src", "scripts/accuracy", "scripts/serve", "tests"]
+search-path = ["src", "scripts", "scripts/accuracy", "scripts/serve", "tests"]
 
 [tool.pytest.ini_options]
 addopts = "-m 'not device'"
 markers = ["device: needs the N300 (run with `pytest -m device`)"]
 testpaths = ["tests"]
+pythonpath = ["scripts"]
 
 [tool.ruff.lint]
 select = ["ALL"]

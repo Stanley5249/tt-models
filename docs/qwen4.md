@@ -18,9 +18,13 @@ To measure an agent workload, replay a captured Pi session; each request continu
 
     pixi run python scripts/serve/replay.py scripts/serve/sessions/pi-fix-bug.jsonl.gz
 
-To check a change, run the regression suite against the server, about 25 minutes: request lifecycle checks, quality with three seeds (48 facts and 6 variable chains in 32K and 112K of a novel, MATH-500 level 5 with thinking, coding, tool calls), both Pi replays and a 32K prompt arriving next to a decoding stream. Compare its `summary.json` with the [last record](experiments/2026-12-12-qwen4-round-11.md). The teacher-forced KL against the BF16 checkpoint runs without a server, with `scripts/accuracy/qwen4_kl.py device`.
+To check a change, run the suite with the N300 free. It starts and stops the server itself ([record](experiments/2026-12-13-validation-suite.md)):
 
-    pixi run python scripts/serve/regress.py artifacts/regress/<label>
+    git worktree add .agents/worktrees/baseline main
+    pixi run python scripts/suite.py quick artifacts/suite/main --src .agents/worktrees/baseline
+    pixi run python scripts/suite.py quick artifacts/suite/<label> --baseline artifacts/suite/main
+
+`quick` takes about 2.5 minutes: the teacher-forced KL of four short texts against the BF16 checkpoint, the request lifecycle checks and one replay of the Pi fix-bug session. `full` takes about 26 minutes: KL at every step width and on a 6K text, quality with three seeds (48 facts and 6 variable chains in 32K and 112K of a novel, MATH-500 level 5 with thinking, coding, tool calls), three alternating replays of both Pi sessions, a 32K prompt next to a decoding stream and a 161K retrieval. The comparison flags higher KL, lower top-1, replays more than 3% slower (2% for the medians of `full`) and quality scores more than one item lower. The device is deterministic, so a change that keeps the numerics shows a KL of 0 between the two runs' device logits.
 
 ## Architecture
 
@@ -28,7 +32,9 @@ To check a change, run the regression suite against the server, about 25 minutes
 
 ### Decoder
 
-A step runs 1, 2, 4 or 8 consecutive tokens of each of 1, 2, 4 or 8 requests (lanes) as rows: the other programs see one tile of rows, and the GDN program reads each lane's state. Each of the 40 layers mixes the four residual streams into the block input (`ops/hyper.py`), runs the Gated DeltaNet (`linear_attention.py`, `ops/gdn.py`) or attention block (`attention.py`), mixes again and runs the MoE block (`moe.py`). Layer 1 also adds the PLE block's n-gram features (`ple_block.py`), whose rows the host looks up (`ple.py`) while layer 0 runs. The streams stay replicated on both chips; the blocks split their heads and experts over the chips and exchange partial sums. The layers after the PLE layer run next to Gemma 4's weight prefetcher. A step is three traces, and the host writes the next step's inputs while one runs.
+A step runs 1, 2, 4 or 8 consecutive tokens of each of 1, 2, 4 or 8 requests (lanes) as rows: the other programs see one tile of rows, and the GDN program reads each lane's state. Each of the 40 layers mixes the four residual streams into the block input (`ops/hyper.py`), runs the Gated DeltaNet (`linear_attention.py`, `ops/gdn.py`) or attention block (`attention.py`), mixes again and runs the MoE block (`moe.py`). Layer 1 also adds the PLE block's n-gram features (`ple_block.py`), whose rows the host looks up (`ple.py`) while layer 0 runs. The streams stay replicated on both chips; the blocks split their heads and experts over the chips and exchange partial sums. The layers after the PLE layer run next to the shared weight prefetcher in `tt_models/common/ops/`. A step is three traces, and the host writes the next step's inputs while one runs.
+
+Short greedy requests can diverge between solo and batched runs, because steps of different widths round differently. Changing the width moves a token's logprob by up to 2.4 nats on the KL texts. Every solo-batched divergence measured so far picked a token at most 0.26 nats below the solo best, so the isolation check accepts a divergence at a token in the solo top 5 and less than 2 nats below the best ([record](experiments/2026-12-13-validation-suite.md)).
 
 The GDN cache keeps the recurrent state before the last step and what each of its tokens adds, so the next step commits the accepted rows first and a rejected draft costs nothing to undo.
 
@@ -39,6 +45,8 @@ The MTP layer drafts the token after the next from the target's residual streams
 ### Sequence state and prefix reuse
 
 Each lane holds one request's GDN states and PLE history, 56 MB per chip. The attention caches are vLLM's paged KV blocks, so vLLM's prefix cache tells the model how many tokens of a request are already computed. Running requests keep lanes 0 to n - 1, because a step costs as much as its highest lane. A new request takes the lane whose sequence it continues, as the next turn of a conversation does. Otherwise the model restores the longest snapshot that the request starts with, or starts over.
+
+The model compares the scheduler’s committed prefix with the lane’s int32 token history before reusing state. A slot number alone cannot identify a request because vLLM can recycle it immediately. A normal verification step converts only the new tokens to a Python list.
 
 The prefix cache holds whole blocks of 64 tokens, so each lane also keeps its state at the last block boundary it crossed: in a device slot for the first `device_marks` lanes (1 by default) if the DRAM left after a minimal KV cache holds one, else in host memory, which stalls the device for about 20 ms per 64 tokens. The model also saves snapshots before the last token of the four latest prompts and at prompt positions 1024, 2048, 4096 and so on, so a conversation whose history changes, or that shares a system prompt with another, reuses most of it. Snapshots live in host memory (`host_snapshots` in `additional_config.tenstorrent`, 8 by default), so the KV cache gets the DRAM. A host snapshot costs about 1 ms to save, because it reads in command-queue order into reused buffers, and 9 ms to restore. `snapshots` adds device slots, 0 by default ([record](experiments/2026-12-09-qwen4-agent-serving-round-2.md)).
 
