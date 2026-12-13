@@ -12,7 +12,7 @@ Tracked Python, C++, headers and the justfile outside `docs/` went from 26,722 t
 
 With three drafts and four lanes, a short prompt can run in groups of eight tokens alone and four in a batch. Varying the group size on a single lane reproduced the first differences after 15 matching tokens on the colors prompt and 14 on the Python prompt. At a fixed shape, replacing padding with real neighbors left lane zero's three highest scores and token IDs identical for the first 20 outputs on all four prompts with two and four lanes. This does not rule out interference in other cases. The standalone probe did not reproduce the earlier Apollo divergence.
 
-Two scheduler changes remain outside the candidate on `refactor/shared-serving`.
+Two scheduler changes remain outside the candidate, kept as the tag `archive/qwen4-shared-serving`.
 
 - Grouping short prompts consistently (`a33a812`) passed the first suite. One Python request diverged after 14 tokens on a repeat. Switching a four-lane prompt to one lane for its final partial step and then back to four for decode reproduced that failure without any neighbors.
 - Retaining the graph shape through partial steps (`efeaa52`) passed five consecutive 16-token checks. Later tokens could still differ. The engine exited during 112K retrieval after roughly 14 minutes of mixed traffic. The server reported an HTTP 500 and EngineDeadError. The cause is unknown. The card reopened without a reset. Four solo prompts of 30–36 tokens took 268–302 ms for one token versus 105–126 ms on the original server and 105–125 ms on the candidate (one warmup then median of three). This exceeds the 3% latency budget.

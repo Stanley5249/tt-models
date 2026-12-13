@@ -1,0 +1,56 @@
+{
+ "tier": "quick",
+ "commit": "51ea5d429fe853eb4b2220d7f13e89e7820af514",
+ "dirty": true,
+ "steps": {
+  "kl-short": {
+   "exit": 0,
+   "seconds": 17.4
+  },
+  "serve": {
+   "exit": 0,
+   "seconds": 28.0
+  },
+  "serve_check": {
+   "exit": 0,
+   "seconds": 38.0
+  },
+  "replay-fix-bug-1": {
+   "exit": 0,
+   "seconds": 48.9
+  },
+  "stop": {
+   "exit": 0,
+   "seconds": 2.0
+  }
+ },
+ "serve_args": [],
+ "model": "qwen4",
+ "kl": {
+  "short": {
+   "4": {
+    "positions": 337,
+    "kl": 0.06482036249439765,
+    "kl_p99": 0.6143762101919037,
+    "top1": 0.8902077078819275
+   }
+  }
+ },
+ "serve_check": "PASS",
+ "replay": {
+  "fix-bug": [
+   {
+    "overall_tok_s": 83.58,
+    "decode_tok_s": 110.32,
+    "ttft_s": 12.06,
+    "kept": 21
+   }
+  ]
+ },
+ "seconds": 134,
+ "failed": [],
+ "same_logits": {
+  "short": 0.0
+ },
+ "worse": []
+}
