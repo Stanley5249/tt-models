@@ -33,12 +33,11 @@ import subprocess
 import sys
 import threading
 import time
-from collections import defaultdict
 from pathlib import Path
 
 import httpx
 import torch
-from pydantic import BaseModel, ConfigDict, Field
+from serve.api import Engine
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -138,31 +137,6 @@ class Server:
         for pid in self.pids():
             os.kill(pid, signal.SIGKILL)
         self.proc.wait()
-
-
-class Engine(BaseModel):
-    """The counters in vLLM's /metrics that every model and frontend serves, summed over the
-    label sets. The step counter also advances on each prefill chunk."""
-
-    model_config = ConfigDict(validate_by_name=True)  # aliases are the metric names
-
-    steps: float = Field(0, alias="vllm:iteration_tokens_total_count")
-    running: float = Field(0, alias="vllm:num_requests_running")
-    waiting: float = Field(0, alias="vllm:num_requests_waiting")
-    generated: float = Field(0, alias="vllm:generation_tokens_total")
-
-    @classmethod
-    def parse(cls, text: str) -> "Engine":
-        totals: defaultdict[str, float] = defaultdict(float)
-        for line in text.splitlines():
-            if line and not line.startswith("#"):
-                name, _, value = line.rpartition(" ")
-                totals[name.partition("{")[0]] += float(value)
-        return cls.model_validate(totals)
-
-    @property
-    def busy(self) -> bool:
-        return self.running + self.waiting > 0
 
 
 class Progress:

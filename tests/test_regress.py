@@ -6,6 +6,7 @@ from typing import override
 import pytest
 import suite
 import torch
+from serve.api import Engine
 
 
 def run(kl: float, tok_s: list[float], facts: int) -> dict:
@@ -184,7 +185,7 @@ def test_step_stops_only_when_the_engine_stalls(
 
 def test_progress_ignores_an_idle_engine(monkeypatch: pytest.MonkeyPatch):
     p = suite.Progress("http://unused", stall_after=0.1)
-    monkeypatch.setattr(p, "sample", lambda: suite.Engine(steps=3))
+    monkeypatch.setattr(p, "sample", lambda: Engine(steps=3))
     p.moved -= 10
     idle = p.idle_seconds()
     assert idle is not None
