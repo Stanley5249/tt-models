@@ -1,8 +1,8 @@
 # Qwen4 single-request traced serving on N300d
 
-Use the [target-only launch command](../qwen4.md#single-request-traced-serving) for single-request decoding within the dense attention window. The traced target returns the whole vocabulary to the backend sampler. The original hybrid model provides the longer context and concurrent serving paths.
+The [target-only server](https://github.com/Stanley5249/tt-models/blob/232183eb78ad94bdd8c92d5c758b87e6dd8df824/docs/qwen4.md#single-request-traced-serving) handled one request within the dense attention window. It returned the full vocabulary to the backend sampler. Longer contexts and concurrent requests still used the hybrid model. See [the device decoder decision](2026-12-08-qwen4-consolidation.md) for what replaced it.
 
-## Serving
+## Single-request throughput
 
 Checkpoint e45bb9, four OpenMP and MKL threads, Rust vLLM frontend, N300d, local HTTP connection. Each run used two seeded random chat requests at concurrency one with 128 requested input and 128 output tokens, temperature zero and EOS ignored. The chat template brought total input to 300 tokens. Every run returned 256 output tokens. Decode rate is 1000 divided by mean TPOT in milliseconds. TTFT includes prompt processing. The short runs give little precision for small differences.
 
@@ -38,6 +38,8 @@ Three distinct prompts each generated 128 greedy tokens. The target-only server 
 | Capital of France         |                              33 |                                 48 |
 
 Positions are zero-based against target-only serving. One draft averaged 1.72 emitted tokens per verification on the random benchmark and three averaged 2.50. Both trials returned plausible text. Token IDs expose the disagreement. [Prompts and IDs](2026-12-08-qwen4-traced-serving/parity.json)
+
+## Where verification first diverged
 
 At absolute input position 120 in the Python case, a probe reset the target and replayed the identical prefix before each width. The single-row eager head ranked token 198 above 513 by 0.055 logits. Two rows ranked 198 first by 1.741. Four rows ranked 513 first by 0.053. Replacing all three future tokens at width four changed no first-row logits. With widths one and two, the first block's relative residual difference was 0.0014. At layer 21 the relative difference in MoE output reached 0.308. Width-dependent activations can change the winner well before the sampler. Run the [width probe](2026-12-08-qwen4-traced-serving/probe_width.py) at 3bdcf3 with the recorded IDs and the decoder weight cache. [Layer and logit measurements](2026-12-08-qwen4-traced-serving/width-probe.txt)
 

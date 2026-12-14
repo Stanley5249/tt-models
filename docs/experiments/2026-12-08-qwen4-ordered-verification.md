@@ -1,6 +1,6 @@
 # Ordered verification and single-request Qwen4 serving on N300d
 
-The recovered three-draft decoder served the original Python primality prompt at 150.0 tokens/s. Changing the GDN update to use the same order across verification widths resolved the observed token mismatches against its own target. The change also increased four-row verification latency. Keep the ordered implementation on its experiment branch. The consolidated branch retains the previous decoder and serving functionality.
+The recovered three-draft decoder served the original Python primality prompt at 150.0 tokens/s. Changing the GDN update to use the same order across verification widths resolved the observed token mismatches against its own target. The change also increased four-row verification latency. We archived the ordered implementation as `archive/qwen4-ordered-gdn`. The [consolidated decoder](2026-12-08-qwen4-consolidation.md) kept the previous update order.
 
 ## Single-request streaming
 
@@ -15,9 +15,11 @@ One N300d, checkpoint e45bb9, one slot, context capacity 2048, no prefix cache, 
 | 7d110e | Ordered target, one token at a time | 64.5 | 128 |
 | b796c4 | Ordered GDN, coalesced state transfers, three drafts | 128.0 | 40 |
 
-All speculative servers used the existing vllm-tenstorrent revision 369258. From the tt-models checkout, use the prior traced server configuration, set the speculative depth to 3 or 7 as above and run the [stream client](2026-12-08-qwen4-ordered-verification/stream.py). The target control omits the speculative configuration. All three recovered-decoder trials matched the saved serial IDs on the Python prompt. On prose and the capital question the suffix trial first diverged at tokens 49 and 48. [Stream timings](2026-12-08-qwen4-ordered-verification/streamed.json) · [Completion IDs](2026-12-08-qwen4-ordered-verification/ids.json)
+All speculative servers used the existing vllm-tenstorrent revision 369258. At the revision in each row, use the prior traced server configuration, set the speculative depth to 3 or 7 as above and run the [stream client](2026-12-08-qwen4-ordered-verification/stream.py). The target control omits the speculative configuration. All three recovered-decoder trials matched the saved serial IDs on the Python prompt. On prose and the capital question the suffix trial first diverged at tokens 49 and 48. [Stream timings](2026-12-08-qwen4-ordered-verification/streamed.json) · [Completion IDs](2026-12-08-qwen4-ordered-verification/ids.json)
 
-For the three-draft server, set `snapshot` to the checkpoint directory and run these commands in the tt-models checkout.
+## Reproduce the three-draft run
+
+For the three-draft server, set `snapshot` to the checkpoint directory and run these commands at tt-models `3bdcf3` with vllm-tenstorrent `369258`.
 
 ```sh
 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 HF_HUB_OFFLINE=1 VLLM_USE_RUST_FRONTEND=1 \
