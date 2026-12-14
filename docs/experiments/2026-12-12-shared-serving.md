@@ -1,6 +1,6 @@
 # Shared N300 serving code and request isolation
 
-Compared `c6ccffd` with `5d991d5` on the same N300d using vllm-tenstorrent `09ac209`.
+Compared `c6ccffd` with `5d991d5` on the same N300d using vllm-tenstorrent `09ac209`. We held the candidate back after two SIGBUS exits. The [validation suite](2026-12-13-validation-suite.md#isolation) later scored the Apollo divergence as a near-tie within the isolation tolerance. The shared runtime reached `main` through `refactor/completion` after further checks.
 
 ## Scope
 
@@ -40,4 +40,4 @@ The full quality measurements below belong to the first scheduler experiment (`a
 
 A host shutdown interrupted the first candidate replay. After reboot, the candidate hit SIGBUS during TTNN prefill warmup. A retry completed the six replays and then hit SIGBUS during retrieval in linear attention. The client received HTTP 500. The N300 device node became inaccessible to this account during the run. A control using the original source detected no chips. These observations do not establish a cause. The candidate did not finish the 30-minute mixed run, three-seed quality checks or 160K, 192K and 256K probes.
 
-Keep the candidate off main. Once the N300 is available exclusively, first compare the baseline and candidate on warmup and one 32K retrieval with fault logging. Resolve the engine failures and the early Apollo divergence before repeating longer validation.
+Our next check at the time was to compare warmup and one 32K retrieval with fault logging. The engine failures and early Apollo divergence still needed investigation before longer runs.
