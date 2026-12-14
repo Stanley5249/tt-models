@@ -5,9 +5,12 @@ import pytest
 from pydantic import ValidationError
 from serve import api
 from serve.api import chunks
+from serve.replay import replay
 
 
-def test_wait_idle_follows_a_queued_request_into_execution(monkeypatch):
+def test_wait_idle_follows_a_queued_request_into_execution(
+    monkeypatch: pytest.MonkeyPatch,
+):
     samples = Mock(
         side_effect=[
             {"vllm:num_requests_waiting": 1, "vllm:num_requests_running": 0},
@@ -64,3 +67,28 @@ def test_complete_response_preserves_usage_and_rejects_bad_tool_arguments():
 def test_missing_usage_is_not_a_zero_token_measurement():
     with pytest.raises(ValidationError, match="usage"):
         api.Completion.model_validate({"choices": [{"message": {"content": "Hi"}}]})
+
+
+def test_replay_rejects_an_empty_stream():
+
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, text="data: [DONE]\n\n")
+    )
+    with (
+        httpx.Client(transport=transport) as client,
+        pytest.raises(ValueError, match="without a token"),
+    ):
+        replay(client, "http://test", {})
+
+
+def test_replay_counts_a_tool_call_as_first_output():
+
+    stream = STREAM.replace(
+        '"prompt_tokens":3', '"prompt_tokens":3,"completion_tokens":1'
+    )
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=stream))
+    with httpx.Client(transport=transport) as client:
+        turn = replay(client, "http://test", {})
+    assert turn["first"] == turn["last"]
+    assert turn["message"]["tool_calls"] == [{"name": "f", "arguments": "{}"}]
+    assert turn["usage"].completion_tokens == 1

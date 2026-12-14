@@ -22,28 +22,60 @@ import gzip
 import json
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 import httpx
-from api import chunks
+
+if __package__:
+    from .api import Usage, chunks
+else:
+    from api import Usage, chunks
 
 if TYPE_CHECKING:
     from serve.schemas import Replay, Request
 
 
-def load(path: Path) -> list[dict]:
+class CapturedMessage(TypedDict):
+    tool_calls: NotRequired[list[dict[str, str]] | None]
+
+
+class CapturedRequest(TypedDict):
+    messages: list[CapturedMessage]
+
+
+class Record(TypedDict):
+    request: CapturedRequest
+    completion_tokens: int
+
+
+class Reply(TypedDict):
+    role: str
+    content: str | None
+    reasoning: NotRequired[str]
+    tool_calls: list[dict[str, str]]
+
+
+class Turn(TypedDict):
+    first: float
+    last: float
+    total: float
+    message: Reply
+    usage: Usage
+
+
+def load(path: Path) -> list[Record]:
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rt") as f:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def replay(client: httpx.Client, url: str, body: dict) -> dict:
+def replay(client: httpx.Client, url: str, body: dict[str, object]) -> Turn:
     """Stream one request and return its timing, usage and reply message."""
     t0 = time.perf_counter()
     first = last = None
-    usage = {}
+    usage = None
     text = {"content": "", "reasoning": ""}
-    calls: dict[int, dict] = {}
+    calls: dict[int, dict[str, str]] = {}
     with client.stream("POST", url, json=body) as r:
         r.raise_for_status()
         for chunk in chunks(r):
@@ -72,25 +104,30 @@ def replay(client: httpx.Client, url: str, body: dict) -> dict:
                     now = time.perf_counter() - t0
                     first = now if first is None else first
                     last = now
-    message: dict[str, Any] = {"role": "assistant", "content": text["content"] or None}
+    if first is None or last is None:
+        raise ValueError("the stream ended without a token or tool call")
+    message: Reply = {
+        "role": "assistant",
+        "content": text["content"] or None,
+        "tool_calls": [calls[i] for i in sorted(calls)],
+    }
     if text["reasoning"]:
         message["reasoning"] = text["reasoning"]
-    message["tool_calls"] = [calls[i] for i in sorted(calls)]
     return {
         "first": first,
         "last": last,
         "total": time.perf_counter() - t0,
         "message": message,
-        **usage,
+        "usage": Usage.model_validate(usage),
     }
 
 
-def substitute(captured: dict, reply: dict) -> dict | None:
+def substitute(captured: CapturedMessage, reply: Reply) -> dict[str, object] | None:
     """The captured assistant turn with the server's reply in it, or None if the calls differ."""
     ids = captured.get("tool_calls") or []
     if len(ids) != len(reply["tool_calls"]):
         return None
-    message = {k: v for k, v in reply.items() if k != "tool_calls"}
+    message: dict[str, object] = {k: v for k, v in reply.items() if k != "tool_calls"}
     if ids:
         message["tool_calls"] = [
             {
@@ -122,14 +159,14 @@ def main():
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
     requests = load(args.session)[: args.limit or None]
-    replies: dict[int, dict] = {}  # message index -> the server's assistant turn there
+    # Map each message index to the server's assistant turn.
+    replies: dict[int, dict[str, object]] = {}
     rows: list[Request] = []
     with httpx.Client(timeout=1800) as client:
         for i, rec in enumerate(requests):
-            body = dict(rec["request"])
-            body["messages"] = [
-                replies.get(k, m) for k, m in enumerate(body["messages"])
-            ]
+            messages = rec["request"]["messages"]
+            body: dict[str, object] = dict(rec["request"])
+            body["messages"] = [replies.get(k, m) for k, m in enumerate(messages)]
             body["stream_options"] = {
                 "include_usage": True,
                 "continuous_usage_stats": False,
@@ -139,16 +176,16 @@ def main():
             got = replay(client, args.url, body)
             kept = None
             if i + 1 < len(requests):
-                at = len(body["messages"])
+                at = len(messages)
                 captured = requests[i + 1]["request"]["messages"][at]
                 message = substitute(captured, got["message"])
                 kept = message is not None
                 if message is not None:
                     replies[at] = message
-            output = got["completion_tokens"]
-            decode = (got["last"] or 0) - (got["first"] or 0)
+            output = got["usage"].completion_tokens
+            decode = got["last"] - got["first"]
             row: Request = {
-                "prompt": got["prompt_tokens"],
+                "prompt": got["usage"].prompt_tokens,
                 "output": output,
                 "captured": rec["completion_tokens"],
                 "ttft": got["first"],
