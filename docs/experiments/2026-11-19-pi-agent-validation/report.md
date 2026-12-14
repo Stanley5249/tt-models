@@ -16,6 +16,8 @@ After a restart with the same settings, `/v1/models` listed `gemma4` with a cont
 
 ## Warnings and open questions
 
+The [trace investigation](../2026-11-21-trace-safety.md) later explained how replay could overwrite buffers. The cause of the startup hang remained unknown.
+
 Startup warnings covered a fallback in motherboard detection, missing PGD, a failed attempt to change thread priority, a custom scheduler, disabled Inductor and checkpoint settings that overrode the default sampling parameters.
 
 ### Warmup

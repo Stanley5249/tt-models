@@ -1,6 +1,8 @@
 # Gemma 4 26B-A4B on N300: decode and serving optimization
 
-Baseline is commit `5101e0e`, final is the commit that adds this file. Both run the same QAT checkpoint, BFP4 experts and BFP8 elsewhere, on one N300d (1x2 mesh).
+Start with [the before and after measurements](#results). The [per-layer profile](#remaining-bottlenecks-final-batch-1-per-layer) explains why the next round focused on expert reads.
+
+Baseline is commit `5101e0e`, final is `5887694`. Both run the same QAT checkpoint, BFP4 experts and BFP8 elsewhere, on one N300d (1x2 mesh).
 
 ## Results
 
@@ -76,7 +78,7 @@ Functional checks: `tests/smoke_consistency.py` decode-vs-prefill PCC 0.99997-0.
 - `tests/fake_checkpoint.py` seeded with `hash()`, which differs per process.
 - Raw completion prompts get no `<bos>` from this tokenizer, and Gemma's output degrades without it. Use the chat endpoint or add `<bos>`.
 
-## tt-scope notes for a separate task
+## Profiling limitations
 
 - The device buffer still overflows at the default 1,000 programs for one decode step (2,200 ops per chip); `--programs 6000` was needed, and the check then passed. A hint with the measured op count would help.
 - Op-to-op gaps in tracy captures (about 490 ms per step here) are profiler and host dispatch time, not the 6.5 ms of device gaps a traced step shows. A capture mode for trace replay would measure the gaps that matter.

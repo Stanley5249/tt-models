@@ -1,10 +1,10 @@
-# Device sampling, async decode and MTP (not built)
+# Why we deferred device sampling and speculative decode
 
-**Question.** The plugin's async decode overlaps host work with the next step if the model samples on the device. Is it worth building? Is MTP speculative decoding?
+Moving sampling to the device could overlap host work with the next decode step. The top-k search and token feedback would consume most of that saving.
 
-**Setup.** `feat/quality-sampling`, reassessed in `feat/quality-upstream` (`f3b345b`). A one-off split of a traced step (30 steps, median), `ttnn.topk` microbenchmarks, and a device top-k candidate path.
+`feat/quality-sampling`, reassessed in `feat/quality-upstream` (`f3b345b`). A one-off split of a traced step (30 steps, median), `ttnn.topk` microbenchmarks, and a device top-k candidate path.
 
-**Result.** Host work per step that async decode could hide:
+## How much host work could overlap decode?
 
 | Part                                          |      Batch 1 |    Batch 4 |
 | --------------------------------------------- | -----------: | ---------: |
@@ -17,8 +17,12 @@ Sampling on the device eats most of it. `ttnn.topk` has a cliff: k = 32 over 32,
 
 The cheapest exact path, BF16 per-chip logits viewed as 32 x 4,096 rows, top-64 per row, and a read of the candidates only (`device-topk.txt`): 0.51 against 0.73 ms at batch 1, 2.43 against 2.53 ms at batch 4, before the fp32 gather a greedy-exact version needs.
 
-MTP: this checkpoint has no MTP weights; upstream's drafter is a separate 4-layer model. Verifying K drafts needs a multi-token decode or a prefill starting off the 128-token block grid, which the prefix cache forbids. A batch-4 step costs 2x a batch-1 step, so the best case is about 15-20%.
+## Why we deferred multi-token prediction
 
-**Decision.** Not built. The win needs a custom LM-head kernel that keeps per-core top-k candidates, plus a device embedding: a TT-Metal-sized change. The lazy softcap took the cheap part ([lazy softcap](2026-11-21-lazy-softcap.md)).
+This checkpoint has no MTP weights. Upstream's drafter is a separate 4-layer model. Verifying K drafts needs a multi-token decode or a prefill starting off the 128-token block grid, which the prefix cache forbids. A batch-4 step costs 2x a batch-1 step, so the best case is about 15-20%.
 
-**Data.** `2026-11-21-device-sampling/device-topk.txt`.
+## What device sampling would require
+
+We deferred device sampling. It would require a custom LM-head kernel that keeps per-core top-k candidates, plus a device embedding: a change to both projection and token handling. We kept [lazy softcap](2026-11-21-lazy-softcap.md) to reduce host work.
+
+[Saved results](2026-11-21-device-sampling/device-topk.txt).

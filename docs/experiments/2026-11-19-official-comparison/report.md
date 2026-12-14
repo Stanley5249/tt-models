@@ -1,10 +1,12 @@
 # Gemma 4 26B-A4B on N300d vs the official Tenstorrent results
 
+Compare [single-user decode](#single-user-decode-128128) separately from [longer prompts and concurrency](#longer-prompts-and-concurrency-m-3-repetitions-each). The [source extracts](official/README.md) distinguish the release gate from later configurations.
+
 Subject: this repo at `a527dad` (model code identical to `f158df1`), ttnn 0.81.1+conda.8, vLLM 0.31 with vllm-tt-plugin 0.1.0, one N300d (two Wormhole chips, 1x2 mesh), CPU governor `performance`. Official sources were read on 2026-11-19: tt-metal `upstream/main` at `bbba07b2874` and tt-inference-server `main` at `0ad0f4be90`.
 
 Labels used below: **[M]** measured here, **[P]** published by Tenstorrent, **[E]** analytical estimate, **[H]** hypothesis.
 
-## 1. Executive summary
+## 1. What the numbers support
 
 - **How fast.** Under the same client that grades the official release targets (tt-inference-server's `vllm bench serve` construction: chat endpoint, random 128-token prompts, 128 output tokens, ignore-EOS, greedy), our server gives **55.0 tok/s/user** (mean TPOT 18.17 ms, three repetitions 54.9-55.3) and 237 ms TTFT for one user **[M]**. Four users get 17.3 tok/s/user and 63.2 tok/s total **[M]**.
 - **Against the official numbers.** The closest official point is the release gate for the canonical code on Blackhole QB2 (four chips): 45.69 tok/s/user at 128/128, one user, same client **[P]**. Our single-user decode is 1.20x that, on half the chips of an older generation. But newer official QB2 configurations already reach 53.5 (dedicated QB2 code, plain decode) and 62.7 tok/s/user (canonical code with MTP speculation) **[P, config comments, not gates]**. TTFT is 3-5x worse than QB2 at every input length, and the official builds serve 32-128 users against our 4.
@@ -86,7 +88,7 @@ Chip 1 takes 0.5 ms more than chip 0 per step, and the all-gathers make both chi
 
 Our weight-streaming ops alone run at about 172 GB/s per chip, 60% of nominal. The 2x byte difference is the largest single factor between us and QB2, but it does not explain the result by itself: QB2 has 3.6x our nominal bandwidth and is far from its floor. **[H]** At batch 1 the QB2 step is bound by per-op latency, four-way collectives and host work rather than DRAM, which is the regime where our fused, bank-local ops and two-chip collectives help. These are estimates from nominal bandwidth; nothing here measured DRAM traffic on either system.
 
-**Why the precision gap cannot be removed here [E].** All 128 experts take 12.8 GB at BFP4 and 24.3 GB at BFP8, and N300 has 24 GB in total. The official precision does not fit, which matches the upstream support matrix (26B-A4B on N300: not supported, still true on `main`).
+**Why the precision gap cannot be removed here [E].** All 128 experts take 12.8 GB at BFP4 and 24.3 GB at BFP8, and N300 has 24 GB in total. The official precision does not fit, which matches the upstream support matrix (26B-A4B on N300: not supported, as of the upstream revision above).
 
 ### Accuracy
 

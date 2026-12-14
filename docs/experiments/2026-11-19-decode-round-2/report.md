@@ -1,5 +1,7 @@
 # Gemma 4 26B-A4B on N300: single-user decode, round 2
 
+The [step breakdown](#what-changed-in-order) separates the gains from each kernel change. The [bandwidth estimate](#gap-to-the-roofline) shows how much time remained outside weight reads.
+
 Baseline is `5887694` (start of this round), final is `f158df1`. Both use the QAT checkpoint with BFP4 experts and BFP8 elsewhere on one N300d (1x2 mesh), ttnn 0.81.1+conda.8, profiled with tt-scope v0.4.0.
 
 Host for every number below: power profile `performance`, governor `performance` on all 20 CPUs (EPP default). Baseline and final were measured back to back under this setting. Earlier numbers in commit messages were taken under `powersave` / `balanced` and are not directly comparable for host-side times.
@@ -30,7 +32,7 @@ All the work targets batch 1. Batch 4 runs the old path and pays ~2% for the pad
 - `scripts/soak.py`: 3,000 batch-1 and 1,000 batch-4 traced steps, device DRAM 8.318 -> 8.318 and 8.327 -> 8.327 GiB per chip, no hangs.
 - Per-op checks: `tests/boundary_check.py`, `tests/mlp_stream_check.py`, `tests/router_check.py`, `scripts/bench_expert_stream.py`.
 
-## Early measurements the brief asked for
+## Early measurements
 
 - **Gaps under trace:** 0.8 ms of device gaps per 34 ms step (0.37 us per op). The brief's 19 ms of gaps were host dispatch in eager mode. Under trace, small ops still cost 1.2-7 us of kernel time each, so op count mattered through kernel time, not gaps.
 - **Cross-chip all-reduce of 2816 values:** `ttnn.all_reduce` 43 us on the tile-padded row (71 us for 5632); `all_gather_async` + local sum 34 us (58 us); the same gather of a compact 3-tile vector 10-14 us. Floor: 11 us for one tile. `all_reduce_async` and `num_links=2` hung the card.

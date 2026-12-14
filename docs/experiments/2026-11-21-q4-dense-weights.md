@@ -1,12 +1,10 @@
-# Q4_0 for the dense weights (deferred)
+# Why dense Gemma 4 weights stayed at BFP8
 
-**Question.** Every 2-D tensor in the checkpoint is Q4_0, including attention, dense MLP, router and the tied embedding. Their BFP8 copies are what the decode streams and LM head read most. Would Q4_0 help them?
+Attention, the dense MLP, the router and the tied embedding all use Q4_0 in the checkpoint. Clamping the rare -8 values worked for the experts but made the dense weights less accurate than BFP8.
 
-**Setup.** `8baf2b7`. BF16-compute emulation with BFP4 experts, 512 tokens:
+`8baf2b7`. BF16-compute emulation with BFP4 experts, 512 tokens:
 
-    EMU_DENSE=<mode> EMU_DTYPE=bfloat16 EMU_TOKENS=512 pixi run python scripts/accuracy/q4_emulation.py <out.json> bfp4
-
-**Result.**
+    EMU_DENSE=<mode> EMU_DTYPE=bfloat16 EMU_TOKENS=512 pixi run python scripts/q4_emulation.py <out.json> bfp4
 
 | Dense weights                | KL vs fp32 |
 | ---------------------------- | ---------: |
@@ -17,6 +15,6 @@
 
 Q4_0 would cut those weights' traffic by about 40%, roughly 2 ms of a 15.7 ms batch-1 step.
 
-**Decision.** Deferred. The clamp that is enough for the experts is worse than BFP8 here, so the shift correction (an extra activation-sum matmul per block group) is needed, plus new stream kernels for QKV, o_proj and the 131,072-column LM head, plus BFP8 copies kept for prefill.
+Deferred. The clamp that is enough for the experts is worse than BFP8 here, so the shift correction (an extra activation-sum matmul per block group) is needed, plus new stream kernels for QKV, o_proj and the 131,072-column LM head, plus BFP8 copies kept for prefill.
 
-**Data.** `emulation-bf16-512.json` in [Q4_0 decode experts](2026-11-21-q4-decode-experts/).
+`emulation-bf16-512.json` in [Q4_0 decode experts](2026-11-21-q4-decode-experts/).

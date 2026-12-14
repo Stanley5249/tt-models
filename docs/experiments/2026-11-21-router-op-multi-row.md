@@ -1,11 +1,13 @@
-# Router op for 2-4 decode rows
+# Extending the Gemma 4 router to four rows
 
-**Question.** `topk_router_gpt` took 69-72 us per layer at any batch plus four reshape and typecast ops. Can batch 1's router op take 1-4 rows?
+The batch-1 router could handle up to four rows with a different reduction layout. It replaced `topk_router_gpt` (69 to 72 us per layer) and four reshape and typecast operations.
 
-**Setup.** `7a3ccaf`. `scripts/kernels/router_check.py --rows 1 2 3 4` against `topk_router_gpt` and an fp32 reference.
+`7a3ccaf`. `tests/router_check.py --rows 1 2 3 4` against `topk_router_gpt` and an fp32 reference.
 
-**Result.** Each core writes its B partial rows into rows `slot B + b` of the reducer tile, a 0/1 sum matrix (`J[b, r] = 1` when `r mod B = b mod B`) adds each token's rows, the reducer RISC picks every row's top 8, and the op writes the streams' flat row directly. At 3-4 rows, 8 cores of 11 K tiles replace 11 of 8, so the partial rows fit one tile; a version that kept 11 cores over two reducer tiles was no faster. Cost 37-42 us at 1-2 rows, 54-68 us at 3-4. Same expert sets as `topk_router_gpt` in 94-100% of rows; where they differ `topk_router_gpt` is the one off (max weight error against fp32: 0.0007 for the op, 0.11 for `topk_router_gpt`). Batch-4 step 34.8 -> 33.8 ms, measured before the compact boundaries.
+Each core writes its B partial rows into rows `slot B + b` of the reducer tile. A binary matrix adds the rows for each token (`J[b, r] = 1` when `r mod B = b mod B`). The reducer RISC picks the top eight experts per row and writes the flat layout the streams expect.
 
-**Decision.** Kept, merged with the MLP gate|up as at batch 1.
+For 3 to 4 rows, we used 8 cores with 11 K tiles each instead of 11 cores with 8 tiles. The partial rows then fit one tile. Using 11 cores and two reducer tiles was no faster.
 
-**Data.** None beyond the commit.
+The router took 37 to 42 us at 1 to 2 rows and 54 to 68 us at 3 to 4 rows. It matched the expert sets from `topk_router_gpt` in 94 to 100% of rows. Where the sets differed, the FP32 reference favored the new router. Maximum weight error against FP32 was 0.0007 for the router and 0.11 for `topk_router_gpt`. Before the compact boundary changes, batch-4 step time fell from 34.8 to 33.8 ms.
+
+We merged the router with the MLP gate|up operation as in batch 1.

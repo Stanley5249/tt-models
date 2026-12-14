@@ -1,10 +1,10 @@
-# BFP4 cannot hold the QAT grid; mixed precision not kept
+# Why BFP4 could not reproduce the Gemma 4 QAT weights
 
-**Question.** The checkpoint is quantization-aware. Can a BFP4 layout or rounding recover its grid, or can a few layers afford BFP8 experts?
+The checkpoint used 16 levels per block. BFP4 had 15 and shared an exponent across a different dimension. We tested whether a different layout, rounding rule or choice of BFP8 layers closed the gap.
 
-**Setup.** `feat/quality-sampling` (`2d0d735`). Weight SNR of layer 3's experts on the host; CPU emulation of the fp32 reference with bit-exact torch BFP4 experts (`scripts/accuracy/q4_emulation.py`, 2,048 README tokens, and 512 tokens).
+`feat/quality-sampling` (`2d0d735`). Weight SNR of layer 3's experts on the host; CPU emulation of the fp32 reference with bit-exact torch BFP4 experts ([`scripts/q4_emulation.py`](https://github.com/Stanley5249/tt-models/blob/64b8375b454372a561e1f575d29cc22cf51d9a7a/scripts/q4_emulation.py), 2,048 README tokens, and 512 tokens).
 
-**Result.** Every 32-input block of the expert, MLP and attention weights is an integer multiple of one learned step (integers -8..7, 6% of the blocks use -8), stored in BF16. BFP4 shares a power-of-two exponent per 16 outputs with 15 levels, so it cannot land on a learned step's 16 levels:
+Every 32-input block of the expert, MLP and attention weights is an integer multiple of one learned step (integers -8..7, 6% of the blocks use -8), stored in BF16. BFP4 shares a power-of-two exponent per 16 outputs with 15 levels, so it cannot land on a learned step's 16 levels:
 
 | Format                                   |   Weight SNR |
 | ---------------------------------------- | -----------: |
@@ -18,6 +18,6 @@ BFP4 experts cost KL 0.197 against fp32 at 2,048 tokens (0.341 at 512, where BF1
 
 Mixed precision: the KV pool has room for about five layers' BFP8 experts (0.2 GB per chip each, about +8% TPOT for five). Exact experts in layers 0-5 moved emulated KL 0.197 -> 0.189, in layers 2, 7, ..., 27 to 0.218; one exact layer moved it by -0.02 to +0.08. All inside the noise.
 
-**Decision.** No BFP4 variant and no layer choice is supported by the data, so experts stay BFP4 at LoFi. Exact weights need kernels that read Q4_0 blocks: [Q4_0 decode experts](2026-11-21-q4-decode-experts.md).
+These pre-BOS runs gave no reason to change BFP4 at LoFi. The [later BOS study](2026-12-05-gemma4-accuracy-protocol.md) measured a gain with exact experts in layers 0 to 4, but the projected memory and latency costs ruled out BFP8 there. Exact weights need kernels that read Q4_0 blocks: [Q4_0 decode experts](2026-11-21-q4-decode-experts.md).
 
-**Data.** Emulation scores in [Q4_0 decode experts](2026-11-21-q4-decode-experts/).
+Emulation scores in [Q4_0 decode experts](2026-11-21-q4-decode-experts/).

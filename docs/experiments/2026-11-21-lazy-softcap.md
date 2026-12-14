@@ -1,11 +1,9 @@
-# Softcap only the sampled candidates
+# Why Gemma 4 can apply the softcap after top-k
 
-**Question.** Capping all 262,144 logits per row on the host costs time every step. Can the cap be skipped for most of them?
+Greedy and top-k requests only need the scores of the selected tokens. Capping all 262,144 logits on the host added work to every step.
 
-**Setup.** `8aa505e`. The final softcap `30 tanh(x / 30)` keeps the order, so greedy and top-k sampling can pick candidates from the raw logits and cap only those. Serving TPOT by `scripts/serve/bench_tis.sh`.
+`8aa505e`. The final softcap `30 tanh(x / 30)` keeps the order, so greedy and top-k sampling can pick candidates from the raw logits and cap only those. Serving TPOT by `scripts/bench_tis.sh`.
 
-**Result.** The cap took 0.34 ms per row (1.35 ms at batch 4). Serving TPOT 18.46 -> 18.14 ms at 1 user, 37.75 -> 36.44 ms at 4.
+Capping the full row took 0.34 ms (1.35 ms at batch 4). With lazy capping, time per output token fell from 18.46 to 18.14 ms for one user and from 37.75 to 36.44 ms for four.
 
-**Decision.** Kept. The decode step returns uncapped logits plus the cap function; logprobs and vLLM's own host sampler (penalties, min-p, larger top-k) still get the whole capped row.
-
-**Data.** None beyond the commit.
+The decode step returns uncapped logits plus the cap function; logprobs and vLLM's own host sampler (penalties, min-p, larger top-k) still get the whole capped row.
