@@ -11,6 +11,10 @@ maxima, and every tie goes to the lowest token id, so the token is the exact arg
 of the full head.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import ttnn
 
 from tt_models.common.ops.dram_linear import DramLinear
@@ -26,6 +30,12 @@ from tt_models.common.ops.program import (
     tile_rows,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from tt_models.common.ops.placement import Placement, Workers
+
+
 TILE = 32
 BEST_WORDS = 2 * TILE  # (value bits, token id) per user
 
@@ -33,23 +43,25 @@ BEST_WORDS = 2 * TILE  # (value bits, token id) per user
 class VocabProjection(DramLinear):
     """Both token selectors stream the same projection, with different writers and hubs."""
 
-    def __init__(self, place, hidden: int, vocab_local: int, dtype):
+    def __init__(
+        self, place: Placement, hidden: int, vocab_local: int, dtype: ttnn.DataType
+    ):
         super().__init__(place, hidden, vocab_local, 4, dtype, out_dtype=ttnn.float32)
 
     def projection(
         self,
-        x,
-        weight,
-        workers,
-        hub_core,
+        x: ttnn.Tensor,
+        weight: ttnn.Tensor,
+        workers: Workers,
+        hub_core: ttnn.CoreCoord,
         *,
-        name,
-        cbs,
-        defines,
-        writer_ct,
-        writer_rt,
-        hub_ct,
-        hub_rt,
+        name: str,
+        cbs: list[ttnn.CBDescriptor],
+        defines: list[tuple[str, str]],
+        writer_ct: list[int],
+        writer_rt: Callable[[int, int], list[int]],
+        hub_ct: list[int],
+        hub_rt: list[int],
     ):
         place, rows = self.place, tile_rows(x)
         everywhere = place.everywhere
@@ -76,7 +88,9 @@ class VocabProjection(DramLinear):
             0,
             0,
         ]
-        reader_rt, compute_rt, writes = {}, {}, {}
+        reader_rt: dict[ttnn.CoreCoord, list[int]] = {}
+        compute_rt: dict[ttnn.CoreCoord, list[int]] = {}
+        writes: dict[ttnn.CoreCoord, list[int]] = {}
         for q, (bank, _, core) in enumerate(workers):
             count = len(range(q, self.blocks, place.stride))
             reader_rt[core] = [weight.buffer_address(), bank, q, count]
@@ -131,7 +145,9 @@ class LmHead(VocabProjection):
             ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def __call__(self, x, weight, logits=None):
+    def __call__(
+        self, x: ttnn.Tensor, weight: ttnn.Tensor, logits: ttnn.Tensor | None = None
+    ):
         """x: `row_tiles` tensor of B users, or [1, 1, B, H] TILE. Writes the logits, if a buffer is given;
         returns [1, 1, 1, 64] uint32 (value bits, token) pairs."""
         mesh = self.place.mesh
@@ -150,7 +166,16 @@ class LmHead(VocabProjection):
             ),
         )
 
-    def _head_program(self, x, weight, logits, best, workers, hub_core, chip):
+    def _head_program(
+        self,
+        x: ttnn.Tensor,
+        weight: ttnn.Tensor,
+        logits: ttnn.Tensor,
+        best: ttnn.Tensor,
+        workers: Workers,
+        hub_core: ttnn.CoreCoord,
+        chip: int,
+    ):
         place = self.place
         work_set = core_set([c for _, _, c in workers])
         everywhere = place.everywhere
@@ -159,7 +184,7 @@ class LmHead(VocabProjection):
         rows = tile_rows(x)
         batch = rows if x.layout == ttnn.ROW_MAJOR_LAYOUT else x.shape[2]
         cbs = [cb(self.CB_BEST, 1 + place.stride, ttnn.uint32, everywhere, slot)]
-        defines = []
+        defines: list[tuple[str, str]] = []
         if logits is None:
             cbs.append(cb(self.CB_MAX, 2, ttnn.float32, everywhere, rows=rows))
             defines = [("NO_LOGITS", "1"), ("BLOCK_MAX", str(self.CB_MAX))]
@@ -188,7 +213,12 @@ class LmHead(VocabProjection):
         )
 
 
-def finish_step(gathered, tokens, positions, rope_ids):
+def finish_step(
+    gathered: ttnn.Tensor,
+    tokens: ttnn.Tensor,
+    positions: ttnn.Tensor,
+    rope_ids: ttnn.Tensor,
+):
     """gathered [1, 1, chips, 64]: every chip's (value bits, token) pairs.
 
     Writes each user's best token to `tokens` ([1, B] uint32) and advances `positions` ([B] int32,

@@ -19,12 +19,15 @@ experts:
 The dense MLP is the special case of one always-selected expert.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 import ttnn
 
 from tt_models.common.ops.exchange import Exchange
 from tt_models.common.ops.norm import f32_bits
-from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.prefetch import SLOT
 from tt_models.common.ops.program import (
     TILE_BYTES,
@@ -36,6 +39,13 @@ from tt_models.common.ops.program import (
     on_hub,
     tile_rows,
 )
+
+if TYPE_CHECKING:
+    from tt_models.common.ops.placement import Placement, Workers
+    from tt_models.common.ops.prefetch import Item, Prefetcher
+    from tt_models.common.ops.router import DecodeRouter
+    from tt_models.common.ops.tail import Tail
+
 
 TILE = 32
 DOWN_COLS = 4
@@ -99,8 +109,8 @@ class FeedForwardOp:
         hidden: int,
         inter_local: int,
         experts: int,
-        weight_dtype,
-        fidelity,
+        weight_dtype: ttnn.DataType,
+        fidelity: ttnn.MathFidelity,
         batch: int = 8,
         routed: bool = True,
         silu: bool = False,
@@ -137,17 +147,17 @@ class FeedForwardOp:
 
     def __call__(
         self,
-        x,
-        routing,
-        gate_up,
-        down,
-        first=0,
-        tail=None,
-        router=None,
-        fetch=None,
-        claim=None,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
-        exchange=False,
+        x: ttnn.Tensor,
+        routing: ttnn.Tensor | None,
+        gate_up: ttnn.Tensor,
+        down: ttnn.Tensor,
+        first: int = 0,
+        tail: Tail | None = None,
+        router: DecodeRouter | None = None,
+        fetch: tuple[Prefetcher, Item, Item] | None = None,
+        claim: Prefetcher | None = None,
+        memory_config: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
+        exchange: bool = False,
     ):
         """x [1, 1, T, H] bf16 TILE (T <= 64), or with a tail a `row_tiles` tensor. routing [1, 1,
         >= T, E] bf16 ROW_MAJOR (zeros where not selected) or None; `first` is the routing row
@@ -178,7 +188,10 @@ class FeedForwardOp:
         io += [fetch[0].ring] if fetch else []
         io += outs
         if self.routed:
+            assert routing is not None
             io.insert(1, routing)
+        else:
+            routing = x
         self.place.run(
             io,
             lambda chip, workers, hub: self._program(
@@ -202,20 +215,20 @@ class FeedForwardOp:
 
     def _program(
         self,
-        x,
-        routing,
-        gate_up,
-        down,
-        tail,
-        router,
-        fetch,
-        claim,
-        outs,
-        chip,
-        workers,
-        hub_core,
-        first,
-        exchange,
+        x: ttnn.Tensor,
+        route: ttnn.Tensor,
+        gate_up: ttnn.Tensor,
+        down: ttnn.Tensor,
+        tail: Tail | None,
+        router: DecodeRouter | None,
+        fetch: tuple[Prefetcher, Item, Item] | None,
+        claim: Prefetcher | None,
+        outs: list[ttnn.Tensor],
+        chip: int,
+        workers: Workers,
+        hub_core: ttnn.CoreCoord,
+        first: int,
+        exchange: bool,
     ):
         out = outs[0]
         # `rows` tile rows of `height` tokens
@@ -284,7 +297,8 @@ class FeedForwardOp:
             defines.append(("PREFETCHED", "1"))
         if claim:
             defines.append(("CLAIM_DRAM", "1"))
-        tail_ct, tail_rt = [], []
+        tail_ct: list[int] = []
+        tail_rt: list[int] = []
         if tail is not None:
             cbs = tail.buffers(place, self.down_workers, DOWN_COLS, height) + cbs
             sems += tail.semaphores(place)
@@ -313,11 +327,12 @@ class FeedForwardOp:
             int(exchange),
             *gate,
         ]
-        route = routing if self.routed else x
         reader_ct = common + accessor_args(route)
         writer_ct = common + accessor_args(out) + tail_ct
         hub_ct = common + place.mcast_args() + accessor_args(x, route)
-        reader_rt, writer_rt, compute_rt = {}, {}, {}
+        reader_rt: dict[ttnn.CoreCoord, list[int]] = {}
+        writer_rt: dict[ttnn.CoreCoord, list[int]] = {}
+        compute_rt: dict[ttnn.CoreCoord, list[int]] = {}
         for q, (bank, w, core) in enumerate(workers):
             reader_rt[core] = [
                 route.buffer_address(),

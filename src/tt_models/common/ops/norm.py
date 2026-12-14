@@ -32,14 +32,14 @@ def gamma_tile_row(w: torch.Tensor) -> torch.Tensor:
 
 
 def fused_norm(
-    x,
-    gammas,
+    x: ttnn.Tensor,
+    gammas: list[ttnn.Tensor | None],
     eps: float,
-    x2=None,
-    gamma2=None,
-    residual=None,
+    x2: ttnn.Tensor | None = None,
+    gamma2: ttnn.Tensor | None = None,
+    residual: ttnn.Tensor | None = None,
     scalar: float = 1.0,
-    memory_config=ttnn.L1_MEMORY_CONFIG,
+    memory_config: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
 ):
     """x [1, 1, T <= 32, W] bf16 TILE interleaved; gammas: list of [1, 1, 32, W] tensors or None."""
     device = x.device()

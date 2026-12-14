@@ -93,6 +93,15 @@ replace-imports-with-any = ["ttnn", "ttnn.*"]
 # Resolve local helpers the same way scripts and pytest do.
 search-path = ["src", "scripts", "scripts/serve", "tests"]
 sub-config = [
+  { matches = "src/tt_models/common/ops/feed_forward.py", preset = "strict" },
+  { matches = "src/tt_models/common/ops/heads.py", preset = "strict" },
+  { matches = "src/tt_models/common/ops/lm_head.py", preset = "strict" },
+  { matches = "src/tt_models/common/ops/norm.py", preset = "strict" },
+  { matches = "src/tt_models/common/ops/routed_experts.py", preset = "strict" },
+  { matches = "src/tt_models/common/ops/router.py", preset = "strict" },
+  { matches = "src/tt_models/common/ops/routes.py", preset = "strict" },
+  { matches = "src/tt_models/common/ops/sampling.py", preset = "strict" },
+  { matches = "src/tt_models/common/ops/tail.py", preset = "strict" },
   { matches = "src/tt_models/common/checkpoint.py", preset = "strict" },
   { matches = "src/tt_models/common/device.py", preset = "strict" },
   { matches = "src/tt_models/common/mesh.py", preset = "strict" },

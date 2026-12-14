@@ -1,6 +1,9 @@
 """Host side of the norm rounds that end a streaming decode program (see kernels/tail.hpp)."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import ttnn
 
@@ -12,6 +15,10 @@ from tt_models.common.ops.program import (
     core_set,
     kernel,
 )
+
+if TYPE_CHECKING:
+    from tt_models.common.ops.placement import Placement
+
 
 ATTENTION, MLP, EXPERTS, START = 1, 2, 3, 4
 CB_SQ, CB_INV, CB_Z, CB_G, CB_RES, CB_Y = 14, 15, 17, 18, 19, 20
@@ -35,24 +42,26 @@ class Tail:
 
     kind: int
     eps: float
-    gammas: list
-    residuals: list = field(default_factory=list)
+    gammas: list[ttnn.Tensor]
+    residuals: list[ttnn.Tensor] = field(default_factory=list)
     scalar: float = 1.0
 
-    def allocate(self, place, cols: int, rows: int) -> list:
+    def allocate(self, place: Placement, cols: int, rows: int) -> list[ttnn.Tensor]:
         return [place.row_tiles(cols, rows) for _ in range(OUTPUTS[self.kind])]
 
-    def io(self) -> list:
+    def io(self) -> list[ttnn.Tensor]:
         return self.gammas + self.residuals
 
-    def defines(self) -> list:
+    def defines(self) -> list[tuple[str, str]]:
         return [("TAIL", str(self.kind))]
 
-    def buffers(self, place, workers: int, cols: int, rows: int) -> list:
+    def buffers(
+        self, place: Placement, workers: int, cols: int, rows: int
+    ) -> list[ttnn.CBDescriptor]:
         e = place.everywhere
         f32, bf16 = ttnn.float32, ttnn.bfloat16
 
-        def tiles(index, pages, fmt):
+        def tiles(index: int, pages: int, fmt: ttnn.DataType):
             return cb(index, pages, fmt, e, rows=rows)
 
         out = [
@@ -70,20 +79,20 @@ class Tail:
             out.append(tiles(CB_RES, len(self.residuals) * cols, bf16))
         return out
 
-    def semaphores(self, place) -> list:
+    def semaphores(self, place: Placement) -> list[ttnn.SemaphoreDescriptor]:
         return [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, place.everywhere, 0)
             for i in (SEM_SQ, SEM_INV)
         ]
 
-    def accessors(self, out) -> list[int]:
+    def accessors(self, out: ttnn.Tensor) -> list[int]:
         residual = self.residuals[0] if self.residuals else out
         return accessor_args(self.gammas[0], residual, out)
 
-    def writer_args(self, outs) -> list[int]:
+    def writer_args(self, outs: list[ttnn.Tensor]) -> list[int]:
         return [t.buffer_address() for t in self.io() + outs]
 
-    def hub_kernel(self, hub, workers: int, width: int, rows: int):
+    def hub_kernel(self, hub: ttnn.CoreCoord, workers: int, width: int, rows: int):
         return kernel(
             "tail_hub_compute.cpp",
             core_set([hub]),

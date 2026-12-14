@@ -8,28 +8,32 @@ short: the latency of a read counts, because only few reads are in flight.
 import functools
 import math
 import random
-from collections import Counter
+from collections import defaultdict
 from dataclasses import dataclass
+
+type Coord = tuple[int, int]
+type Link = tuple[int, int, int, str]
+type State = dict[tuple[str, int, int], Coord | int]
 
 NOC_X, NOC_Y = 10, 12  # the NoC torus of a Wormhole chip
 STEPS = 40000  # annealing steps of a search
 
 
-def links(source: tuple, target: tuple, noc: int) -> list[tuple]:
+def links(source: Coord, target: Coord, noc: int) -> list[Link]:
     """Links of a transfer between two physical cores.
 
     NoC 0 routes along +x to the target's column and then along +y, NoC 1 along -y and then along -x.
     """
     (x, y), (tx, ty) = source, target
-    out = []
+    out: list[Link] = []
 
-    def walk_x(step):
+    def walk_x(step: int):
         nonlocal x
         while x != tx:
             out.append((noc, x, y, "x"))
             x = (x + step) % NOC_X
 
-    def walk_y(step):
+    def walk_y(step: int):
         nonlocal y
         while y != ty:
             out.append((noc, x, y, "y"))
@@ -49,53 +53,71 @@ class Streams:
     """Per bank b: `workers[b][w]` read from it over NoC w % 2, or get its data from `prefetch[b]`,
     which reads over NoC `prefetch_noc[b]` and writes over the other one."""
 
-    workers: list[list[tuple]]
-    prefetch: list[tuple]
+    workers: list[list[Coord]]
+    prefetch: list[Coord]
     prefetch_noc: list[int]
 
 
 class _Annealer:
     """Minimizes the overload of the links in two phases: prefetching, and reads by the workers."""
 
-    def __init__(self, banks: list, coords: dict, decode: list, spare: list):
+    def __init__(
+        self,
+        banks: list[Coord],
+        coords: dict[Coord, Coord],
+        decode: list[Coord],
+        spare: list[Coord],
+    ):
         self.banks, self.coords, self.rng = banks, coords, random.Random(0)
         self.pools = {"worker": sorted(decode), "prefetch": sorted(spare)}
         n = len(banks)
         # keys: ("worker", bank, w), ("prefetch", bank, 0) -> core, ("noc", bank, 0) -> NoC
         workers = self.rng.sample(self.pools["worker"], 2 * n)
         prefetch = self.rng.sample(self.pools["prefetch"], n)
-        self.state = {("worker", i % n, i // n): c for i, c in enumerate(workers)}
+        self.state: State = {
+            ("worker", i % n, i // n): c for i, c in enumerate(workers)
+        }
         self.state |= {("prefetch", b, 0): c for b, c in enumerate(prefetch)}
         self.state |= {("noc", b, 0): b % 2 for b in range(n)}
-        self.load: Counter[tuple] = Counter()
+        self.load: defaultdict[tuple[int, Link], float] = defaultdict(float)
         self.cost = 0.0
         for b in range(n):
             self._add(b, 1)
 
+    def core(self, kind: str, bank: int, worker: int = 0) -> Coord:
+        core = self.state[kind, bank, worker]
+        assert isinstance(core, tuple)
+        return core
+
+    def noc(self, bank: int) -> int:
+        noc = self.state["noc", bank, 0]
+        assert isinstance(noc, int)
+        return noc
+
     def _streams(self, bank: int):
         """(phase, links, load) of everything that concerns a bank."""
         at = self.coords
-        feeder = at[self.state["prefetch", bank, 0]]
-        noc = self.state["noc", bank, 0]
+        feeder = at[self.core("prefetch", bank)]
+        noc = self.noc(bank)
         yield 0, links(self.banks[bank], feeder, noc), 1.0
         for w in range(2):
-            worker = at[self.state["worker", bank, w]]
+            worker = at[self.core("worker", bank, w)]
             yield 0, links(feeder, worker, 1 - noc), 0.5
             yield 1, links(self.banks[bank], worker, w), 0.5
 
     def _add(self, bank: int, sign: int):
-        def overload(load):
+        def overload(load: float):
             return 50 * max(0.0, load - 1) ** 2
 
         for phase, route, load in self._streams(bank):
             for link in route:
                 old = self.load[phase, link]
                 new = old + sign * load
-                self.load[phase, link] = new  # pyrefly: ignore [unsupported-operation]
+                self.load[phase, link] = new
                 self.cost += overload(new) - overload(old)
                 self.cost += sign * 3 * load
 
-    def _change(self, values: dict) -> dict:
+    def _change(self, values: State) -> State:
         """Set some keys of the state; returns their old values."""
         banks = {key[1] for key in values}
         for b in banks:
@@ -106,16 +128,15 @@ class _Annealer:
             self._add(b, 1)
         return old
 
-    def _propose(self) -> dict:
+    def _propose(self) -> State:
         key = self.rng.choice(list(self.state))
         if key[0] == "noc":
-            return {key: 1 - self.state[key]}
+            return {key: 1 - self.noc(key[1])}
         core = self.rng.choice(self.pools[key[0]])
-        values = {key: core}
+        values: State = {key: core}
         for other, value in self.state.items():
             if value == core and other[0] == key[0]:
                 values[other] = self.state[key]
-        values[key] = core
         return values
 
     def run(self, steps: int):
@@ -132,7 +153,12 @@ class _Annealer:
         self.state = best_state
 
 
-def choose_streams(banks: list, coords: dict, decode: list, spare: list) -> Streams:
+def choose_streams(
+    banks: list[Coord],
+    coords: dict[Coord, Coord],
+    decode: list[Coord],
+    spare: list[Coord],
+) -> Streams:
     """coords: {logical core: physical core}; workers come from `decode`, prefetchers from `spare`.
 
     The search has a fixed seed, so equal inputs give equal streams. It takes about 2.5 s of
@@ -145,12 +171,17 @@ def choose_streams(banks: list, coords: dict, decode: list, spare: list) -> Stre
 
 
 @functools.cache
-def _choose(banks: tuple, coords: tuple, decode: tuple, spare: tuple) -> Streams:
+def _choose(
+    banks: tuple[Coord, ...],
+    coords: tuple[tuple[Coord, Coord], ...],
+    decode: tuple[Coord, ...],
+    spare: tuple[Coord, ...],
+) -> Streams:
     annealer = _Annealer(list(banks), dict(coords), list(decode), list(spare))
     annealer.run(steps=STEPS)
-    state, n = annealer.state, len(banks)
+    n = len(banks)
     return Streams(
-        [[state["worker", b, w] for w in range(2)] for b in range(n)],
-        [state["prefetch", b, 0] for b in range(n)],
-        [state["noc", b, 0] for b in range(n)],
+        [[annealer.core("worker", b, w) for w in range(2)] for b in range(n)],
+        [annealer.core("prefetch", b) for b in range(n)],
+        [annealer.noc(b) for b in range(n)],
     )

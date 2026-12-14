@@ -27,7 +27,14 @@ JOB_TOKENS = 64
 
 
 def routed_experts(
-    op: FeedForwardOp, x, routes, first: int, gate_up, down, top_k: int, staging=None
+    op: FeedForwardOp,
+    x: ttnn.Tensor,
+    routes: ttnn.Tensor,
+    first: int,
+    gate_up: ttnn.Tensor,
+    down: ttnn.Tensor,
+    top_k: int,
+    staging: ttnn.Tensor | None = None,
 ):
     """x [1, 1, T, H] bf16 TILE (T a multiple of 32), routes from `route(compact=True)`, whose
     token `first` is token 0 of x. staging: a row-major bf16 buffer of at least top_k * T rows
@@ -38,7 +45,7 @@ def routed_experts(
     tokens, hidden = x.shape[2], x.shape[3]
     memory = ttnn.DRAM_MEMORY_CONFIG  # the circular buffers need most of L1
 
-    def rows(n):
+    def rows(n: int):
         return ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, n, hidden]),
             ttnn.bfloat16,
@@ -64,7 +71,16 @@ def routed_experts(
     return out
 
 
-def _jobs_program(op, x, routes, first, gate_up, down, staging, top_k):
+def _jobs_program(
+    op: FeedForwardOp,
+    x: ttnn.Tensor,
+    routes: ttnn.Tensor,
+    first: int,
+    gate_up: ttnn.Tensor,
+    down: ttnn.Tensor,
+    staging: ttnn.Tensor,
+    top_k: int,
+):
     mesh, tokens = op.place.mesh, x.shape[2]
     cores = grid_cores(mesh)
     where = core_set(cores)
@@ -100,7 +116,7 @@ def _jobs_program(op, x, routes, first, gate_up, down, staging, top_k):
     home = op.place.noc(cores[0])
     tail = [home.x, home.y, first // TILE]  # job counter, first routing page
     sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, where, 0)]
-    kernels = []
+    kernels: list[ttnn.KernelDescriptor] = []
     for noc in (0, 1):  # half of the cores read the weights over each NoC
         some = [c for c in cores if (c.x + c.y) % 2 == noc]
         kernels += [
@@ -133,7 +149,7 @@ def _jobs_program(op, x, routes, first, gate_up, down, staging, top_k):
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
 
-def _sum_program(staging, out, layers):
+def _sum_program(staging: ttnn.Tensor, out: ttnn.Tensor, layers: int):
     mesh, tokens, row = out.device(), out.shape[2], out.shape[3] * 2
     step = next(n for n in (1, 2, 4, 8) if n * row % 2048 == 0)  # whole raw tiles
     tiles = step * row // 2048

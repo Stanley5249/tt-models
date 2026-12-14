@@ -3,6 +3,10 @@
 The kernels come from the Gemma 4 demo of tt-metal (Apache-2.0, see their headers).
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import ttnn
 
 from tt_models.common.ops.norm import f32_bits
@@ -15,11 +19,15 @@ from tt_models.common.ops.program import (
     tile_rows,
 )
 
+if TYPE_CHECKING:
+    from tt_models.common.ops.placement import Placement
+
+
 TILE = 32
 
 
 def heads_memory_config(
-    place, batch: int, head_dim: int, first: int = 0, rows: int = 1
+    place: Placement, batch: int, head_dim: int, first: int = 0, rows: int = 1
 ):
     """L1 height-sharded, one user per core: the layout of the decode SDPA and cache update ops.
     rows: tile rows per user, for the cache update of several rows of a user."""
@@ -37,14 +45,14 @@ def heads_memory_config(
 
 
 def qkv_heads(
-    place,
-    x,
+    place: Placement,
+    x: ttnn.Tensor,
     hq: int,
     hkv: int,
     dim: int,
-    gq,
-    gk,
-    rope,
+    gq: ttnn.Tensor,
+    gk: ttnn.Tensor,
+    rope: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor],
     eps: float,
     raw_v: bool = False,
     user_rows: int = 1,
@@ -96,7 +104,9 @@ def qkv_heads(
     compute_ct += [f32_bits(eps), f32_bits(1.0 / dim), 10]
     addr = [t.buffer_address() for t in (x, gq, gk, cos, sin, rope_ids)]
     out_addr = [t.buffer_address() for t in outs]
-    reader_rt, writer_rt, compute_rt = {}, {}, {}
+    reader_rt: dict[ttnn.CoreCoord, list[int]] = {}
+    writer_rt: dict[ttnn.CoreCoord, list[int]] = {}
+    compute_rt: dict[ttnn.CoreCoord, list[int]] = {}
     for i, core in enumerate(cores):
         user, t0 = (i // 3, i % 3) if per_core == 1 else (i, 0)
         reader_rt[core] = addr + [user, t0, per_core]
@@ -139,7 +149,14 @@ def qkv_heads(
     return outs
 
 
-def concat_heads(place, x, heads: int, rows: int, gate=None, gate_first: int = 0):
+def concat_heads(
+    place: Placement,
+    x: ttnn.Tensor,
+    heads: int,
+    rows: int,
+    gate: ttnn.Tensor | None = None,
+    gate_first: int = 0,
+):
     """x [1, B, heads (padded to 32), dim] bf16 TILE interleaved -> `row_tiles` tensor of `rows`
     rows (the first B of them live) and heads * dim columns."""
     batch, dim = x.shape[1], x.shape[3]
