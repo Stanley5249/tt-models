@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING
 import torch
 import ttnn
 
-from tt_models.common.device import HIFI2, HIFI3, TILE, WeightLoader, all_reduce
+from tt_models.common.device import HIFI2, HIFI3, TILE, WeightLoader
 from tt_models.common.ops.dram_linear import DramLinear, linear_blocks
+from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.prefetch import fetched
 from tt_models.models.qwen4.ops.conv import causal_conv, shift_tiles, tap_tiles
 from tt_models.models.qwen4.ops.gdn import CH, DIM, S_T, GatedDeltaNet, GdnCache
@@ -364,4 +365,4 @@ class LinearAttention:
         out = ttnn.linear(heads, w, compute_kernel_config=HIFI2)
         w.deallocate(True)
         out = cols(out, 0, pre.out_cols)
-        return all_reduce(ops.place, out)
+        return pair_reduce(ops.place, out)

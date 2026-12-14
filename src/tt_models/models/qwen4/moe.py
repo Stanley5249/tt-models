@@ -13,12 +13,13 @@ from typing import TYPE_CHECKING
 import torch
 import ttnn
 
-from tt_models.common.device import HIFI3, TILE, WeightLoader, all_reduce
+from tt_models.common.device import HIFI3, TILE, WeightLoader
 from tt_models.common.ops.feed_forward import (
     FeedForwardOp,
     down_blocks,
     gate_up_units,
 )
+from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.routed_experts import routed_experts
 from tt_models.common.ops.router import PARTS, DecodeRouter, route, router_shards
 from tt_models.models.qwen4.ops.pages import PageGather, plain_router
@@ -237,4 +238,4 @@ class Moe:
             ops.staging(x.shape[3], x.shape[2]),
         )
         routes.deallocate(True)
-        return all_reduce(ops.place, out)
+        return pair_reduce(ops.place, out)

@@ -27,7 +27,6 @@ from tt_models.common.device import (
     L1,
     TILE,
     WeightLoader,
-    all_reduce,
     matmul_config,
     norm_weight,
 )
@@ -37,6 +36,7 @@ from tt_models.common.ops.feed_forward import (
     gate_up_units,
 )
 from tt_models.common.ops.norm import gamma_tile_row
+from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.routed_experts import routed_experts
 from tt_models.common.ops.router import PARTS, DecodeRouter, route, router_shards
 from tt_models.common.ops.tail import EXPERTS, MLP, Tail
@@ -280,7 +280,7 @@ class FeedForward:
         )
         for x in (mlp_in, exp_in, routing):
             x.deallocate(True)
-        experts = all_reduce(self.ops.place, experts)
+        experts = pair_reduce(self.ops.place, experts)
         a = self._rms(mlp, self.post_ff1)
         b = self._rms(experts, self.post_ff2)
         mlp.deallocate(True)

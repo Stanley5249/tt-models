@@ -24,7 +24,7 @@ def test_pair_reduce(mesh: ttnn.MeshDevice, rows: int, cols: int):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     x = ttnn.reshape(x, [1, 1, rows, cols])
-    out = pair_reduce(place, x, ttnn.DRAM_MEMORY_CONFIG)
+    out = pair_reduce(place, x)
     got = [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)]
     # the adders round the bf16 sum their own way: within one unit in the last place
     want = parts[0].float() + parts[1].float()

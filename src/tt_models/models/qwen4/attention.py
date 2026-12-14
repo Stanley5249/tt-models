@@ -32,9 +32,10 @@ from typing import TYPE_CHECKING
 import torch
 import ttnn
 
-from tt_models.common.device import HIFI2, HIFI3, TILE, WeightLoader, all_reduce
+from tt_models.common.device import HIFI2, HIFI3, TILE, WeightLoader
 from tt_models.common.ops.dram_linear import DramLinear, linear_blocks
 from tt_models.common.ops.heads import concat_heads, qkv_heads
+from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.prefetch import fetched
 from tt_models.common.ops.program import grid_cores, tile_rows
 from tt_models.common.ops.rope import apply_rope
@@ -774,7 +775,7 @@ class Attention:
         out = ttnn.linear(gated, w, compute_kernel_config=HIFI2)
         w.deallocate(True)
         out = ttnn.slice(out, [0, 0, 0, 0], [1, 1, rows, ops.wo.n])
-        return all_reduce(ops.place, out)
+        return pair_reduce(ops.place, out)
 
 
 def _fill(cache: ttnn.Tensor, t: ttnn.Tensor, rows: PrefillRows):

@@ -36,15 +36,12 @@ PACKET_TILES = 2  # bf16 tiles that fit one fabric packet
 MAX_PAGES = 64  # per adder and program; larger tensors take several programs
 
 
-def pair_reduce(
-    place: Placement,
-    x: ttnn.Tensor,
-    memory_config: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
-) -> ttnn.Tensor:
-    """x [1, 1, T, N] bf16 TILE interleaved, its tile count a multiple of 8 -> sum over both chips."""
+def pair_reduce(place: Placement, x: ttnn.Tensor) -> ttnn.Tensor:
+    """x [1, 1, T, N] bf16 TILE interleaved, its tile count a multiple of 8 -> sum over both
+    chips, in DRAM; `x` is freed."""
     fabric = place.require_fabric()
     out = ttnn.allocate_tensor_on_device(
-        x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, place.mesh, memory_config
+        x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, place.mesh, ttnn.DRAM_MEMORY_CONFIG
     )
     pages = x.padded_shape[2] // 32 * (x.padded_shape[3] // 32)
     assert pages % ADDERS == 0, pages
@@ -57,6 +54,7 @@ def pair_reduce(
                 place, fabric, x, out, chip, first, count
             )
         ttnn.generic_op([x, out], program)
+    x.deallocate(True)
     return out
 
 

@@ -7,14 +7,11 @@ from typing import TYPE_CHECKING
 
 import ttnn
 
-from tt_models.common.ops.pair_reduce import pair_reduce
-
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     import torch
 
-    from tt_models.common.ops.placement import Placement
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 L1 = ttnn.L1_MEMORY_CONFIG
@@ -103,12 +100,3 @@ def matmul_config(
 def norm_weight(w: torch.Tensor) -> torch.Tensor:
     """RMSNorm weights go to device as ROW_MAJOR [1, 1, dim/32, 32]."""
     return w.float().reshape(1, 1, -1, TILE)
-
-
-def all_reduce(
-    place: Placement, x: ttnn.Tensor, memory_config: ttnn.MemoryConfig = DRAM
-) -> ttnn.Tensor:
-    """Sum of `x` over both chips; `x` is freed."""
-    out = pair_reduce(place, x, memory_config)
-    x.deallocate(True)
-    return out

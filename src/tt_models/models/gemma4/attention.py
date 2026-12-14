@@ -26,12 +26,12 @@ from tt_models.common.device import (
     L1,
     TILE,
     WeightLoader,
-    all_reduce,
     matmul_config,
     norm_weight,
 )
 from tt_models.common.ops.dram_linear import DramLinear, linear_blocks
 from tt_models.common.ops.heads import concat_heads, qkv_heads
+from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.prefetch import fetched
 from tt_models.common.ops.program import tile_rows
 from tt_models.common.ops.rope import apply_rope
@@ -262,7 +262,7 @@ class Attention:
             memory_config=DRAM,
         )
         out.deallocate(True)
-        return all_reduce(self.ops.place, out2)
+        return pair_reduce(self.ops.place, out2)
 
     def _attend(
         self, q: ttnn.Tensor, kv: LayerKv, page_table: ttnn.Tensor, start: ttnn.Tensor
