@@ -51,6 +51,10 @@ def linear_blocks(weights: list[torch.Tensor], cols: int) -> torch.Tensor:
     return torch.stack(out)
 
 
+# Every streamed linear multiplies at HiFi2.
+MM_FIDELITY = ("MM_FIDELITY", "MathFidelity::HiFi2")
+
+
 class DramLinear:
     CB_X, CB_W, CB_ACC, CB_OUT = 0, 1, 7, 16
 
@@ -61,7 +65,6 @@ class DramLinear:
         n: int,
         cols: int,
         dtype: ttnn.DataType,
-        fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2,
         out_dtype: ttnn.DataType = ttnn.bfloat16,
         exchange: bool = False,
     ):
@@ -72,7 +75,6 @@ class DramLinear:
         self.cols = cols
         self.dtype = dtype
         self.out_dtype = out_dtype
-        self.fidelity = fidelity
         self.exchange = exchange
         self.blocks = -(-self.n_t // cols)
         assert not exchange or self.blocks <= place.stride
@@ -97,7 +99,6 @@ class DramLinear:
         weight: ttnn.Tensor,
         tail: None = None,
         fetch: Fetch | None = None,
-        memory_config: ttnn.MemoryConfig = ...,
     ) -> ttnn.Tensor: ...
 
     @overload
@@ -107,7 +108,6 @@ class DramLinear:
         weight: ttnn.Tensor,
         tail: Tail,
         fetch: Fetch | None = None,
-        memory_config: ttnn.MemoryConfig = ...,
     ) -> list[ttnn.Tensor]: ...
 
     def __call__(
@@ -116,7 +116,6 @@ class DramLinear:
         weight: ttnn.Tensor,
         tail: Tail | None = None,
         fetch: Fetch | None = None,
-        memory_config: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
     ):
         """x: `row_tiles` tensor of K / 32 columns -> `row_tiles` tensor of N / 32 columns.
 
@@ -129,7 +128,9 @@ class DramLinear:
         if tail is not None:
             outs = tail.allocate(self.place, self.n_t, rows)
         else:
-            outs = [row_tiles(mesh, self.n_t, rows, self.out_dtype, memory_config)]
+            outs = [
+                row_tiles(mesh, self.n_t, rows, self.out_dtype, ttnn.L1_MEMORY_CONFIG)
+            ]
         io = [x, weight] + (tail.io() if tail else []) + outs
         if fetch:
             io.insert(2, fetch[1].ring)
@@ -183,7 +184,7 @@ class DramLinear:
         defines = (
             (ex.defines() if ex else [])
             + [
-                ("MM_FIDELITY", f"MathFidelity::{self.fidelity.name}"),
+                MM_FIDELITY,
                 ("TILE_H", str(rows)),
             ]
             + on_hub(x)

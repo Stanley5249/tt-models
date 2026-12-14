@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 
 import ttnn
 
-from tt_models.common.ops.dram_linear import DramLinear
+from tt_models.common.ops.dram_linear import MM_FIDELITY, DramLinear
 from tt_models.common.ops.program import (
     TILE_BYTES,
     accessor_args,
@@ -97,7 +97,7 @@ class VocabProjection(DramLinear):
             compute_rt[core] = [count, 0]
             writes[core] = writer_rt(q, count)
         defines = [
-            ("MM_FIDELITY", f"MathFidelity::{self.fidelity.name}"),
+            MM_FIDELITY,
             ("TILE_H", str(rows)),
             *defines,
             *on_hub(x),
