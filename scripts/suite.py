@@ -115,15 +115,15 @@ class Server:
         busy(port)
         env = {**os.environ, "HF_HUB_OFFLINE": "1", "PORT": str(port)}
         self.log = log
-        self.log_file = log.open("w")
-        self.proc = subprocess.Popen(  # noqa: S603 - our own recipe
-            ["just", f"serve-{model}", *args],  # noqa: S607
-            cwd=ROOT,
-            env=env,
-            stdout=self.log_file,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        with log.open("w") as output:
+            self.proc = subprocess.Popen(  # noqa: S603 - our own recipe
+                ["just", f"serve-{model}", *args],  # noqa: S607
+                cwd=ROOT,
+                env=env,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
 
     def wait(self, timeout: float = 1200) -> float:
         t0 = time.perf_counter()
@@ -176,7 +176,6 @@ class Server:
         decides when EngineCore gets killed. Ctrl-C and SIGTERM wait until it returns."""
         with _deferred_signals():
             self._stop(timeout)
-        self.log_file.close()
 
     def _stop(self, timeout: float) -> None:
         # SIGTERM to the vllm serve process shuts the engine down in order; the Rust frontend and
@@ -220,17 +219,10 @@ def _interrupt(signum: int, _frame: object) -> None:
 
 @contextlib.contextmanager
 def _deferred_signals() -> Generator[None]:
-    """Hold Ctrl-C and SIGTERM until the block ends, then raise KeyboardInterrupt once.
-
-    Stopping the server is bounded, and interrupting it would leave the server, which runs in its
-    own session, holding the device."""
+    """Delay interrupts until the server has a cleanup owner or has stopped."""
     got: list[int] = []
 
     def defer(signum: int, _frame: object) -> None:
-        if not got:
-            print(
-                "stopping the server first; it takes up to 3 minutes", file=sys.stderr
-            )
         got.append(signum)
 
     previous = {s: signal.signal(s, defer) for s in (signal.SIGINT, signal.SIGTERM)}
@@ -674,8 +666,12 @@ def server_steps(suite: Suite, url: str, model: str, *, full: bool) -> None:
 
 
 def serve(suite: Suite, args: argparse.Namespace, *, full: bool) -> None:
-    server = Server(args.model, args.serve_args, args.out / "server.log", args.port)
+    server = None
     try:
+        with _deferred_signals():
+            server = Server(
+                args.model, args.serve_args, args.out / "server.log", args.port
+            )
         suite.results["steps"]["serve"] = {
             "exit": 0,
             "seconds": round(server.wait(), 1),
@@ -688,12 +684,13 @@ def serve(suite: Suite, args: argparse.Namespace, *, full: bool) -> None:
         suite.failed.append("serve")
     finally:
         suite.server = suite.progress = None
-        t0 = time.perf_counter()
-        server.stop()
-        suite.results["steps"]["stop"] = {
-            "exit": 0,
-            "seconds": round(time.perf_counter() - t0, 1),
-        }
+        if server is not None:
+            t0 = time.perf_counter()
+            server.stop()
+            suite.results["steps"]["stop"] = {
+                "exit": 0,
+                "seconds": round(time.perf_counter() - t0, 1),
+            }
 
 
 def parse_args() -> argparse.Namespace:

@@ -1,3 +1,4 @@
+import argparse
 import json
 import signal
 import subprocess
@@ -344,6 +345,22 @@ def test_stop_tolerates_processes_that_already_exited():
     server.proc = gone
     server.pids = lambda: [gone.pid]  # pyrefly: ignore[bad-assignment]
     server._stop(timeout=0)
+
+
+def test_interrupt_during_launch_stops_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stopped = []
+
+    def launch(*_args):
+        signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(suite.Server, "__init__", launch)
+    monkeypatch.setattr(suite.Server, "stop", lambda _self: stopped.append(True))
+    args = argparse.Namespace(model="qwen4", serve_args=[], out=tmp_path, port=8000)
+    with pytest.raises(KeyboardInterrupt):
+        suite.serve(suite.Suite(tmp_path, "quick", suite.ROOT), args, full=False)
+    assert len(stopped) == 1
 
 
 def test_a_second_suite_does_not_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
