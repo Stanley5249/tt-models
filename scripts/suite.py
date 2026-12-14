@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 import httpx
 import torch
+from accuracy.divergence import row_kl
 from accuracy.schemas import COMPARE, KL, KL_BY_WIDTH
 from bench.schemas import DECODE
 from pydantic import TypeAdapter
@@ -634,9 +635,9 @@ def same_logits(
         a, b = torch.load(other), torch.load(path)
         if any(not torch.equal(x["ids"], y["ids"]) for x, y in zip(a, b, strict=True)):
             continue
-        p = torch.cat([x["logits"] for x in a]).double().log_softmax(-1)
-        q = torch.cat([y["logits"] for y in b]).double().log_softmax(-1)
-        found[text] = (p.exp() * (p - q)).sum(-1).max().item()
+        p = torch.cat([x["logits"] for x in a])
+        q = torch.cat([y["logits"] for y in b])
+        found[text] = row_kl(p, q).max().item()
     return found
 
 

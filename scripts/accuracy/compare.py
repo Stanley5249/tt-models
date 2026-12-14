@@ -26,6 +26,11 @@ from transformers import AutoTokenizer
 
 from tt_models.models.gemma4.checkpoint import Checkpoint
 
+if __package__:
+    from .divergence import row_kl
+else:
+    from divergence import row_kl
+
 if TYPE_CHECKING:
     from accuracy.schemas import Compare, Row
 
@@ -49,8 +54,8 @@ def reference_logits(
     ids: torch.Tensor,
     first: int,
     layers: int,
-    offset: int = 0,
-    suffix: str = "",
+    offset: int,
+    suffix: str,
 ) -> torch.Tensor:
     tag = f"-at{offset}" if offset else ""
     name = f"readme-bos{tag}-n{ids.shape[0]}-from{first}-L{layers}{suffix}.pt"
@@ -59,12 +64,11 @@ def reference_logits(
         return torch.load(path)
     if suffix:
         raise FileNotFoundError(f"Missing reference logits: {path}")
-    from tt_models.models.gemma4.reference import Reference
+    from tt_models.models.gemma4.reference import Reference, attention_masks
 
     t0 = time.time()
     ref = Reference(ckpt)
     positions = torch.arange(ids.shape[0])
-    from tt_models.models.gemma4.reference import attention_masks
 
     masks = attention_masks(ids.shape[0], ref.config.sliding_window)
     x = ref.embed(ids)
@@ -83,20 +87,13 @@ def metrics(tt: torch.Tensor, ref: torch.Tensor, offset: int, pos: int) -> "Row"
     tt, ref = tt.float(), ref.float()
     pcc = torch.corrcoef(torch.stack([tt, ref]))[0, 1].item()
     t5, r5 = tt.topk(5).indices, ref.topk(5).indices
-    # Peaked logits over the full vocabulary can lose probability mass
-    # precision in FP32 softmax. Normalize and accumulate KL in FP64.
-    log_p = torch.log_softmax(ref.double(), -1)
-    log_q = torch.log_softmax(tt.double(), -1)
-    kl = torch.nn.functional.kl_div(
-        log_q, log_p, reduction="sum", log_target=True
-    ).item()
     return {
         "offset": offset,
         "pos": pos,
         "pcc": round(pcc, 5),
         "top1": bool(t5[0] == r5[0]),
         "top5_overlap": len(set(t5.tolist()) & set(r5.tolist())),
-        "kl": round(kl, 5),
+        "kl": round(row_kl(ref, tt).item(), 5),
     }
 
 
@@ -146,22 +143,12 @@ def main():
     ckpt = Checkpoint()
     total = args.prompt_len + args.decode_steps
     texts = segments(ckpt, args.offsets, total + 1)
-    cases = []
-    for offset, ids in zip(args.offsets, texts, strict=True):
-        cases.append(
-            (
-                offset,
-                ids,
-                reference_logits(
-                    ckpt,
-                    ids[:total],
-                    args.prompt_len - 1,
-                    args.layers,
-                    offset,
-                    args.ref_suffix,
-                ),
-            )
+    refs = [
+        reference_logits(
+            ckpt, ids[:total], args.prompt_len - 1, args.layers, offset, args.ref_suffix
         )
+        for offset, ids in zip(args.offsets, texts, strict=True)
+    ]
 
     import ttnn
 
@@ -202,7 +189,7 @@ def main():
         if args.trace:
             decoder.load(torch.zeros(args.batch), torch.full((args.batch,), -1), pt)
             decoder.capture()
-        for offset, ids, ref in cases:
+        for offset, ids, ref in zip(args.offsets, texts, refs, strict=True):
             t0 = time.time()
             logits = None
             for row in range(args.batch):

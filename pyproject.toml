@@ -91,7 +91,7 @@ project-includes = ["src", "scripts", "tests"]
 # attributes; treat it as untyped rather than report every op.
 replace-imports-with-any = ["ttnn"]
 # Resolve local helpers the same way scripts and pytest do.
-search-path = ["src", "scripts", "scripts/serve", "tests"]
+search-path = ["src", "scripts", "scripts/accuracy", "scripts/serve", "tests"]
 
 [tool.pytest.ini_options]
 addopts = "-m 'not device and not server'"

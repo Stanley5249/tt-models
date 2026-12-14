@@ -23,6 +23,7 @@ pass that starts within an attention grid row).
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import time
 from pathlib import Path
@@ -30,6 +31,11 @@ from types import MethodType
 from typing import TYPE_CHECKING
 
 import torch
+
+if __package__:
+    from .divergence import row_kl
+else:
+    from divergence import row_kl
 
 if TYPE_CHECKING:
     from accuracy.schemas import KL
@@ -146,13 +152,6 @@ def reference(args: argparse.Namespace) -> None:
     torch.save(out, args.path)
 
 
-def kl(ref: torch.Tensor, dev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-row KL(ref || dev) in nats and top-1 agreement."""
-    p = torch.log_softmax(ref.double(), -1)
-    q = torch.log_softmax(dev.double(), -1)
-    return (p.exp() * (p - q)).sum(-1), ref.argmax(-1) == dev.argmax(-1)
-
-
 def device(args: argparse.Namespace) -> None:
     from tt_models.common.mesh import open_n300
     from tt_models.models.qwen4.checkpoint import cache_revision
@@ -174,9 +173,13 @@ def device(args: argparse.Namespace) -> None:
             idx_dtype=args.idx_dtype,
         )
         model.prepare(target=STEP_ROWS, write_logits=True)
-        skip = max(max(stops(p), default=0) for p in args.prefill)
-        saved: list[dict[str, torch.Tensor]] = []
-        for width, prefill in ((w, p) for p in args.prefill for w in args.widths):
+        prefills = {
+            spec: [n for n in map(int, spec.split(",")) if n] for spec in args.prefill
+        }
+        skip = max(itertools.chain.from_iterable(prefills.values()), default=0)
+        for prefill, width in itertools.product(args.prefill, args.widths):
+            save = args.save and not args.save.exists()
+            saved: list[dict[str, torch.Tensor]] = []
             kls: list[torch.Tensor] = []
             tops: list[torch.Tensor] = []
             for e in entries:
@@ -185,7 +188,7 @@ def device(args: argparse.Namespace) -> None:
                 base = len(ids) - (len(e["logits"]) if "logits" in e else e["tail"])
                 first = max(base, skip)  # the first compared position
                 model.reset()
-                for stop in stops(prefill):
+                for stop in prefills[prefill]:
                     model.prefill(ids, stop)
                 rows = []
                 while model.position < len(ids) - 1:
@@ -196,19 +199,18 @@ def device(args: argparse.Namespace) -> None:
                     if p + n > first:
                         rows.append(model.logits()[max(first - p, 0) :])
                 dev = torch.cat(rows)
-                # as `reference` writes them: a last row for the last position, never compared
-                dev16 = dev.to(torch.bfloat16)
-                saved.append(
-                    {"ids": e["ids"], "logits": torch.cat([dev16, dev16[-1:]])}
-                )
-                if "logits" not in e:
-                    continue
-                k, t = kl(e["logits"][first - base :][: len(dev)], dev)
-                kls.append(k)
-                tops.append(t)
-            if args.save and not args.save.exists():
+                if save:
+                    # Match the unused last position in the reference file.
+                    dev16 = dev.to(torch.bfloat16)
+                    saved.append(
+                        {"ids": e["ids"], "logits": torch.cat([dev16, dev16[-1:]])}
+                    )
+                if "logits" in e:
+                    ref = e["logits"][first - base :][: len(dev)]
+                    kls.append(row_kl(ref, dev))
+                    tops.append(ref.argmax(-1) == dev.argmax(-1))
+            if save and not args.save.exists():
                 torch.save(saved, args.save)
-            saved.clear()
             if not kls:
                 continue
             k, t = torch.cat(kls), torch.cat(tops)
@@ -225,10 +227,6 @@ def device(args: argparse.Namespace) -> None:
             )
     if args.out:
         args.out.write_text(json.dumps(results, indent=1) + "\n")
-
-
-def stops(spec: str) -> list[int]:
-    return [int(s) for s in spec.split(",") if int(s)]
 
 
 def main() -> None:
