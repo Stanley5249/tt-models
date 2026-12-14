@@ -63,6 +63,17 @@ class Turn(TypedDict):
     usage: Usage
 
 
+class Totals:
+    """Session rates include the time to finish each stream."""
+
+    def __init__(self, rows: list["Request"]):
+        self.wall = sum(r["total"] for r in rows)
+        self.ttft = sum(r["ttft"] for r in rows)
+        self.output = sum(r["output"] for r in rows)
+        self.overall_tok_s = self.output / self.wall
+        self.decode_tok_s = (self.output - len(rows)) / (self.wall - self.ttft)
+
+
 def load(path: Path) -> list[Record]:
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rt") as f:
@@ -74,7 +85,7 @@ def replay(client: httpx.Client, url: str, body: dict[str, object]) -> Turn:
     t0 = time.perf_counter()
     first = last = None
     usage = None
-    text = {"content": "", "reasoning": ""}
+    content = reasoning = ""
     calls: dict[int, dict[str, str]] = {}
     with client.stream("POST", url, json=body) as r:
         r.raise_for_status()
@@ -85,34 +96,28 @@ def replay(client: httpx.Client, url: str, body: dict[str, object]) -> Turn:
                 delta = choice.delta
                 if delta is None:
                     continue
-                got = False
-                for field, value in (
-                    ("content", delta.content),
-                    ("reasoning", delta.reasoning),
-                    ("reasoning", delta.reasoning_content),
-                ):
-                    if value:
-                        text[field] += value
-                        got = True
+                thought = (delta.reasoning or "") + (delta.reasoning_content or "")
+                if not (delta.content or thought or delta.tool_calls):
+                    continue
+                content += delta.content or ""
+                reasoning += thought
                 for call in delta.tool_calls or []:
                     slot = calls.setdefault(call.index, {"name": "", "arguments": ""})
                     if call.function:
                         slot["name"] += call.function.name or ""
                         slot["arguments"] += call.function.arguments or ""
-                    got = True
-                if got:
-                    now = time.perf_counter() - t0
-                    first = now if first is None else first
-                    last = now
+                last = time.perf_counter() - t0
+                if first is None:
+                    first = last
     if first is None or last is None:
         raise ValueError("the stream ended without a token or tool call")
     message: Reply = {
         "role": "assistant",
-        "content": text["content"] or None,
+        "content": content or None,
         "tool_calls": [calls[i] for i in sorted(calls)],
     }
-    if text["reasoning"]:
-        message["reasoning"] = text["reasoning"]
+    if reasoning:
+        message["reasoning"] = reasoning
     return {
         "first": first,
         "last": last,
@@ -200,13 +205,10 @@ def main():
                 f"({row['captured']:5d})  decode {tps} tok/s{'  calls differ' if kept is False else ''}",
                 flush=True,
             )
-    wall = sum(r["total"] for r in rows)
-    out = sum(r["output"] for r in rows)
-    ttft = sum(r["ttft"] for r in rows)
-    decoded = sum(r["output"] - 1 for r in rows)
+    totals = Totals(rows)
     print(
-        f"total: {len(rows)} requests, {out} output tokens in {wall:.1f} s = {out / wall:.1f} tok/s; "
-        f"ttft {ttft:.1f} s; decode {decoded / (wall - ttft):.1f} tok/s"
+        f"total: {len(rows)} requests, {totals.output} output tokens in {totals.wall:.1f} s = "
+        f"{totals.overall_tok_s:.1f} tok/s; ttft {totals.ttft:.1f} s; decode {totals.decode_tok_s:.1f} tok/s"
     )
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

@@ -92,3 +92,16 @@ def test_replay_counts_a_tool_call_as_first_output():
     assert turn["first"] == turn["last"]
     assert turn["message"]["tool_calls"] == [{"name": "f", "arguments": "{}"}]
     assert turn["usage"].completion_tokens == 1
+
+
+def test_replay_joins_reasoning_and_ignores_empty_deltas():
+    stream = (
+        'data: {"choices":[{"delta":{"reasoning":"a"}}]}\n\n'
+        'data: {"choices":[{"delta":{"reasoning_content":"b","content":"answer"}}]}\n\n'
+        'data: {"choices":[{"delta":{}}],"usage":{"prompt_tokens":1,"completion_tokens":3}}\n\n'
+    )
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=stream))
+    with httpx.Client(transport=transport) as client:
+        message = replay(client, "http://test", {})["message"]
+    assert message["reasoning"] == "ab"
+    assert message["content"] == "answer"

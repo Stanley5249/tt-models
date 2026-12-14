@@ -49,6 +49,7 @@ from bench.schemas import DECODE
 from pydantic import TypeAdapter
 from serve.api import Engine
 from serve.api import metrics as server_metrics
+from serve.replay import Totals
 from serve.schemas import COEXIST, QUALITY, REPLAY, Coexist, Quality
 
 if TYPE_CHECKING:
@@ -496,16 +497,12 @@ class Suite:
         if result is None:
             return
         rows = result["requests"]
-        wall = sum(r["total"] for r in rows)
-        ttft = sum(r["ttft"] for r in rows)
-        out = sum(r["output"] for r in rows)
+        totals = Totals(rows)
         self.results.setdefault("replay", {}).setdefault(session, []).append(
             {
-                "overall_tok_s": round(out / wall, 2),
-                "decode_tok_s": round(
-                    sum(r["output"] - 1 for r in rows) / (wall - ttft), 2
-                ),
-                "ttft_s": round(ttft, 2),
+                "overall_tok_s": round(totals.overall_tok_s, 2),
+                "decode_tok_s": round(totals.decode_tok_s, 2),
+                "ttft_s": round(totals.ttft, 2),
                 "kept": sum(r["kept"] is not False for r in rows),
             }
         )
