@@ -4,8 +4,8 @@ The server reads the [original BF16 checkpoint](experiments/2026-12-05-gemma4-we
 
 Use the default Python frontend for required or named tool calls. The pinned Rust frontend rejects `--tool-parser-plugin`. For Rust, set `VLLM_USE_RUST_FRONTEND=1` and run `vllm serve` without that flag or its path. Compare the [frontend measurements](experiments/2026-12-05-gemma4-serving-frontend.md) and [backend migration](experiments/2026-12-05-vllm-tenstorrent-backend.md).
 
-    just serve-gemma4                                # 127.0.0.1:8000, model "gemma4"
-    pixi run python scripts/serve/serve_check.py     # run in a second terminal
+    just serve-gemma4                                     # 127.0.0.1:8000, model "gemma4"
+    pixi run pytest -m "server and not small_pool" -s     # run in a second terminal
 
 See [capabilities](#capabilities) for supported requests, [checking a change](#checking-a-change) for the baseline comparison and [profiling](#profiling) for trace capture.
 
@@ -69,7 +69,7 @@ The host samples the first token from prefill logits. During decode, logprobs, p
 
 ### Tool choice
 
-On the Python frontend, `tool_parser.py` replaces vLLM's `gemma4` parser with one that adds xgrammar's `gemma_4` structural tag, so required and named tool calls are enforced. Without the plugin, as on the Rust frontend, the built-in `gemma4` parser supports automatic tool choice only ([vLLM #53363](https://github.com/vllm-project/vllm/issues/53363)). Use `pixi run python scripts/serve/serve_check.py tools` to verify forced calls over the Python frontend.
+On the Python frontend, `tool_parser.py` replaces vLLM's `gemma4` parser with one that adds xgrammar's `gemma_4` structural tag, so required and named tool calls are enforced. Without the plugin, as on the Rust frontend, the built-in `gemma4` parser supports automatic tool choice only ([vLLM #53363](https://github.com/vllm-project/vllm/issues/53363)). Use `pixi run pytest -m server -k tools` to verify forced calls over the Python frontend.
 
 ### Precision
 
@@ -86,7 +86,7 @@ The default checkpoint is Google's original BF16 one, which stays closer to the 
 | Continuous batching | Up to 16 concurrent requests (`--max-num-seqs`); 32 is not enabled ([integration](experiments/2026-11-29-gemma4-integration.md)) |
 | Prefix caching | Supported, block-grid hit granularity |
 | Chunked prefill with decode interleave | Supported |
-| Preemption and resumption | Supported (`serve_check.py preempt`) |
+| Preemption and resumption | Supported (`test_preempt` in the [serve checks](../tests/serve/test_serve.py)) |
 | Streaming, stop sequences, EOS, cancellation | Supported |
 | Greedy, temperature, top-k <= 64, top-p, seed | On the device |
 | Penalties, larger top-k, logprobs, structured output | vllm-tenstorrent's host sampler (per request) |
@@ -120,8 +120,8 @@ A change that keeps the numerics repeats every KL row and decoded token, which t
 | Greedy step against full-logit argmax | `py scripts/accuracy/greedy_check.py --steps 100` |
 | Decode accuracy against fp32, three seeds | `py scripts/accuracy/compare.py --decode-steps 128 --offsets 0 1024 2048 3072 --trace --perturb <k>` for k = 0..2 |
 | Standalone speed | `py scripts/bench/decode.py --batches 1 4 16 --steps 100 [--kind sample]`, `py scripts/bench/prefill.py` |
-| Preemption | `just serve-gemma4 google/gemma-4-26B-A4B-it --max-model-len 4096 --additional-config.tenstorrent.kv_pool_gib 0.2`, then `py scripts/serve/serve_check.py preempt` |
-| Forced tool calls | `py scripts/serve/serve_check.py tools` against the Python frontend |
+| Preemption | `just serve-gemma4 google/gemma-4-26B-A4B-it --max-model-len 4096 --additional-config.tenstorrent.kv_pool_gib 0.2`, then `pixi run pytest -m small_pool` |
+| Forced tool calls | `pixi run pytest -m server -k tools` against the Python frontend |
 
 Accuracy changes need [three seeds](experiments/README.md#compare-measurements).
 

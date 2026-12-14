@@ -213,7 +213,6 @@ def test_step_stops_only_when_the_engine_stalls(
         "    time.sleep(0.01)\n"
         "print('done')\n"
     )
-    monkeypatch.setattr(suite, "SCRIPTS", tmp_path)
     monkeypatch.setattr(suite, "POLL", 0.05)
     monkeypatch.setattr(suite, "HEARTBEAT", 0.2)
     monkeypatch.setattr(suite, "git", Mock(return_value=""))
@@ -221,7 +220,7 @@ def test_step_stops_only_when_the_engine_stalls(
     s = suite.Suite(tmp_path, "quick", tmp_path)
     s.progress = suite.Progress(engine.url, stall_after=0.5)
     try:
-        out = s.run("client", "client.py")
+        out = s.run("client", str(tmp_path / "client.py"))
     finally:
         engine.http.shutdown()
         engine.http.server_close()
@@ -262,7 +261,6 @@ def test_step_stops_when_the_server_exits(
     (tmp_path / "client.py").write_text("import time\ntime.sleep(60)\n")
     log = tmp_path / "server.log"
     log.write_text("Fatal Python error: Bus error\n")
-    monkeypatch.setattr(suite, "SCRIPTS", tmp_path)
     monkeypatch.setattr(suite, "POLL", 0.05)
     monkeypatch.setattr(suite, "git", Mock(return_value=""))
 
@@ -272,7 +270,7 @@ def test_step_stops_when_the_server_exits(
     s = suite.Suite(tmp_path, "quick", tmp_path)
     s.server = server
     t0 = __import__("time").perf_counter()
-    s.run("client", "client.py")
+    s.run("client", str(tmp_path / "client.py"))
     assert __import__("time").perf_counter() - t0 < 10
     assert s.results["steps"]["client"]["reason"] == "the server exited"
     assert s.failed == ["client"]
@@ -287,7 +285,6 @@ def test_an_interrupted_suite_stops_its_step(
         "import sys, time\nsys.stdout.write('first\\nsecond\\n')\nsys.stdout.flush()\n"
         "time.sleep(10)\n"
     )
-    monkeypatch.setattr(suite, "SCRIPTS", tmp_path)
     monkeypatch.setattr(suite, "git", Mock(return_value=""))
     logged_first, killed = threading.Event(), threading.Event()
     started: list[subprocess.Popen[str]] = []
@@ -327,7 +324,9 @@ def test_an_interrupted_suite_stops_its_step(
     monkeypatch.setattr(suite, "_pump", slow_pump)
     monkeypatch.setattr(suite.Suite, "watch", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        suite.Suite(tmp_path, "quick", tmp_path).run("client", "client.py")
+        suite.Suite(tmp_path, "quick", tmp_path).run(
+            "client", str(tmp_path / "client.py")
+        )
     assert killed.is_set()
     assert started[0].returncode is not None  # reaped by run, not by this test
     assert started[0].returncode != 0

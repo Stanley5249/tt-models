@@ -328,14 +328,15 @@ class Suite:
         self.server: Server | None = None
         self.progress: Progress | None = None
 
-    def run(self, name: str, script: str, *args: str, timeout: float = 1800) -> str:
-        """Run one of our scripts. Its output goes to <name>.txt as it arrives, and its standard
-        output to the console too; returns the standard output."""
+    def run(self, name: str, *argv: str, timeout: float = 1800) -> str:
+        """Run Python with `argv`, one of our scripts or pytest. Its output goes to <name>.txt
+        as it arrives, and its standard output to the console too; returns the standard
+        output."""
         t0 = time.perf_counter()
         stdout: list[str] = []
         with (self.out / f"{name}.txt").open("w") as log:
             proc = subprocess.Popen(  # noqa: S603 - our own scripts
-                [sys.executable, "-u", str(SCRIPTS / script), *args],
+                [sys.executable, "-u", *argv],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -427,7 +428,7 @@ class Suite:
             out = self.out / f"kl-{text}.json"
             self.run(
                 f"kl-{text}",
-                "accuracy/qwen4_kl.py",
+                script("accuracy/qwen4_kl.py"),
                 "device",
                 str(KL_TEXTS / f"{text}.pt"),
                 "--widths",
@@ -447,7 +448,7 @@ class Suite:
         out = self.out / "kl-gemma.json"
         self.run(
             "kl-gemma",
-            "accuracy/compare.py",
+            script("accuracy/compare.py"),
             "--decode-steps",
             "64",
             "--offsets",
@@ -470,7 +471,9 @@ class Suite:
         busy()
         out = self.out / "decode-gemma.json"
         self.run(
-            "decode-gemma", "bench/decode.py", "--batches", "1", "4", "--out", str(out)
+            "decode-gemma",
+            script("bench/decode.py"),
+            *("--batches", "1", "4", "--out", str(out)),
         )
         if out.exists():
             rows = DECODE.validate_json(out.read_bytes())
@@ -482,12 +485,9 @@ class Suite:
     def serve_check(self, url: str, model: str, checks: list[str]) -> None:
         text = self.run(
             "serve_check",
-            "serve/serve_check.py",
-            "--url",
-            url,
-            "--model",
-            model,
-            *checks,
+            *("-m", "pytest", "-q", "-s", "-p", "no:cacheprovider", "-m", "server"),
+            *("--serve-url", url, "--serve-model", model),
+            *(f"tests/serve/test_serve.py::test_{check}" for check in checks),
         )
         self.results["serve_check"] = (text.strip().splitlines() or ["no output"])[-1]
 
@@ -496,8 +496,8 @@ class Suite:
         path = self.out / f"{name}.json"
         self.run(
             name,
-            "serve/replay.py",
-            str(SCRIPTS / f"serve/sessions/pi-{session}.jsonl.gz"),
+            script("serve/replay.py"),
+            script(f"serve/sessions/pi-{session}.jsonl.gz"),
             "--url",
             f"{url}/v1/chat/completions",
             "--out",
@@ -524,7 +524,9 @@ class Suite:
         self, url: str, name: Literal["quality", "capacity"], *args: str
     ) -> None:
         path = self.out / f"{name}.json"
-        self.run(name, "serve/quality.py", "--url", url, "--out", str(path), *args)
+        self.run(
+            name, script("serve/quality.py"), "--url", url, "--out", str(path), *args
+        )
         if path.exists():
             q = QUALITY.validate_json(path.read_bytes())
             q.get("retrieval", {}).pop("rows", None)
@@ -532,9 +534,15 @@ class Suite:
 
     def coexist(self, url: str) -> None:
         path = self.out / "coexist.json"
-        self.run("coexist", "serve/coexist.py", "--url", url, "--out", str(path))
+        self.run(
+            "coexist", script("serve/coexist.py"), "--url", url, "--out", str(path)
+        )
         if path.exists():
             self.results["coexist"] = COEXIST.validate_json(path.read_bytes())
+
+
+def script(path: str) -> str:
+    return str(SCRIPTS / path)
 
 
 def _pump(

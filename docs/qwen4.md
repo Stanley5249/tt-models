@@ -116,7 +116,7 @@ Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weig
 
 ### Request isolation
 
-Compare a batched request with its solo run up to the first differing token. The [check](../scripts/serve/serve_check.py) accepts that token only if it ranks in the solo top five and falls less than 2 nats below the best. It stops there.
+Compare a batched request with its solo run up to the first differing token. The [check](../tests/serve/test_serve.py) accepts that token only if it ranks in the solo top five and falls less than 2 nats below the best. It stops there.
 
 Changing step width moved the margin between the top two tokens by up to 2.4 nats on the KL texts. In the [validation runs](experiments/2026-12-13-validation-suite.md#isolation), the first differing tokens scored 0.09 to 0.46 nats below the solo best.
 

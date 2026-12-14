@@ -94,8 +94,12 @@ replace-imports-with-any = ["ttnn"]
 search-path = ["src", "scripts", "scripts/serve", "tests"]
 
 [tool.pytest.ini_options]
-addopts = "-m 'not device'"
-markers = ["device: needs the N300 (run with `pytest -m device`)"]
+addopts = "-m 'not device and not server'"
+markers = [
+  "device: needs the N300 (run with `pytest -m device`)",
+  "server: needs a running server (run with `pytest -m server`)",
+  "small_pool: needs a server with a small KV pool",
+]
 testpaths = ["tests"]
 pythonpath = ["scripts"]
 
@@ -139,6 +143,7 @@ convention = "google"
 # required, and scripts print.
 "scripts/**" = ["ANN", "D", "T201", "INP001", "SLF001"]
 "tests/**" = ["ANN", "D", "INP001", "SLF001"]
+"tests/serve/**" = ["T201"] # the checks report each comparison as it runs
 # The timed lambdas run within their own loop iteration.
 "scripts/kernels/*" = ["B023"]
 
