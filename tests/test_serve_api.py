@@ -1,6 +1,8 @@
 from unittest.mock import Mock
 
 import httpx
+import pytest
+from pydantic import ValidationError
 from serve import api
 from serve.api import chunks
 
@@ -44,3 +46,21 @@ def test_chunks_reads_both_endpoints_and_stops_at_done():
     call = delta.tool_calls[0]
     assert (call.index, call.function and call.function.name) == (1, "f")
     assert got[3].usage == {"prompt_tokens": 3, "prompt_tokens_details": None}
+
+
+def test_complete_response_preserves_usage_and_rejects_bad_tool_arguments():
+    call = {"function": {"name": "weather", "arguments": "[]"}}
+    response = api.Completion.model_validate(
+        {
+            "choices": [{"message": {"tool_calls": [call]}, "token_ids": [7]}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+        }
+    )
+    assert response.token_ids == [7]
+    assert response.usage.completion_tokens == 1
+    assert not response.message.tool_calls[0].has_object_arguments
+
+
+def test_missing_usage_is_not_a_zero_token_measurement():
+    with pytest.raises(ValidationError, match="usage"):
+        api.Completion.model_validate({"choices": [{"message": {"content": "Hi"}}]})

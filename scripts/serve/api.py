@@ -50,7 +50,7 @@ class Message(BaseModel):
 
 
 class Logprobs(BaseModel):
-    top_logprobs: list[dict[str, float]] = []
+    top_logprobs: list[dict[str, float]]
 
 
 class Choice(BaseModel):
@@ -68,20 +68,23 @@ class Chunk(BaseModel):
 
 
 class Usage(BaseModel):
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
+    prompt_tokens: int
+    completion_tokens: int
 
 
 class Completion(BaseModel):
     """A response without streaming."""
 
-    choices: list[Choice]
-    usage: Usage = Usage()
+    choices: list[Choice] = Field(min_length=1)
+    usage: Usage
 
     @property
     def message(self) -> Message:
         """The first choice's chat message."""
-        return self.choices[0].message or Message()
+        message = self.choices[0].message
+        if message is None:
+            raise ValueError("the response has no chat message")
+        return message
 
     @property
     def token_ids(self) -> list[int]:
