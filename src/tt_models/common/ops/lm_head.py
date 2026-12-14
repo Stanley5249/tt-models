@@ -19,14 +19,12 @@ import ttnn
 
 from tt_models.common.ops.dram_linear import MM_FIDELITY, DramLinear
 from tt_models.common.ops.program import (
-    TILE_BYTES,
     accessor_args,
     cb,
     compute_config,
     core_set,
     kernel,
     on_hub,
-    tile_bytes,
     tile_rows,
 )
 
@@ -75,19 +73,7 @@ class VocabProjection(DramLinear):
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, everywhere, 0)
             for i in range(2)
         ]
-        common = [
-            self.k_t,
-            self.n_t,
-            self.cols,
-            self.chunk,
-            place.banks,
-            place.stride,
-            TILE_BYTES[self.dtype],
-            tile_bytes(self.out_dtype, rows),
-            0,
-            0,
-            0,
-        ]
+        common = self._linear_args(rows, self.chunk)
         reader_rt: dict[ttnn.CoreCoord, list[int]] = {}
         compute_rt: dict[ttnn.CoreCoord, list[int]] = {}
         writes: dict[ttnn.CoreCoord, list[int]] = {}

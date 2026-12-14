@@ -155,6 +155,23 @@ class DramLinear:
         )
         return outs if tail else outs[0]
 
+    def _linear_args(
+        self, rows: int, chunk: int, gate: list[int] | None = None
+    ) -> list[int]:
+        """Compile-time arguments in the order of linear_common.hpp."""
+        return [
+            self.k_t,
+            self.n_t,
+            self.cols,
+            chunk,
+            self.place.banks,
+            self.place.stride,
+            TILE_BYTES[self.dtype],
+            tile_bytes(self.out_dtype, rows),
+            int(gate is not None),
+            *(gate or [0, 0]),
+        ]
+
     def _program(
         self,
         x: ttnn.Tensor,
@@ -184,7 +201,6 @@ class DramLinear:
         ]
         sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, everywhere, 0)]
         fp32_cbs: list[int] = []
-        gate = [0, 0]
         ex = None
         if self.exchange:
             ex = Exchange(place, self.blocks, self.cols, rows)
@@ -193,7 +209,6 @@ class DramLinear:
             ]
             sems += ex.semaphores()
             fp32_cbs = [self.CB_ACC, 11]
-            gate = ex.gateway_args(chip)
         defines = (
             (ex.defines() if ex else [])
             + [
@@ -212,18 +227,8 @@ class DramLinear:
             defines += tail.defines()
             tail_ct, tail_rt = tail.accessors(out), tail.writer_args(outs)
         program = ttnn.ProgramDescriptor(kernels=[], semaphores=sems, cbs=cbs)
-        common = [
-            self.k_t,
-            self.n_t,
-            self.cols,
-            SLOT // self.cols if fetch else self.chunk,
-            place.banks,
-            place.stride,
-            TILE_BYTES[self.dtype],
-            tile_bytes(self.out_dtype, rows),
-            int(self.exchange),
-            *gate,
-        ]
+        chunk = SLOT // self.cols if fetch else self.chunk
+        common = self._linear_args(rows, chunk, ex.gateway_args(chip) if ex else None)
         reader_rt: dict[ttnn.CoreCoord, list[int]] = {}
         writer_rt: dict[ttnn.CoreCoord, list[int]] = {}
         compute_rt: dict[ttnn.CoreCoord, list[int]] = {}
