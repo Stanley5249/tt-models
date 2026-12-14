@@ -44,9 +44,12 @@ import random
 import sys
 import threading
 import time
-import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+
+import httpx
+from api import Chunk, chunks, counters
 
 from tt_models.models.gemma4.checkpoint import resolve_snapshot
 
@@ -66,16 +69,21 @@ TIE = 2.0
 TOP = 5
 
 
-def post(url: str, path: str, body: Mapping[str, object], *, stream: bool = False):
-    # The benchmark operator supplies the server URL.
-    req = urllib.request.Request(  # noqa: S310
-        f"{url}{path}",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    # The benchmark operator supplies the server URL.
-    resp = urllib.request.urlopen(req, timeout=900)  # noqa: S310
-    return resp if stream else json.load(resp)
+def post(url: str, path: str, body: Mapping[str, object]):
+    r = httpx.post(f"{url}{path}", json=body, timeout=900)
+    r.raise_for_status()
+    return r.json()
+
+
+@contextmanager
+def post_stream(
+    url: str, path: str, body: Mapping[str, object]
+) -> Generator[Iterator[Chunk]]:
+    """The chunks of a streamed request; leaving the block early closes the connection,
+    which aborts the request."""
+    with httpx.stream("POST", f"{url}{path}", json=body, timeout=900) as r:
+        r.raise_for_status()
+        yield chunks(r)
 
 
 def chat(
@@ -117,13 +125,9 @@ def complete(
 
 def metric(url: str, name: str) -> float:
     """A vLLM counter from /metrics, summed over its labels."""
-    # The benchmark operator supplies the server URL.
-    text = urllib.request.urlopen(f"{url}/metrics", timeout=30).read().decode()  # noqa: S310
-    return sum(
-        float(line.rsplit(" ", 1)[1])
-        for line in text.splitlines()
-        if line.startswith((name + "{", name + " "))
-    )
+    r = httpx.get(f"{url}/metrics", timeout=30)
+    r.raise_for_status()
+    return counters(r.text).get(name, 0.0)
 
 
 def prefix_hits(url: str) -> float:
@@ -149,16 +153,11 @@ def stream(
         "return_token_ids": True,
         **GREEDY,
     }
-    resp = post(url, "/v1/completions", body, stream=True)
     ids: list[int] = []
     times: list[float] = []
-    with resp:
-        for raw_line in resp:
-            line = raw_line.strip()
-            if not line.startswith(b"data: ") or line == b"data: [DONE]":
-                continue
-            choice = json.loads(line[6:])["choices"][0]
-            new = choice.get("token_ids") or []
+    with post_stream(url, "/v1/completions", body) as stream:
+        for chunk in stream:
+            new = chunk.choices[0].token_ids or []
             ids += new
             times.append(time.perf_counter())
             if first is not None and new:
@@ -489,20 +488,14 @@ CLOCK = {
 def streamed_tool_names(url: str, body: Mapping[str, object]) -> list[str]:
     """Collect tool deltas and verify that each call has object arguments."""
     calls: dict[int, tuple[str, list[str]]] = {}
-    with post(
-        url, "/v1/chat/completions", {**body, "stream": True}, stream=True
-    ) as response:
-        for raw in response:
-            line = raw.decode().strip()
-            if not line.startswith("data: ") or line == "data: [DONE]":
-                continue
-            for choice in json.loads(line[6:])["choices"]:
-                for call in choice["delta"].get("tool_calls") or []:
-                    function = call.get("function") or {}
-                    index = call["index"]
-                    name, args = calls.get(index, ("", []))
-                    args.append(function.get("arguments") or "")
-                    calls[index] = (function.get("name") or name, args)
+    with post_stream(url, "/v1/chat/completions", {**body, "stream": True}) as stream:
+        for chunk in stream:
+            for choice in chunk.choices:
+                for call in (choice.delta and choice.delta.tool_calls) or []:
+                    function = call.function
+                    name, args = calls.get(call.index, ("", []))
+                    args.append((function and function.arguments) or "")
+                    calls[call.index] = ((function and function.name) or name, args)
     names = []
     for name, args in calls.values():
         if not name or not isinstance(json.loads("".join(args)), dict):
