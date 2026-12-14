@@ -1,6 +1,6 @@
 # Why Gemma 4 could change greedy tokens at batch 4
 
-The two paths had similar accuracy against FP32, but different kernels could change the winner when two tokens had nearly equal scores.
+Batch 1 used different kernels from batches 2 to 4. Both paths had similar accuracy against FP32, but a near tie could change which token won.
 
 These runs predate the [BOS correction](2026-12-05-gemma4-accuracy-protocol.md). Compare KL only within the same protocol.
 

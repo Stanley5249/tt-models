@@ -1,6 +1,6 @@
 # Qwen4 decode bounds, round 4: where a step goes and what 150 tok/s needs
 
-Three changes cut step time by 3%, but each step kept fewer tokens. Agent sessions still decoded at 105 to 116 tok/s. At about three tokens per step, reaching 150 tok/s would take a 20 ms step.
+Three changes cut step time by 3%, but each step kept fewer tokens. Agent sessions still decoded at 105 to 116 tok/s. At about three tokens per step, reaching 150 tok/s would require cutting step time from about 26.4 to 20 ms.
 
 N300d, checkpoint e45bb9. Device timing from `tt-scope tracy` ops reports and kernel zones (`DeviceZoneScopedN`, added for the capture only). An op's firmware window includes its wait for the go signal while the op before it runs, so the chain below uses kernel start and end times: programs run back to back with about 0.7 µs between them. The step benchmark is `step_timeline.py` at 3K tokens of random context, 1 lane, 3 drafts.
 
