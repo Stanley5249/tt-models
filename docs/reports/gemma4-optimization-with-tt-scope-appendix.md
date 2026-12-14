@@ -6,15 +6,17 @@
 
 The [glossary](../glossary.md) explains what a decode step does. The benchmarks below stop at different points in that step.
 
-- **Time inside `model.decode`.** The [November benchmark][oldtimer] called the model directly, outside vLLM. The call prepared inputs, copied them to the device, ran the model and returned logits to the host with the default soft cap. The timer excluded prompt prefill, the first warmup step and the final choice of token by `argmax`.
-- **Time through token selection.** The [2026-11-25 audit][audit] included the choice of the winning token when it compared greedy decoding paths. Its separate input and communication tests stopped at full logits readback.
-- **Replay time.** The [single-request experiments][r2] timed a blocking call to `execute_trace` on the host without the profiler. A capture's sum of kernel durations on one chip measures different work and can count overlapping intervals more than once.
+| Timer | What it includes | What to watch for |
+| --- | --- | --- |
+| [November `model.decode`][oldtimer] outside vLLM | Input preparation, device copy, execution and logits readback with the default soft cap | Excludes prompt prefill, the first warmup step and token selection by `argmax`. |
+| [November 25 greedy audit][audit] | Everything through the choice of the winning token | Separate input and communication tests stopped at full logits readback. |
+| [Single-request replay][r2] | A blocking host call to `execute_trace` without the profiler | Summing kernel durations on one chip can count overlapping intervals more than once. |
 
 The [2026-11-29 integration](../experiments/2026-11-29-gemma4-integration.md) changed the benchmark. In the [current script](../../scripts/bench/decode.py), both modes execute a traced step and read tokens back. The `fed` timer also includes sending tokens, positions and page tables to the device. In `chained` mode the device supplies its own next input. The `logits` option adds full logits readback. Prefill and warmup are outside the reported sample. The default is five warmup steps.
 
 ## How tt-scope informed the changes
 
-The 2026-11-19 analysis grouped operations by chip and layer across nine Tracy captures from tt-scope v0.4.0. Each capture covered three decode steps at batch size one. Adding the report's `OP TO OP LATENCY` column gave about 395 ms for a step that lasted about 34 ms. The first operation included time before the replay. Using firmware start and end cycles gave about 0.8 ms of gaps within the replay, so the agent investigated kernel time next. [Analysis][findings] and [script][breakdown]
+The [2026-11-19 analysis][findings] grouped operations by chip and layer across nine Tracy captures from tt-scope v0.4.0. Each capture covered three decode steps at batch size one. Adding the report's `OP TO OP LATENCY` column gave about 395 ms for a step that lasted about 34 ms. The first operation included time before the replay. The [analysis script][breakdown] used firmware start and end cycles and found about 0.8 ms of gaps within the replay, so the agent investigated kernel time next.
 
 The agent used unprofiled timings or serving tests to decide which changes to keep. The [original capture at batch size four][rawbatch] used this command:
 

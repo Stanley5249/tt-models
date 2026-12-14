@@ -1,6 +1,8 @@
 # Gemma 4 reports
 
-Start with [how profiling changed Gemma 4 inference](gemma4-optimization-with-tt-scope.md). The [appendix](gemma4-optimization-with-tt-scope-appendix.md) gives the measurement conditions, checks and limits. The [glossary](../glossary.md) explains inference and timing terms.
+[How profiling changed Gemma 4 inference](gemma4-optimization-with-tt-scope.md) follows the early QAT checkpoint on the N300d. The [16-request comparison](gemma4-optimization-with-tt-scope.md#share-expert-reads-across-requests) shows why higher throughput can mean a longer wait between tokens.
+
+To reuse a result, check [where the timer stops](gemma4-optimization-with-tt-scope-appendix.md#decode-timers), the [run conditions](gemma4-optimization-with-tt-scope-appendix.md#measurement-conditions) and [what the tests established](gemma4-optimization-with-tt-scope-appendix.md#validation-limits). The [glossary](../glossary.md) explains inference and timing terms.
 
 ## Writing reports
 

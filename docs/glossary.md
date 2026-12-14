@@ -5,6 +5,7 @@ A server can produce more tokens per second while each user waits longer between
 - [Tokens, prefill, KV cache, logits and decode](#from-a-prompt-to-an-answer)
 - [Concurrency, batch size, scheduler steps and lanes](#which-requests-run-together)
 - [TTFT, TPOT and output throughput](#what-the-user-sees)
+- [Teacher forcing, top-1 agreement and KL](#how-we-compare-model-outputs)
 - [Experts, routing, BFP4, BFP8 and tiles](#how-the-model-stores-weights)
 - [Metal Trace, Tracy, decode latency and gaps](#what-the-profiler-sees)
 
@@ -37,6 +38,14 @@ Suppose a client sends one request at 0 ms. It receives four tokens at 200, 240,
 **Output throughput** counts all output tokens across all requests, divided by the full test duration. If the test above ends at 320 ms, throughput is 4 / 0.32 = 12.5 tokens/s. The test includes the wait for the first token. With concurrent requests, the server can share work across users and raise throughput even if each user's TPOT rises.
 
 Check what the client records. A streaming response can deliver several tokens together. The [Pi replay client](../scripts/serve/replay.py) timestamps streamed output, so its timestamps cannot show when the device produced each token. When comparing runs, match the prompt lengths, output lengths and concurrency. Check whether the report gives a mean or a percentile across requests.
+
+## How we compare model outputs
+
+If two models choose different tokens, the next step starts from different text. **Teacher forcing** gives both models the same recorded tokens at every step so we can compare their predictions on the same input.
+
+**Top-1 agreement** counts how often the models rank the same token first. A near tie can flip that choice even when the probabilities barely change. **KL divergence** measures how far the device's probability distribution is from the reference across the whole vocabulary. Zero means the distributions match.
+
+Before comparing KL values, check the [reference checkpoint and input sequence](experiments/README.md#compare-measurements). Even adding a beginning-of-sequence token changed the spread of Gemma 4 scores.
 
 ## How the model stores weights
 

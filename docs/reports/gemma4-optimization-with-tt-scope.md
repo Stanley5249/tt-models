@@ -8,7 +8,7 @@ Read each comparison on its own. Runtime versions and generation settings change
 
 ## Send back only the scores the host needs
 
-For one request, replaying the recorded device commands took 39.3 ms. Reading the next-token scores (logits) back to the host took another 9.1 ms. The model sent a full tile of 32 rows even though only one row held results. The rest was padding. [Timing breakdown][r1]
+For [one request][r1], replaying the recorded device commands took 39.3 ms. Reading the next-token scores (logits) back to the host took another 9.1 ms. The model sent a full tile of 32 rows even though only one row held results. The rest was padding.
 
 The [new readback path][rowdiff] used `ttnn.to_layout` to put the logits in row-major order on the device. Then `ttnn.to_torch` could read just the useful rows. At batch size one, [readback fell from 9.1 to 0.6 ms][r1]. That measures the transfer back to the host, only part of a decode step.
 
@@ -30,13 +30,19 @@ At batch size four, `model.decode` fell from **34.95 to 29.49 ms**. With four co
 
 ## Share expert reads across requests
 
-Two requests can choose the same expert. The old code fetched its weights twice. In a [test with synthetic hidden states][expertcheck], 16 requests made 128 selections but used only 84 to 86 distinct experts. The old scratch space also limited decode to four requests. [Experiment][shared]
+Two requests can choose the same expert. The old code fetched its weights twice. In a [test with synthetic hidden states][expertcheck], 16 requests made 128 selections but used only 84 to 86 distinct experts. The [old scratch space][shared] also limited decode to four requests.
 
 The [router and expert kernels][expertcode] built a list of distinct experts for the step. One read served every request that chose that expert. The change also enlarged the scratch space and redistributed the work across cores.
 
 At batch size four, [time inside `model.decode` fell from 28.81 to 26.01 ms][shared]. The serving test used 16 concurrent requests, each with 128 input and 128 output tokens. The baseline ran four requests at a time while the rest queued.
 
-Mean time to first token (TTFT) fell from [12.2 seconds on the baseline][round3] to [2.92 seconds with shared reads and a larger batch][shared]. TPOT excludes the wait for the first token. It rose from 30.08 to 51.54 ms, even as total throughput rose from 115.7 to 216.2 tokens/s.
+TPOT measures the average wait between tokens after the first.
+
+| With 16 requests | [Up to 4 at once][round3] | [Up to 16 with shared reads][shared] |
+| --- | --: | --: |
+| Mean time to first token (TTFT) | 12.2 s | 2.92 s |
+| Time per output token (TPOT) | 30.08 ms | 51.54 ms |
+| Total output tokens/s | 115.7 | 216.2 |
 
 ## Process short prompts together
 

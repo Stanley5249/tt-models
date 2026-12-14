@@ -1,34 +1,71 @@
 # Serving Qwen4-35B-A3B on an N300d
 
-Run `pixi install`. Download the original BF16 checkpoint, then start the server, which listens on 127.0.0.1:8000:
+Run `pixi install` and download the original BF16 checkpoint. Choose one of the three server commands below. The default address is `127.0.0.1:8000`.
 
     pixi run hf download Qwen/Qwen4-35B-A3B --revision e45bb9529f2e6c3f4c2c91984926a3e1619f296d
     just serve-qwen4      # 4 requests at once, each with a context of up to 160K
     just serve-qwen4 1 8  # 1 draft, 8 requests at once with up to 64K each
     just serve-qwen4 0    # target only, any sampling option
 
-The recipe arguments are the MTP drafts (3 by default) and the requests served at once (`seqs`, 4 by default). Up to four requests share a KV cache of about 167K tokens, and each may use up to 160K of it, so one long agent session and a few shorter requests run on the same server; vLLM preempts a request when the cache runs out. One or two requests get up to 192K each, eight up to 64K. The cache leaves 90 MiB per chip for a prefill pass, whose peak, 64 MiB, does not grow with the context. One request gets up to 256K with BFP4 values (`kv_dtype` "bfp8/bfp4") at a small cost in accuracy. `just` pastes extra arguments into the command unquoted, so pass the checkpoint arguments too and quote the JSON twice ([record](experiments/2026-12-11-qwen4-round-9.md)):
+The first start packs weights into `cache/qwen4/` and takes a few minutes. Later starts take about a minute. [Stop the server](serving.md#stopping-the-server) before switching configurations.
+
+## Choose a context length and draft count
+
+The [recipe](../justfile) takes the number of draft tokens first and the number of concurrent requests (`seqs`) second. Each request needs one row for its last token and one per draft. The [decoder](../src/tt_models/models/qwen4/tenstorrent.py) allows at most 16 rows, so `seqs * (drafts + 1) <= 16`.
+
+| Concurrent requests | Draft counts that fit | Context limit per request |
+| ------------------: | --------------------- | ------------------------: |
+|              1 or 2 | 0, 1, 3, 7            |                      192K |
+|         4 (default) | 0, 1, 3 (default)     |                      160K |
+|                   8 | 0, 1                  |                       64K |
+
+Four requests share about 167K tokens of KV cache. One can use 160K only if the others leave enough room. vLLM preempts requests when the cache fills. With one lane the cache holds about 203K tokens. The model reserves 90 MiB per chip for prefill, whose measured peak was 64 MiB regardless of context length.
+
+In the [long-context tests](experiments/2026-12-11-qwen4-round-9.md#how-much-of-a-long-prompt-the-model-recalled), Qwen4 recalled 47 of 48 facts and solved five of six chains at 168K. At 190K it missed every chain in one of four documents. At 256K it missed at least one chain in both documents.
+
+For a single 256K request, store values in BFP4 and keys in BFP8. The recipe inserts extra arguments unquoted, so supply the checkpoint and revision and quote the JSON twice.
 
     just serve-qwen4 3 1 Qwen/Qwen4-35B-A3B e45bb9529f2e6c3f4c2c91984926a3e1619f296d \
         --max-model-len 262144 --additional-config "'{\"tenstorrent\":{\"kv_dtype\":\"bfp8/bfp4\"}}'"
 
-Recall over the whole context holds at 168K as in round 8; at 190K one of four documents lost its five-step chains, and at 256K two of two lost some. For Pi, set the model's `contextWindow` to the server's `--max-model-len` and `maxTokens` to 32768. Pass `--max-model-len` to change it. A step holds at most 16 rows, so `seqs` times drafts plus one must not exceed 16. The server parses Qwen4's tool calls and reasoning, so agents such as Pi work against it. With MTP, the model samples greedy requests and those with top-k up to 64 itself (the checkpoint's defaults are temperature 1, top-k 20 and top-p 0.95). Requests with logprobs, penalties, structured output or a larger top-k run in steps of their own, whose full logits go to vLLM's sampler, so every sampling option works ([record](experiments/2026-12-09-qwen4-serving-round-3.md)). With 0 drafts, the backend samples every token from the model's logits. The recipe hands prompts to the model in chunks of 1024 tokens (`--max-num-batched-tokens`), so the other requests decode after every prefill pass ([record](experiments/2026-12-10-qwen4-round-8.md)). The recipe passes `--no-async-scheduling`: MTP works under async scheduling, but the host time between steps is already about 0.3 ms, so async only delays the first token by one step ([record](experiments/2026-12-09-qwen4-agent-serving-round-2.md)). The first start packs the weights into `cache/qwen4/`, which takes a few minutes. Later starts take about a minute.
+## Run a coding agent
 
-To measure an agent workload, replay a captured Pi session; each request continues the conversation the server holds, as the agent's would:
+For Pi, match `contextWindow` to the server's `--max-model-len` and set `maxTokens` to 32768. The server parses reasoning and automatic tool calls. See [limits](#limits) for streamed requests that require a tool call.
+
+With [multi-token prediction (MTP)](#mtp), the model samples greedy and top-k requests up to k = 64. The checkpoint defaults to temperature 1, top-k 20 and top-p 0.95. Logprobs, penalties, structured output and larger top-k values require separate steps that send full logits to [vLLM's sampler](experiments/2026-12-09-qwen4-serving-round-3.md). With zero drafts, the backend samples every token from the model's logits.
+
+The recipe uses [1024-token chunks](experiments/2026-12-10-qwen4-round-8.md#why-we-halved-the-chunk-size) so other requests can decode after each prefill pass. It sets `--no-async-scheduling` because the host gap was already about 0.3 ms. [Async scheduling](experiments/2026-12-09-qwen4-agent-serving-round-2.md) delayed the first token by one step.
+
+To measure the workload, replay a captured Pi session against the running server. Each request continues the preceding conversation.
 
     pixi run python scripts/serve/replay.py scripts/serve/sessions/pi-fix-bug.jsonl.gz
 
-Generate missing reference logits once with the [KL script](../scripts/accuracy/qwen4_kl.py). Use `cache/qwen4-kl/short.pt` for the four short texts and `cache/qwen4-kl/long.pt` for the 6K text. Use the same references for both runs.
+## Checking a change
 
-To check a change, run the suite with the N300 free. It starts and stops the server itself ([record](experiments/2026-12-13-validation-suite.md)):
+[Stop any manual server](serving.md#stopping-the-server). Generate only the missing [reference logits](../scripts/accuracy/qwen4_kl.py). The short reference covers four texts. The long reference scores the final 512 positions of a 6144-token input.
+
+    pixi run python scripts/accuracy/qwen4_kl.py reference cache/qwen4-kl/short.pt
+    pixi run python scripts/accuracy/qwen4_kl.py reference cache/qwen4-kl/long.pt \
+        --files docs/qwen4.md src/tt_models/models/qwen4/model.py --length 6144 --tail 512
+
+The long input includes this guide. Reuse the same files for the baseline and candidate. If you regenerate a reference after either input changes, rerun the baseline.
+
+Run the [suite](experiments/2026-12-13-validation-suite.md) with exclusive access to the N300. It manages its own server. Create the baseline worktree once and run the following commands from the project root.
 
     git worktree add .agents/worktrees/baseline main
     pixi run python scripts/suite.py quick artifacts/suite/main --src .agents/worktrees/baseline
-    pixi run python scripts/suite.py quick artifacts/suite/<label> --baseline artifacts/suite/main
+    pixi run python scripts/suite.py quick artifacts/suite/candidate --baseline artifacts/suite/main
 
 Use a fresh output directory for each run. The suite keeps the baseline logits. After a successful comparison it removes candidate files that match the baseline byte for byte. Pass `--keep-logits` if you plan to use that candidate as a baseline.
 
-`quick` takes about 2.5 minutes: the teacher-forced KL of four short texts against the BF16 checkpoint, the request lifecycle checks and one replay of the Pi fix-bug session. `full` takes about 26 minutes: KL at every step width and on a 6K text, quality with three seeds (48 facts and 6 variable chains in 32K and 112K of a novel, MATH-500 level 5 with thinking, coding, tool calls), three alternating replays of both Pi sessions, a 32K prompt next to a decoding stream and a 161K retrieval. The comparison flags higher KL, lower top-1, replays more than 3% slower (2% for the medians of `full`) and quality scores more than one item lower. The device is deterministic, so a change that keeps the numerics shows a KL of 0 between the two runs' device logits.
+| Tier | Approximate time | Coverage |
+| --- | --: | --- |
+| `quick` | 2.5 min | Teacher-forced KL on the four short texts, request lifecycle and one Pi fix-bug replay |
+| `full` | 26 min | KL on the short texts at widths 1, 2, 4 and 8 and on the 6K text at width 4, lifecycle, quality, three alternating replays of both Pi sessions, a 32K prompt next to a stream and retrieval at 161K |
+
+The quality check uses three seeds. It covers 48 facts and six variable chains in 32K and 112K excerpts of a novel, MATH-500 level 5 with thinking, coding and tool calls.
+
+The suite flags higher KL against the BF16 checkpoint, lower top-1 agreement, a quality score down by more than one item or a replay slowdown above 3% (2% for full-run medians). A numerically unchanged build repeats the device logits exactly, so KL between the two device runs is zero.
 
 ## Architecture
 
@@ -36,13 +73,25 @@ Use a fresh output directory for each run. The suite keeps the baseline logits. 
 
 ### Decoder
 
-A step runs 1, 2, 4 or 8 consecutive tokens of each of 1, 2, 4 or 8 requests (lanes) as rows: the other programs see one tile of rows, and the GDN program reads each lane's state. Each of the 40 layers mixes the four residual streams into the block input (`ops/hyper.py`), runs the Gated DeltaNet (`linear_attention.py`, `ops/gdn.py`) or attention block (`attention.py`), mixes again and runs the MoE block (`moe.py`). Layer 1 also adds the PLE block's n-gram features (`ple_block.py`), whose rows the host looks up (`ple.py`) while layer 0 runs. The streams stay replicated on both chips; the blocks split their heads and experts over the chips and exchange partial sums. The layers after the PLE layer run next to the shared weight prefetcher in `tt_models/common/ops/`. A step is three traces, and the host writes the next step's inputs while one runs.
+A step processes 1, 2, 4 or 8 positions per lane. Gated DeltaNet (GDN) reads each lane's state separately. Other programs see a single tile of rows.
+
+Each of the 40 layers mixes the four residual streams into the block input (`ops/hyper.py`), runs the GDN (`linear_attention.py`, `ops/gdn.py`) or attention block (`attention.py`), mixes again and runs the MoE block (`moe.py`). Layer 1 also adds the PLE block's n-gram features (`ple_block.py`), whose rows the host looks up (`ple.py`) while layer 0 runs.
+
+The streams stay replicated on both chips; the blocks split their heads and experts over the chips and exchange partial sums. The layers after the PLE layer run next to the shared weight prefetcher in `tt_models/common/ops/`. A step is three traces, and the host writes the next step's inputs while one runs.
 
 The GDN cache keeps the recurrent state before the last step and what each of its tokens adds, so the next step commits the accepted rows first and a rejected draft costs nothing to undo.
 
 ### MTP
 
-The MTP layer drafts the token after the next from the target's residual streams and the next token, then chains further drafts from its own streams. A step verifies the last token and its drafts as rows and commits the rows up to the first rejected draft. Prompt chunks also run the MTP layer, so its KV cache covers the prompt. The target head returns each row's 64 largest logits. A greedy request drafts the drafter's argmax and accepts the drafts that are the target's argmax. A sampled request draws each draft from the drafter's top-64 distribution q, accepts it with probability min(1, p/q) and draws a rejected position from the residual max(0, p - q), so speculation does not change the sampling distribution (`sampling.py`). A request that needs vLLM's sampler runs in a step of its own: the target graph keeps a DRAM copy of its final mix, the head writes that step's full logits, vLLM verifies the drafts, and `finish_speculative` commits the tokens and drafts the next ones by the drafter's argmax. Steps of different widths round differently, so greedy text can differ from target-only decoding at near-ties. Accuracy is the same at every width ([record](experiments/2026-12-08-qwen4-consolidation.md)).
+The MTP layer proposes a draft using the target's residual streams and the next token. It uses its own streams for later drafts. Prefill also runs this layer so its KV cache covers the prompt.
+
+The target verifies the last token and its drafts together. The model commits rows up to the first rejected draft. Each row returns the 64 largest logits.
+
+- Greedy decoding accepts a draft if it matches the target's highest-scoring token.
+- For sampling, the draft comes from the drafter's top-64 distribution q. Given target distribution p, the model accepts it with probability `min(1, p/q)`. On rejection it samples from the normalized residual `max(0, p - q)`. This preserves the target distribution ([sampling code](../src/tt_models/models/qwen4/sampling.py)).
+- For host verification, the target keeps its final mix in DRAM and returns full logits. vLLM verifies the drafts. `finish_speculative` commits the tokens and starts the next drafts with the drafter's argmax.
+
+[Verification widths](experiments/2026-12-08-qwen4-consolidation.md) gave similar accuracy. Different rounding at near-ties can still change greedy text.
 
 ### Sequence state and prefix reuse
 
@@ -50,11 +99,16 @@ Each lane holds one request's GDN states and PLE history, 56 MB per chip. The at
 
 A KV hit alone cannot restore GDN state or PLE history. vLLM can recycle a slot immediately, so [check the entire committed prefix](../src/tt_models/models/qwen4/tenstorrent.py) before reusing a lane. Only the new tokens need conversion to a Python list.
 
-The prefix cache holds whole blocks of 64 tokens, so each lane also keeps its state at the last block boundary it crossed: in a device slot for the first `device_marks` lanes (1 by default) if the DRAM left after a minimal KV cache holds one, else in host memory, which stalls the device for about 20 ms per 64 tokens. The model also saves snapshots before the last token of the four latest prompts and at prompt positions 1024, 2048, 4096 and so on, so a conversation whose history changes, or that shares a system prompt with another, reuses most of it. Snapshots live in host memory (`host_snapshots` in `additional_config.tenstorrent`, 8 by default), so the KV cache gets the DRAM. A host snapshot costs about 1 ms to save, because it reads in command-queue order into reused buffers, and 9 ms to restore. `snapshots` adds device slots, 0 by default ([record](experiments/2026-12-09-qwen4-agent-serving-round-2.md)).
+The prefix cache stores whole 64-token blocks. Each lane saves its state at the last boundary it crossed. The first `device_marks` lanes (default 1) use device slots if enough DRAM remains after allocating a minimal KV cache. Saving a boundary on the host instead stalls the device for about 20 ms per 64 tokens.
+
+The model also saves state before the last token of the four most recent prompts and at positions 1024, 2048, 4096 and so on. These [snapshots](experiments/2026-12-09-qwen4-agent-serving-round-2.md) help when a conversation changes or two requests share a system prompt. A host snapshot takes about 1 ms to save in command-queue order with reused buffers and 9 ms to restore. In `additional_config.tenstorrent`, `host_snapshots` defaults to 8 and `snapshots` adds device slots (default 0).
 
 ### Attention
 
-QSA keeps the top 2048 tokens of a context in groups of four. Up to 2051 tokens attention is dense. Past that, a decode step scores the groups up to the context with a fused program (`ops/qsa.py`), selects each row's top 512 groups, gathers their K and V, and attends to those. A prefill pass scores each row's groups from the indexer cache in one program, selects each row's top 512 groups on one RISC-V per row from the keys above a sampled bound, and attends per tile row of the pass, its heads split over two cores, to the union of the key tiles its rows selected, read in place from the paged caches, with a mask of each row's own groups ([record](experiments/2026-12-12-qwen4-round-10.md)).
+The [QSA indexer](../src/tt_models/models/qwen4/attention.py) keeps 512 groups of four tokens plus the last partial group. Attention is dense through 2051 tokens. Beyond that, each query selects which full groups to keep.
+
+- Decode scores groups up to the current position in one program (`ops/qsa.py`). Each row gathers the keys and values of its selected groups.
+- Prefill scores the groups from the indexer cache. One RISC-V per row selects the top groups above a sampled bound. The [attention kernel](experiments/2026-12-12-qwen4-round-10.md) splits heads across two cores per tile row. It reads the union of selected key tiles from the paged caches and masks each row to its own groups.
 
 ### Precision
 
@@ -62,7 +116,9 @@ Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weig
 
 ### Request isolation
 
-Short greedy requests can diverge between solo and batched runs, because steps of different widths round differently. Changing the width moves a token's logprob by up to 2.4 nats on the KL texts. Every solo-batched divergence measured so far picked a token at most 0.26 nats below the solo best, so the isolation check accepts a divergence at a token in the solo top 5 and less than 2 nats below the best ([record](experiments/2026-12-13-validation-suite.md)).
+Compare a batched request with its solo run up to the first differing token. The [check](../scripts/serve/serve_check.py) accepts that token only if it ranks in the solo top five and falls less than 2 nats below the best. It stops there.
+
+Changing step width moved the margin between the top two tokens by up to 2.4 nats on the KL texts. In the [validation runs](experiments/2026-12-13-validation-suite.md#isolation), the first differing tokens scored 0.09 to 0.46 nats below the solo best.
 
 ### Prefill program reuse
 
@@ -70,14 +126,22 @@ Pass the token offset at runtime. Using the offset as a program attribute compil
 
 ## Limits
 
-- A decode step of one lane at 3K takes 25.0 ms: the target graph about 19 ms on the device, mostly chains of small programs and the experts' DRAM reads, and the drafts 4 ms ([bounds](experiments/2026-12-09-qwen4-decode-bounds.md), [round 5](experiments/2026-12-09-qwen4-round-5.md)).
+### Decode speed
+
+- At 3K context, [one lane took 25.0 ms per step](experiments/2026-12-09-qwen4-round-5.md). The [target graph](experiments/2026-12-09-qwen4-decode-bounds.md) spent about 19 ms on the device in small programs and expert reads. Drafts took about 4 ms.
 - One request decodes at about 100 tok/s in coding-agent sessions: a step keeps about 3 of 4 tokens and takes 29 to 32 ms from 4K to 40K tokens of context ([record](experiments/2026-12-09-qwen4-agentic-serving.md)). The target step of 4 rows alone takes 19.5 to 22 ms on the device ([record](experiments/2026-12-09-qwen4-agent-serving-round-2.md)).
 - Routed experts read their weights at the DRAM limit, so busy lanes share about 250 tok/s at most ([record](experiments/2026-12-08-qwen4-batched-decode.md)).
-- Prefill passes run one lane at a time and stall the other lanes' decode: while a 32K prompt prefills, another request advances about 1.4 steps per second ([record](experiments/2026-12-10-qwen4-round-8.md)).
+
+### Prompt length and concurrent requests
+
+- Prefill runs one lane at a time. During a 32K prefill, another stream advanced about 1.4 steps/s in [round 8](experiments/2026-12-10-qwen4-round-8.md) and 2.06 steps/s in [round 11](experiments/2026-12-12-qwen4-round-11.md).
 - Prefill of real text takes about 21 s for 32K, 86 s for 112K and 235 s for 256K (BFP4 V), in 1024-row passes. A pass at 8K spends 180 ms of its 587 ms of device time in the routed experts, 137 ms in the hyper-connection mixes and 133 ms in the GDN blocks, and the sums over both chips take about 70 ms ([record](experiments/2026-12-12-qwen4-round-11.md)). The passes are bound by device time, not by the host: tracing them saved 0 to 7% ([record](experiments/2026-12-10-qwen4-round-8.md)).
 - A prefill pass of up to 128 tokens costs about 195 ms, of which its layers outside attention take 130 ms on the device ([record](experiments/2026-12-10-qwen4-round-8.md)). An agent turn of up to 1024 new tokens runs one pass ([record](experiments/2026-12-09-qwen4-round-6.md)).
-- The KV cache holds about 167K tokens for all lanes together with four, 203K with one.
-- 256K tokens fit only with BFP4 values, which raise the KL of a 6K text from 0.036 to 0.041 and of a 64K text from 0.074 to 0.116. A 190K prompt takes about 160 s to prefill and a 256K one about 235 s ([record](experiments/2026-12-12-qwen4-round-11.md)). A decode step of one lane takes 25.9 ms at 4K and 30.2 ms at 190K ([record](experiments/2026-12-12-qwen4-round-10.md)).
+
+- At 190K, prefill took about 160 s. One-lane decode took 25.9 ms per step at 4K and 30.2 ms at 190K ([round 10](experiments/2026-12-12-qwen4-round-10.md), [round 11](experiments/2026-12-12-qwen4-round-11.md)). With BFP4 values, [round 9](experiments/2026-12-11-qwen4-round-9.md) measured KL of 0.0414 to 0.0514 instead of 0.0357 against the CPU reference at 6K. At 64K the reference was a device run with BF16 KV. KL rose from 0.0738 to 0.1159.
+
+### Sampling and tool calls
+
 - Requests that need vLLM's sampler decode more slowly under MTP, about 107 tok/s for greedy with logprobs, because each step reads full logits.
 - The streamed `tool_choice: "required"` request returns the tool call as text: vLLM's streaming front end gives it no grammar and does not parse it.
 

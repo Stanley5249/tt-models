@@ -1,16 +1,15 @@
 # Documentation
 
-- [Serving Gemma 4](serving.md) explains the Gemma 4 backend, what it supports and how to check a change.
-- [Serving Qwen4](qwen4.md) does the same for Qwen4 on the Wormhole N300d.
-- [Validation suite](experiments/2026-12-13-validation-suite.md) explains which check catches what, and how long each takes.
-- [Gemma 4 integration](experiments/2026-11-29-gemma4-integration.md) records the changes, correctness checks, and comparison with the prior backend.
-- [Optimization reports](reports/README.md) explain how profiling led to changes and link to the supporting evidence.
-- [Experiment records](experiments/README.md) explain how to find and record measurements.
-- [Glossary](glossary.md) explains how a request runs and what the reported times measure.
+To run a model on the N300d, start with [Serving Gemma 4](serving.md) or [Serving Qwen4](qwen4.md). The [glossary](glossary.md) explains the terms used in both guides.
+
+## Find an earlier result
+
+- Look up a decision by question in the [Gemma 4](experiments/README.md#gemma-4) or [Qwen4](experiments/README.md#qwen4-optimization-rounds) records. Check the [measurement conditions](experiments/README.md#compare-measurements) before comparing runs.
+- Follow the [profiling report](reports/README.md) to see how Gemma 4 decode changed. The [integration record](experiments/2026-11-29-gemma4-integration.md) shows which changes carried over to the shared backend.
 
 ## Development
 
-Reserve the N300 before running device checks. Follow the [Gemma 4 checks](serving.md#checking-a-change) or the [Qwen4 baseline comparison](qwen4.md). Keep raw runs in `artifacts/` and link to experiment records from the model guides.
+Use the [validation suite](experiments/2026-12-13-validation-suite.md) to choose checks for a change. Reserve the N300 before running device checks. Follow the [Gemma 4 checks](serving.md#checking-a-change) or the [Qwen4 baseline comparison](qwen4.md#checking-a-change). Keep raw runs in `artifacts/` and link to experiment records from the model guides.
 
 Register each new model under its Hugging Face architecture in `vllm_tenstorrent.models` in [pyproject.toml](../pyproject.toml). Keep model code in `src/tt_models/models/<name>/` and move code shared by two models to `src/tt_models/common/`.
 
