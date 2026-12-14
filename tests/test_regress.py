@@ -6,10 +6,12 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
+import httpx
 import pytest
 import suite
 import torch
@@ -154,47 +156,6 @@ def test_reject_stale_output_and_incomplete_baseline(
     assert not (tmp_path / "new").exists()
 
 
-class FakeEngine:
-    """A /metrics endpoint whose step counter advances on each scrape while `moving`. A moving
-    engine creates `done` after `GATE_SCRAPES` scrapes, which lets the client finish."""
-
-    GATE_SCRAPES = 8  # 8 polls of 0.05 s outlast a 0.2 s heartbeat
-
-    def __init__(self, moving: bool, done: Path):
-        import http.server
-        import threading
-
-        engine = self
-        self.steps = 0
-        self.moving = moving
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                if engine.moving:
-                    engine.steps += 1
-                    if engine.steps == FakeEngine.GATE_SCRAPES:
-                        done.touch()
-                body = (
-                    "# HELP vllm:num_requests_running running\n"
-                    'vllm:num_requests_running{engine="0"} 1.0\n'
-                    'vllm:num_requests_waiting{engine="0"} 0.0\n'
-                    'vllm:num_requests_waiting_by_reason{engine="0",reason="capacity"} 5.0\n'
-                    f'vllm:iteration_tokens_total_count{{engine="0"}} {engine.steps}.0\n'
-                    'vllm:generation_tokens_total{engine="0"} 10.0\n'
-                ).encode()
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(body)
-
-            @override
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-        self.http = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.http.server_port}"
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
-
-
 @pytest.mark.parametrize("moving", [True, False])
 def test_step_stops_only_when_the_engine_stalls(
     tmp_path: Path,
@@ -216,14 +177,31 @@ def test_step_stops_only_when_the_engine_stalls(
     monkeypatch.setattr(suite, "POLL", 0.05)
     monkeypatch.setattr(suite, "HEARTBEAT", 0.2)
     monkeypatch.setattr(suite, "git", Mock(return_value=""))
-    engine = FakeEngine(moving, done)
+    steps = 0
+
+    def metrics(url: str, **_kwargs: object) -> httpx.Response:
+        nonlocal steps
+        if moving:
+            steps += 1
+            if steps == 8:  # Eight polls outlast the heartbeat.
+                done.touch()
+        return httpx.Response(
+            200,
+            request=httpx.Request("GET", url),
+            text=(
+                "# HELP vllm:num_requests_running running\n"
+                'vllm:num_requests_running{engine="0"} 1.0\n'
+                'vllm:num_requests_waiting{engine="0"} 0.0\n'
+                'vllm:num_requests_waiting_by_reason{engine="0",reason="capacity"} 5.0\n'
+                f'vllm:iteration_tokens_total_count{{engine="0"}} {steps}.0\n'
+                'vllm:generation_tokens_total{engine="0"} 10.0\n'
+            ),
+        )
+
+    monkeypatch.setattr(httpx, "get", metrics)
     s = suite.Suite(tmp_path, "quick", tmp_path)
-    s.progress = suite.Progress(engine.url, stall_after=0.5)
-    try:
-        out = s.run("client", str(tmp_path / "client.py"))
-    finally:
-        engine.http.shutdown()
-        engine.http.server_close()
+    s.progress = suite.Progress("http://test", stall_after=0.5)
+    out = s.run("client", str(tmp_path / "client.py"))
     step = s.results["steps"]["client"]
     console = capsys.readouterr().out
     log = (tmp_path / "client.txt").read_text()
@@ -269,9 +247,9 @@ def test_step_stops_when_the_server_exits(
     server.tail.return_value = log.read_text().splitlines()
     s = suite.Suite(tmp_path, "quick", tmp_path)
     s.server = server
-    t0 = __import__("time").perf_counter()
+    t0 = time.perf_counter()
     s.run("client", str(tmp_path / "client.py"))
-    assert __import__("time").perf_counter() - t0 < 10
+    assert time.perf_counter() - t0 < 10
     assert s.results["steps"]["client"]["reason"] == "the server exited"
     assert s.failed == ["client"]
 
