@@ -32,9 +32,12 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
-from serve_results import Passed, Quality, RetrievalRun, Seed
+
+if TYPE_CHECKING:
+    from serve.schemas import Passed, Quality, RetrievalRun, Seed
 
 TEXTS = {
     "moby": "https://www.gutenberg.org/cache/epub/2701/pg2701.txt",
@@ -259,7 +262,7 @@ def last_number(text: str) -> float | None:
         return None
 
 
-async def coding(ask) -> Passed:
+async def coding(ask) -> "Passed":
     async def one_code(sig, tests):
         prompt = (
             "Implement this Python function. Reply with one ```python block holding the "
@@ -272,7 +275,7 @@ async def coding(ask) -> Passed:
     return {"passed": sum(got), "of": len(got)}
 
 
-async def tools(ask) -> Passed:
+async def tools(ask) -> "Passed":
     async def one_tool(prompt, want):
         msg, _, _ = await ask(
             [{"role": "user", "content": prompt}],
@@ -386,7 +389,7 @@ def retrieval_case(text: str, tok, length: int, seed: int):
     return "\n\n".join(doc), questions
 
 
-async def retrieval(client, url, tok, length: int, seed: int) -> RetrievalRun:
+async def retrieval(client, url, tok, length: int, seed: int) -> "RetrievalRun":
     doc, questions = retrieval_case(novel_text(), tok, length, seed)
     head = f"{doc}\n\nAnswer my questions about the text above. Reply with the number only.\n\n"
     messages, rows, prompt_tokens = [], [], 0

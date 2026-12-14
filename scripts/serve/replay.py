@@ -28,7 +28,7 @@ import httpx
 from api import chunks
 
 if TYPE_CHECKING:
-    from serve_results import Replay, Request
+    from serve.schemas import Replay, Request
 
 
 def load(path: Path) -> list[dict]:

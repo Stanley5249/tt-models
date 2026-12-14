@@ -30,7 +30,7 @@ from tt_models.models.gemma4.config import Precision
 from tt_models.models.gemma4.model import GREEDY, LOGITS, SAMPLE, Gemma4TT
 
 if TYPE_CHECKING:
-    from bench_results import Decode
+    from bench.schemas import Decode
 
 KINDS = {"greedy": GREEDY, "logits": LOGITS, "sample": SAMPLE}
 

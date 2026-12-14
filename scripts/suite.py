@@ -38,11 +38,11 @@ from typing import Literal, NotRequired, TypedDict
 
 import httpx
 import torch
-from accuracy.accuracy_results import COMPARE, KL, KL_BY_WIDTH
-from bench.bench_results import DECODE
+from accuracy.schemas import COMPARE, KL, KL_BY_WIDTH
+from bench.schemas import DECODE
 from pydantic import TypeAdapter
 from serve.api import Engine
-from serve.serve_results import COEXIST, QUALITY, REPLAY, Coexist, Quality
+from serve.schemas import COEXIST, QUALITY, REPLAY, Coexist, Quality
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"

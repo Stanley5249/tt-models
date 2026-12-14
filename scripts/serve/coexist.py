@@ -20,7 +20,7 @@ from api import achunks
 from quality import novel_text, tokenizer
 
 if TYPE_CHECKING:
-    from serve_results import Coexist
+    from serve.schemas import Coexist
 
 
 def haystack(tokens: int) -> str:

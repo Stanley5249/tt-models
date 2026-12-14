@@ -19,12 +19,15 @@ import argparse
 import json
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
-from accuracy_results import Compare, Metrics, Row
 from transformers import AutoTokenizer
 
 from tt_models.models.gemma4.checkpoint import Checkpoint
+
+if TYPE_CHECKING:
+    from accuracy.schemas import Compare, Metrics, Row
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -76,7 +79,7 @@ def reference_logits(
     return logits
 
 
-def metrics(tt: torch.Tensor, ref: torch.Tensor) -> Metrics:
+def metrics(tt: torch.Tensor, ref: torch.Tensor) -> "Metrics":
     tt, ref = tt.float(), ref.float()
     pcc = torch.corrcoef(torch.stack([tt, ref]))[0, 1].item()
     t5, r5 = tt.topk(5).indices, ref.topk(5).indices
