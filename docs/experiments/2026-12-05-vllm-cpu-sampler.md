@@ -1,10 +1,10 @@
-# vLLM's CPU sampler for vllm-tenstorrent (not adopted)
+# Why vllm-tenstorrent kept its host sampler
 
-**Question.** vllm-tenstorrent builds vLLM with `VLLM_TARGET_DEVICE=empty` and keeps its own 187-line torch host sampler, because upstream's samplers need Triton or the CPU build's C++ ops ([backend record](2026-12-05-vllm-tenstorrent-backend.md)). Would a CPU build let the plugin reuse upstream's sampler, and what would it cost?
+The [backend](2026-12-05-vllm-tenstorrent-backend.md) used a Torch sampler and `VLLM_TARGET_DEVICE=empty`. Upstream sampling required Triton or CPU C++ operations. The CPU build matched probabilities in all nine standard cases. We kept our sampler to avoid tying the runner to upstream state.
 
-**Setup.** 2026-12-05. vLLM d865a2 built with `VLLM_TARGET_DEVICE=cpu`, conda-forge GCC 13.4 (GCC 11 failed), in a scratch environment next to vllm-tenstorrent 880b05. `compare_samplers.py` (a patch in the data folder) registers `TTPlatform`, loads the CPU kernels by hand, and runs the same logits through `vllm_tenstorrent.sampler.sample` and through upstream's `CPUSampler` with `CPURequestState`, `InputBatch.make_dummy` and `CPUStructuredOutputsWorker`. It covers nine cases at 1, 4 and 16 rows over Gemma's 262,144-token vocabulary, and three edge cases. Times are medians on one thread, taken while other jobs compiled, so they only compare the two samplers.
+2026-12-05. vLLM d865a2 built with `VLLM_TARGET_DEVICE=cpu`, conda-forge GCC 13.4 (GCC 11 failed), in a scratch environment next to vllm-tenstorrent 880b05. `compare_samplers.py` (a patch in the data folder) registers `TTPlatform`, loads the CPU kernels by hand, and runs the same logits through `vllm_tenstorrent.sampler.sample` and through upstream's `CPUSampler` with `CPURequestState`, `InputBatch.make_dummy` and `CPUStructuredOutputsWorker`. It covers nine cases at 1, 4 and 16 rows over Gemma's 262,144-token vocabulary, and three edge cases. Times are medians on one thread, taken while other jobs compiled, so they only compare the two samplers.
 
-**Result.**
+## One-thread timing and probability checks
 
 | Cost | Empty build | CPU build |
 | --- | --- | --- |
@@ -21,8 +21,10 @@ All nine cases gave the same probabilities after processing (largest difference 
 - With tied logits, ours ranked the sampled token 1, upstream 2, because it counts ties.
 - When a grammar allows only a stop token that min-tokens forbids, ours returned token 0 and upstream token 16. Both are arbitrary.
 
+## Why we kept the backend sampler
+
 `CPUSampler` keeps its state in upstream's `CPURequestState` and reads rows from the CPU runner's `InputBatch`, which have no place for device-sampled rows or for the tokens that stay on the device between steps. Reusing it means adopting those classes in `runner.py` and following their changes, which saves the 183 lines of `sampler.py` but adds a dependency on the runner internals of the fastest-moving part of vLLM.
 
-**Decision.** Not adopted. vllm-tenstorrent keeps the empty build and `sampler.py`, which now matches upstream on the first two edge cases (vllm-tenstorrent edb6e4): the grammar masks the logits before the raw logprobs, and ranks count ties on the logits. Its design doc records the reasons. The runner and the scheduler subclass (299 and 110 lines) were also reviewed against upstream's MRV2 classes, and no smaller form was found: the scheduler change needs only upstream's existing chunk-alignment hook and the long-prefill threshold ([mixed steps](2026-12-05-gemma4-mixed-steps.md)).
+Not adopted. vllm-tenstorrent keeps the empty build and `sampler.py`, which now matches upstream on the first two edge cases (vllm-tenstorrent edb6e4): the grammar masks the logits before the raw logprobs, and ranks count ties on the logits. Its design doc records the reasons. The runner and the scheduler subclass (299 and 110 lines) were also reviewed against upstream's MRV2 classes, and no smaller form was found: the scheduler change needs only upstream's existing chunk-alignment hook and the long-prefill threshold ([mixed steps](2026-12-05-gemma4-mixed-steps.md)).
 
-**Data.** `2026-12-05-vllm-cpu-sampler/`: `compare_samplers.patch`, which adds the script to vllm-tenstorrent at 880b05, and `samplers.jsonl` with every case and edge case.
+[Saved results](2026-12-05-vllm-cpu-sampler/): [compare_samplers.patch](2026-12-05-vllm-cpu-sampler/compare_samplers.patch), which adds the script to vllm-tenstorrent at 880b05, and [samplers.jsonl](2026-12-05-vllm-cpu-sampler/samplers.jsonl) with every case and edge case.

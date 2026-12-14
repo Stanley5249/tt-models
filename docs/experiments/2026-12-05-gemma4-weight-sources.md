@@ -1,10 +1,14 @@
 # Gemma 4 checkpoint comparison on the N300d
 
-Google's original BF16 checkpoint, packed by TTNN with the existing precision settings, stays closest to the original Gemma 4 in FP32. Its mean KL is 0.765, against 1.377 for Xylolabs GPTQ and 1.417 for Q4_0 QAT, at the same DRAM and speed. Three GPQA sampling seeds on the first 20 questions give 46/60, 44/60 and 41/60 in that order. These GPQA gaps come from five questions and are not significant. Q4_0 QAT is not a quantized copy of the original. It differs from the original by KL 1.387 before any TT quantization, but it loses far less than the original under the same BFP4/BFP8 packing (0.157 against 0.716).
+We kept Google's original BF16 checkpoint. Q4_0 QAT differs from the original by KL 1.387 before TTNN packs any weights. A comparison against the original therefore measures both the choice of checkpoint and the effect of packing.
 
-This N300d run tests Google's original BF16 weights and the Xylolabs GPTQ export derived from those weights. The earlier Xylolabs run used a QAT-derived export and predates the corrected teacher-forced comparison. [Earlier Xylolabs run](2026-12-05-xylolabs-bfp4.md)
+At similar speed and DRAM use, mean KL to the original FP32 reference was 0.765 for Google BF16, 1.377 for Xylolabs GPTQ and 1.417 for Q4_0 QAT. Three sampling seeds on 20 GPQA questions did not separate the checkpoints.
 
-**Checkpoints.** All checkpoint files came from the default Hugging Face cache. The two Google snapshots each contain 51.61 GB of weight shards and the Xylolabs snapshot contains 53.09 GB. The revision pins below identify the exact snapshots.
+The [earlier Xylolabs test](2026-12-05-xylolabs-bfp4.md) used a QAT-derived export before the accuracy protocol changed. This test used an export derived from Google's original BF16 weights.
+
+## Which checkpoints we compared
+
+All checkpoint files came from the default Hugging Face cache. The two Google snapshots each contain 51.61 GB of weight shards and the Xylolabs snapshot contains 53.09 GB. The revision pins below identify the exact snapshots.
 
 | Label | Checkpoint | Revision |
 | --- | --- | --- |
@@ -12,9 +16,13 @@ This N300d run tests Google's original BF16 weights and the Xylolabs GPTQ export
 | Google BF16 | [Google original instruction-tuned BF16](https://huggingface.co/google/gemma-4-26B-A4B-it/tree/4d7ae4984b7db7de8f8457170b3f1a419ee76d52) | 4d7ae4 |
 | Xylolabs GPTQ | [Xylolabs non-QAT export, `bfp4/`](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-it-Tenstorrent-Tensix/tree/f368fbdf2493a423fa6d99a2a8a4bc38963bc118/bfp4) | f368fb |
 
-Xylolabs names Google's original instruction-tuned checkpoint as its source. The two non-QAT snapshots have byte-identical model configurations. The tied embedding, final norm, and three norm or router tensors per layer also match bit for bit. The export's manifest specifies GPTQ with exponent search for attention, shared MLP and routed-expert projections. The safetensors store the resulting BFP4-grid values as BF16. The intended TTNN pack transposes each projection to `[in, out]`, then tilizes it with groups of 16 adjacent output values sharing an exponent. The publisher's helper round-tripped all 205 matched attention and MLP projections through device DRAM with zero changes. The project's `bfp_grid.py` checked 295 tensors in the backend's prefill and decode layouts and found zero off-grid tensors. This covered the routed experts, whose keys lack the publisher's required `.weight` suffix. The backend's tile-aligned layout preserves each exponent block. TTNN can store those same BFP4-grid values in BFP8 for attention and the shared MLP. The publisher folds each expert's router scale into its down projection before quantizing and writes the corresponding scale as 1.0. [Quantization manifest](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-it-Tenstorrent-Tensix/blob/f368fbdf2493a423fa6d99a2a8a4bc38963bc118/bfp4/quant4.json), [Xylolabs packing script](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-it-Tenstorrent-Tensix/blob/f368fbdf2493a423fa6d99a2a8a4bc38963bc118/bfp4/pack_tensix.py)
+Xylolabs names Google's original instruction-tuned checkpoint as its source. The two non-QAT snapshots have byte-identical model configurations. The tied embedding, final norm, and three norm or router tensors per layer also match bit for bit. The export's [manifest](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-it-Tenstorrent-Tensix/blob/f368fbdf2493a423fa6d99a2a8a4bc38963bc118/bfp4/quant4.json) specifies GPTQ with exponent search for attention, shared MLP and routed-expert projections. The safetensors store the resulting BFP4-grid values as BF16. The intended TTNN pack transposes each projection to `[in, out]`, then tilizes it with groups of 16 adjacent output values sharing an exponent.
 
-**Setup.** N300d, Wormhole TP=2, tt-models inference on the old plugin backend of f6af3a, with the beginning-of-sequence fix from a53934. The original-reference pass uses the precomputed reference selector from 44609c. The runtime uses TTNN 0.82.0+conda.1 and vLLM 0.32.0. All runs use the existing expert BFP4 and attention, shared MLP, output head and KV BFP8 settings, plus the default BF16 tensors and LoFi expert matmuls.
+The publisher's [packing script](https://huggingface.co/Xylolabs/gemma-4-26B-A4B-it-Tenstorrent-Tensix/blob/f368fbdf2493a423fa6d99a2a8a4bc38963bc118/bfp4/pack_tensix.py) round-tripped all 205 matched attention and MLP projections through device DRAM with zero changes. The project's `bfp_grid.py` checked 295 tensors in the backend's prefill and decode layouts and found zero off-grid tensors. This covered the routed experts, whose keys lack the publisher's required `.weight` suffix. The backend's tile-aligned layout preserves each exponent block. TTNN can store those same BFP4-grid values in BFP8 for attention and the shared MLP. The publisher folds each expert's router scale into its down projection before quantizing and writes the corresponding scale as 1.0.
+
+## Reproducing the runs
+
+N300d, Wormhole TP=2, tt-models inference on the old plugin backend of f6af3a, with the beginning-of-sequence fix from a53934. The original-reference pass uses the precomputed reference selector from 44609c. The runtime uses TTNN 0.82.0+conda.1 and vLLM 0.32.0. All runs use the existing expert BFP4 and attention, shared MLP, output head and KV BFP8 settings, plus the default BF16 tensors and LoFi expert matmuls.
 
 - Teacher-forced evaluation uses batch 1 with tracing, 128 prompt tokens, 128 decode positions at each offset (0, 1024, 2048, 3072), and perturbation seeds 0–2. Every window begins with a beginning-of-sequence token. All three checkpoints use the same four logit files, computed with FP32 arithmetic from Google's original non-QAT BF16 snapshot. Divergence is KL(reference || candidate). The input tokens come from the corrected comparison's existing README windows and tokenizer for all runs.
 - GPQA Diamond uses IDs 0–19 at the pinned dataset revision used by `gpqa_eval.py`. Every server uses the pinned QAT tokenizer and chat template, temperature 1, top-p 0.95, top-k 20, seed 42, thinking off, and a 32,768-token cap. Scoring is exact match.
@@ -32,7 +40,7 @@ pixi run --script scripts/accuracy/gpqa_eval.py -- --count 20 --out "$out"
 pixi run python scripts/serve/bench_tis.py "$label" c1-128-128-n8 c4-128-128-n16
 ```
 
-To regenerate the four logit files, use the experiment reference script with the original checkpoint snapshot as its argument. It runs the existing layer-streaming `Reference` in FP32 over the corrected evaluation's input windows. [Reference script](2026-12-05-gemma4-weight-sources/source-reference.sh) The reference hashes are recorded with the data.
+To regenerate the four logit files, use the [experiment reference script](2026-12-05-gemma4-weight-sources/source-reference.sh) with the original checkpoint snapshot as its argument. It runs the existing layer-streaming `Reference` in FP32 over the corrected evaluation's input windows. The reference hashes are recorded with the data.
 
 ## Accuracy
 
@@ -48,12 +56,16 @@ Google BF16 has the lowest KL in every window and at each matched seed. Its mean
 
 The sampling seed alone moves a checkpoint's GPQA score by up to four questions. Per question, Google BF16 and Q4_0 QAT differ on five of the 20, and Google BF16 scores higher on four of them. One Q4_0 QAT run reached the 32,768-token cap. The first-20 sample cannot separate the three checkpoints.
 
-**KL decomposition.** KL to the original FP32 reference mixes the difference between the checkpoints themselves with the quantization loss. The parent of Google BF16 and Xylolabs GPTQ is the original checkpoint. The parent of Q4_0 QAT is its own unquantized export. All runs below use the same four windows and the unperturbed seed. "BFP weights" runs the parent's layers on CPU in FP32 with the projection weights read back from the device, so it isolates the weight quantization from TT arithmetic.
+## How much the parent checkpoints differed
+
+KL to the original FP32 reference mixes the difference between the checkpoints themselves with the quantization loss. The parent of Google BF16 and Xylolabs GPTQ is the original checkpoint. The parent of Q4_0 QAT is its own unquantized export. All runs below use the same four windows and the unperturbed seed. "BFP weights" runs the parent's layers on CPU in FP32 with the projection weights read back from the device, so it isolates the weight quantization from TT arithmetic.
 
 | Checkpoint | Parent vs original, FP32 | BF16 arithmetic vs parent | BFP weights vs parent | TT vs parent | TT vs original |
 | --- | --: | --: | --: | --: | --: |
 | Q4_0 QAT | 1.387 | 0.053 | 0.145 | 0.144 | 1.417 |
 | Google BF16 | 0 | 0.297 | 0.738 | 0.779 | 0.765 |
+
+The [Torch emulation](2026-12-05-gemma4-weight-sources/kl-decomposition.json) gave KL 0.157 for QAT and 0.716 for the original (`bfp-projections`). The table uses weights read back from the device.
 
 The two parents agree on the top token at only 64.1% of positions. For Q4_0 QAT, the weight packing alone accounts for its whole TT loss (0.145 against 0.144), and BF16 arithmetic costs 0.053. The original checkpoint is about five times as sensitive to both. Its expert BFP4 packing alone gives 0.729, and the BFP8 attention and shared MLP alone give 0.323. The relative error of the packed expert weights is similar (0.116 for the original and 0.101 for Q4_0 QAT), so the difference lies in how the model responds to the error, not in the error's size. The last column for Google BF16 is the three-seed mean, and the others are the unperturbed seed.
 
