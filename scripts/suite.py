@@ -317,7 +317,6 @@ def busy(port: int | None = None) -> None:
 class Suite:
     def __init__(self, out: Path, tier: str, src: Path):
         self.out = out
-        self.tier = tier
         self.results: Results = {
             "tier": tier,
             "commit": git(src, "rev-parse", "HEAD"),
@@ -415,19 +414,23 @@ class Suite:
                         flush=True,
                     )
                 proc.kill()
-                proc.wait()
                 return reason
             if now >= beat:
                 beat += HEARTBEAT
                 state = self.progress.line() if self.progress else "running"
                 print(f"{name}: {now - t0:.0f} s, {state}", flush=True)
 
+    def run_json[T](self, name: str, schema: TypeAdapter[T], *argv: str) -> T | None:
+        path = self.out / f"{name}.json"
+        self.run(name, *argv, "--out", str(path))
+        return schema.validate_json(path.read_bytes()) if path.exists() else None
+
     def kl(self, texts: dict[str, list[str]]) -> None:
         busy()
         for text, widths in texts.items():
-            out = self.out / f"kl-{text}.json"
-            self.run(
+            result = self.run_json(
                 f"kl-{text}",
+                KL_BY_WIDTH,
                 script("accuracy/qwen4_kl.py"),
                 "device",
                 str(KL_TEXTS / f"{text}.pt"),
@@ -435,29 +438,23 @@ class Suite:
                 *widths,
                 "--save",
                 str(self.out / f"logits-{text}.pt"),
-                "--out",
-                str(out),
             )
-            if out.exists():
-                self.results.setdefault("kl", {})[text] = KL_BY_WIDTH.validate_json(
-                    out.read_bytes()
-                )
+            if result is not None:
+                self.results.setdefault("kl", {})[text] = result
 
     def gemma_kl(self, offsets: list[str]) -> None:
         busy()
-        out = self.out / "kl-gemma.json"
-        self.run(
+        result = self.run_json(
             "kl-gemma",
+            COMPARE,
             script("accuracy/compare.py"),
             "--decode-steps",
             "64",
             "--offsets",
             *offsets,
-            "--out",
-            str(out),
         )
-        if out.exists():
-            rows = COMPARE.validate_json(out.read_bytes())["rows"]
+        if result is not None:
+            rows = result["rows"]
             self.results.setdefault("kl", {})["gemma"] = {
                 "1": {
                     "positions": len(rows),
@@ -469,14 +466,10 @@ class Suite:
 
     def gemma_decode(self) -> None:
         busy()
-        out = self.out / "decode-gemma.json"
-        self.run(
-            "decode-gemma",
-            script("bench/decode.py"),
-            *("--batches", "1", "4", "--out", str(out)),
+        rows = self.run_json(
+            "decode-gemma", DECODE, script("bench/decode.py"), "--batches", "1", "4"
         )
-        if out.exists():
-            rows = DECODE.validate_json(out.read_bytes())
+        if rows is not None:
             self.results["decode"] = {
                 f"b{r['batch']}-{r['mode']}": r["mean_ms"] for r in rows
             }
@@ -492,20 +485,17 @@ class Suite:
         self.results["serve_check"] = (text.strip().splitlines() or ["no output"])[-1]
 
     def replay(self, url: str, session: str, run: int) -> None:
-        name = f"replay-{session}-{run}"
-        path = self.out / f"{name}.json"
-        self.run(
-            name,
+        result = self.run_json(
+            f"replay-{session}-{run}",
+            REPLAY,
             script("serve/replay.py"),
             script(f"serve/sessions/pi-{session}.jsonl.gz"),
             "--url",
             f"{url}/v1/chat/completions",
-            "--out",
-            str(path),
         )
-        if not path.exists():
+        if result is None:
             return
-        rows = REPLAY.validate_json(path.read_bytes())["requests"]
+        rows = result["requests"]
         wall = sum(r["total"] for r in rows)
         ttft = sum(r["ttft"] for r in rows)
         out = sum(r["output"] for r in rows)
@@ -523,22 +513,19 @@ class Suite:
     def quality(
         self, url: str, name: Literal["quality", "capacity"], *args: str
     ) -> None:
-        path = self.out / f"{name}.json"
-        self.run(
-            name, script("serve/quality.py"), "--url", url, "--out", str(path), *args
+        q = self.run_json(
+            name, QUALITY, script("serve/quality.py"), "--url", url, *args
         )
-        if path.exists():
-            q = QUALITY.validate_json(path.read_bytes())
+        if q is not None:
             q.get("retrieval", {}).pop("rows", None)
             self.results[name] = q
 
     def coexist(self, url: str) -> None:
-        path = self.out / "coexist.json"
-        self.run(
-            "coexist", script("serve/coexist.py"), "--url", url, "--out", str(path)
+        result = self.run_json(
+            "coexist", COEXIST, script("serve/coexist.py"), "--url", url
         )
-        if path.exists():
-            self.results["coexist"] = COEXIST.validate_json(path.read_bytes())
+        if result is not None:
+            self.results["coexist"] = result
 
 
 def script(path: str) -> str:
@@ -658,10 +645,12 @@ def same_logits(
 
 def server_steps(suite: Suite, url: str, model: str, *, full: bool) -> None:
     checks = ["raw", "arrival", "cancel", "prefix", "seeded", "isolation"]
+    if model == "qwen4" and not full:
+        checks.remove("arrival")
+    suite.serve_check(url, model, checks)
     if model == "gemma4":
-        suite.serve_check(url, "gemma4", checks)
-    elif full:
-        suite.serve_check(url, "qwen4", checks)
+        return
+    if full:
         suite.quality(url, "quality")
         for run in (1, 2, 3):
             for session in ("fix-bug", "explain"):
@@ -678,7 +667,6 @@ def server_steps(suite: Suite, url: str, model: str, *, full: bool) -> None:
             "0",
         )
     else:
-        suite.serve_check(url, "qwen4", [c for c in checks if c != "arrival"])
         suite.replay(url, "fix-bug", 1)
 
 
