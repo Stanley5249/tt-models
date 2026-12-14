@@ -69,10 +69,7 @@ class VocabProjection(DramLinear):
             cb(self.CB_OUT, 2 * self.cols, self.out_dtype, everywhere, rows=rows),
             *cbs,
         ]
-        sems = [
-            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, everywhere, 0)
-            for i in range(2)
-        ]
+        sems = place.semaphores(0, 1)
         common = self._linear_args(rows, self.chunk)
         reader_rt: dict[ttnn.CoreCoord, list[int]] = {}
         compute_rt: dict[ttnn.CoreCoord, list[int]] = {}

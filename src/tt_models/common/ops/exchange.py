@@ -56,10 +56,7 @@ class Exchange:
         ]
 
     def semaphores(self) -> list[ttnn.SemaphoreDescriptor]:
-        return [
-            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.place.everywhere, 0)
-            for i in (SEM_GATHER, SEM_REMOTE)
-        ]
+        return self.place.semaphores(SEM_GATHER, SEM_REMOTE)
 
     def gateway_args(self, chip: int) -> list[int]:
         gate = self.place.noc(self.place.gateways[chip])

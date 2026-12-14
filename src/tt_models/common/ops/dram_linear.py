@@ -199,7 +199,7 @@ class DramLinear:
             else cb(self.CB_W, w_tiles, self.dtype, everywhere),
             cb(self.CB_OUT, 4 * self.cols, self.out_dtype, everywhere, rows=rows),
         ]
-        sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, everywhere, 0)]
+        sems = place.semaphores(0)
         fp32_cbs: list[int] = []
         ex = None
         if self.exchange:

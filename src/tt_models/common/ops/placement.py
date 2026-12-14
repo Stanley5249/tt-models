@@ -188,6 +188,12 @@ class Placement:
         grid = self.grid
         return [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
 
+    def semaphores(self, *ids: int) -> list[ttnn.SemaphoreDescriptor]:
+        return [
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.everywhere, 0)
+            for i in ids
+        ]
+
     def mcast_args(self) -> list[int]:
         """Rectangle of a NoC 1 multicast to the whole grid (far corner first) and its destinations."""
         near = self.noc(ttnn.CoreCoord(0, 0))

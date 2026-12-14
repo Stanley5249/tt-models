@@ -102,10 +102,7 @@ def _norm_rows(
             gate = place.noc(place.gateways[chip])
             extra = [chip * n // 2, n // 2, packets, gate.x, gate.y]
             defines.append(("TAIL_ARGS", str(len(tail.writer_args(outs)))))
-            sems += [
-                ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, place.everywhere, 0)
-                for i in (SEM_GATHER, SEM_REMOTE)
-            ]
+            sems += place.semaphores(SEM_GATHER, SEM_REMOTE)
             cbs.append(cb(CB_TX, 1, ttnn.uint32, place.everywhere, 2 * PACKET))
             transfer = (owners, [c for _, _, c in others], size)
         ct = [COLS, source.buffer_page_size(), hub.x, hub.y]

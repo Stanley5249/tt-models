@@ -211,11 +211,9 @@ class DecodeRouter:
         return self.cores(place, chip)[0]
 
     def semaphores(self, place: Placement) -> list[ttnn.SemaphoreDescriptor]:
-        sems = [SEM_LOGITS] + ([SEM_X] if self.after else [])
-        return [
-            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, place.everywhere, 0)
-            for i in sems
-        ]
+        if self.after:
+            return place.semaphores(SEM_LOGITS, SEM_X)
+        return place.semaphores(SEM_LOGITS)
 
     def _list_defines(self, topk: list[ttnn.CoreCoord]) -> list[tuple[str, str]]:
         """The defines of the kernels that rank and merge lists, if `lists`."""

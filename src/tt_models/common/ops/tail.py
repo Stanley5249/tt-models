@@ -80,10 +80,7 @@ class Tail:
         return out
 
     def semaphores(self, place: Placement) -> list[ttnn.SemaphoreDescriptor]:
-        return [
-            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, place.everywhere, 0)
-            for i in (SEM_SQ, SEM_INV)
-        ]
+        return place.semaphores(SEM_SQ, SEM_INV)
 
     def accessors(self, out: ttnn.Tensor) -> list[int]:
         residual = self.residuals[0] if self.residuals else out
