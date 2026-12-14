@@ -15,6 +15,8 @@ For a manual run, identify the Python `vllm serve` process under your `just serv
 
 Send `kill -TERM <pid>` to that Python process. Stopping only the launcher or the optional Rust listener can leave `EngineCore` holding the N300. The server aborts its requests and gives `EngineCore` up to `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`, 120 s by default, to close the mesh. Wait that long, then verify that the server's workers have exited and the port and card are free.
 
+Ctrl-C in the launch terminal signals every process in the group at once, so `EngineCore` may exit before it closes the mesh. The card stays usable afterwards. Use SIGTERM when you need the close.
+
 ## Architecture
 
 [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent) runs the scheduler's steps through the [Gemma 4 adapter](../src/tt_models/models/gemma4/tenstorrent.py). The [entry point](../pyproject.toml) maps `Gemma4ForConditionalGeneration` to this adapter under `vllm_tenstorrent.models`.
