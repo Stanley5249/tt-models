@@ -29,7 +29,7 @@ from tt_models.common.device import (
 )
 from tt_models.common.ops.exchange import MAX_TOKENS
 from tt_models.common.ops.lm_head import LmHead, finish_step
-from tt_models.common.ops.norm import fused_norm, gamma_tile_row
+from tt_models.common.ops.norm import gamma_tile_row, rms_norm
 from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.prefetch import RING_SLOTS, WIDE_RING_SLOTS, Prefetcher
 from tt_models.common.ops.sampling import (
@@ -600,7 +600,7 @@ class Gemma4TT:
             part = x
             if rows > TILE:
                 part = ttnn.slice(x, [0, 0, start, 0], [1, 1, end, self.hidden])
-            (h,) = fused_norm(part, [self.g_final], self.cfg.rms_norm_eps)
+            h = rms_norm(part, self.g_final, self.cfg.rms_norm_eps)
             if part is not x:
                 part.deallocate(True)
             buffer = self.logits_buffer(end - start)
