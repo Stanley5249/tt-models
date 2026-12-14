@@ -1,0 +1,4 @@
+# Pi writes its auth, model store and sessions here.
+*
+!.gitignore
+!models.json

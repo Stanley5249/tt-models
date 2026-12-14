@@ -30,7 +30,9 @@ For a single 256K request, store values in BFP4 and keys in BFP8. The recipe ins
 
 ## Run a coding agent
 
-For Pi, match `contextWindow` to the server's `--max-model-len` and set `maxTokens` to 32768. The server parses reasoning and automatic tool calls. See [limits](#limits) for streamed requests that require a tool call.
+Run `just pi-agent qwen4` as described in [Run a coding agent](../README.md#run-a-coding-agent). The [Pi provider](../scripts/serve/pi/models.json) sets `contextWindow` to the recipe's default `--max-model-len` of 163840 for four sequences, so change it when you choose [another context length](#choose-a-context-length-and-draft-count). The server parses reasoning and automatic tool calls. See [limits](#limits) for streamed requests that require a tool call.
+
+Pi sends its thinking level as the chat template's `reasoning_effort`. The [model card](https://huggingface.co/Qwen/Qwen4-35B-A3B) accepts `off`, `low`, `high` and `xhigh`, so the provider hides Pi's `minimal`, `medium` and `max`. With thinking off, the provider uses the card's non-thinking temperature 0.7 and top-p 0.8. It leaves out the card's presence penalty of 1.5 because penalties need full logits, as described below.
 
 With [multi-token prediction (MTP)](#mtp), the model samples greedy and top-k requests up to k = 64. The checkpoint defaults to temperature 1, top-k 20 and top-p 0.95. Logprobs, penalties, structured output and larger top-k values require separate steps that send full logits to [vLLM's sampler](experiments/2026-12-09-qwen4-serving-round-3.md). With zero drafts, the backend samples every token from the model's logits.
 

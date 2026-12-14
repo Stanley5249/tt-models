@@ -53,6 +53,10 @@ serve-qwen4 drafts="3" seqs="4" checkpoint="Qwen/Qwen4-35B-A3B" revision="e45bb9
         {{ if drafts == "0" { "" } else { "--speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":" + drafts + "}'" } }} \
         {{ args }}
 
+# Start the Pi coding agent on a served model, configured by scripts/serve/pi.
+pi-agent model="qwen4":
+    pi --agent-dir scripts/serve/pi --model "tt-vllm/{{ model }}"
+
 # Format every source file.
 [parallel]
 fmt: _oxfmt (_ruff "format") _just-fmt

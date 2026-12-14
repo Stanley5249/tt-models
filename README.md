@@ -46,6 +46,29 @@ curl -fsS http://127.0.0.1:8000/v1/models
 
 Look for `gemma4` or `qwen4`. Use that name in requests to `/v1/chat/completions`. To change the server address, set `HOST` or `PORT` in `.env` as shown in [.env.example](.env.example).
 
+## Run a coding agent
+
+[Pi](https://pi.dev) is the coding agent the checks use. Install Pi, start a server, then start Pi on the same model.
+
+```sh
+just pi-agent qwen4
+```
+
+The recipe uses [scripts/serve/pi](scripts/serve/pi/models.json) as Pi's configuration directory, which holds the `tt-vllm` provider and ignores the state Pi writes there. For other Pi options, such as a one-shot prompt, call Pi with the same directory.
+
+```sh
+pi --agent-dir scripts/serve/pi --model tt-vllm/gemma4 -p "Summarize README.md"
+```
+
+To use your own Pi setup, copy the `tt-vllm` provider into `~/.pi/agent/models.json`. Keep its `compat` settings, because Pi's defaults would drop thinking control:
+
+- `thinkingFormat: "chat-template"` with `chatTemplateKwargs` sends the thinking level as the chat template argument each model reads.
+- `supportsDeveloperRole: false` sends the system prompt with the system role.
+- `supportsReasoningEffort: false` stops Pi from sending a top-level `reasoning_effort`.
+- `thinkingLevelMap` hides levels the model lacks.
+
+The provider assumes the default address `127.0.0.1:8000` and each recipe's default context length. Change `baseUrl` or `contextWindow` when you change those. See [Qwen4's agent settings](docs/qwen4.md#run-a-coding-agent) for its thinking levels and sampling.
+
 ## Development
 
 Run the host checks without a card.
