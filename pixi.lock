@@ -50,7 +50,7 @@ environments:
       - pypi: ./
       - pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl
       - pypi: direct+https://github.com/Stanley5249/vllm-tenstorrent/releases/download/vllm-build-d865a269/vllm-0.35.0rc1.dev271%2Bgd865a269a.empty-cp312-cp312-linux_x86_64.whl
-      - pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=dd348dd68f1456cbf80fbdf56a9142d559073f47#dd348dd68f1456cbf80fbdf56a9142d559073f47
+      - pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=d922846d52e73021709a6473bc841810df94286e#d922846d52e73021709a6473bc841810df94286e
       - pypi: https://download-r2.pytorch.org/whl/cpu/torch-2.14.1%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://download-r2.pytorch.org/whl/cpu/torchvision-0.29.2%2Bcpu-py3-none-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/04/4b/29cac41a4d98d144bf5f6d33995617b185d14b22401f75ca86f384e87ff1/h11-0.16.0-py3-none-any.whl
@@ -816,7 +816,7 @@ packages:
   - opentelemetry-semantic-conventions-ai>=0.4.1 ; extra == 'otel'
   - vllm-gguf-plugin>=0.0.2 ; extra == 'extra-quant'
   requires_python: '>=3.11,<3.15'
-- pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=dd348dd68f1456cbf80fbdf56a9142d559073f47#dd348dd68f1456cbf80fbdf56a9142d559073f47
+- pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=d922846d52e73021709a6473bc841810df94286e#d922846d52e73021709a6473bc841810df94286e
   name: vllm-tenstorrent
   version: 0.1.0
   requires_dist:
