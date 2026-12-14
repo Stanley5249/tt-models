@@ -239,7 +239,7 @@ class FeedForward:
         )
         normed.deallocate(True)
         # `routed_experts` needs most of L1
-        out = route(logits, self.per_expert_scale, self.top_k, True, DRAM)
+        out = route(logits, self.per_expert_scale, self.top_k)
         logits.deallocate(True)
         return out
 

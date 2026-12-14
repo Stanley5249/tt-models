@@ -47,40 +47,33 @@ def route(
     logits: ttnn.Tensor,
     scale: ttnn.Tensor,
     top_k: int,
-    compact: bool = False,
-    memory_config: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
     ranked: int | None = None,
     gate: bool = False,
 ):
-    """logits [1, 1, T, E] fp32 TILE, scale [1, 1, 1, E] bf16 ROW_MAJOR -> [1, 1, T, E] bf16 ROW_MAJOR.
-
-    compact: instead one page per 32 tokens, holding for every token the k expert ids in ascending
-    order (uint16) and their bf16 weights. ranked, gate: see `DecodeRouter`; with `gate`, a compact
-    route lists the shared expert last, so it has k + 1 entries per token.
+    """logits [1, 1, T, E] fp32 TILE, scale [1, 1, 1, E] bf16 ROW_MAJOR -> the compact routing
+    in DRAM: one bf16 ROW_MAJOR page per 32 tokens, holding for every token the k expert ids in
+    ascending order (uint16) and their bf16 weights. ranked, gate: see `DecodeRouter`; with
+    `gate`, the route lists the shared expert last, so it has k + 1 entries per token.
     """
     device = logits.device()
     experts, tokens = scale.shape[3], logits.shape[2]
     out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(
-            [1, 1, tokens // TILE, TILE * 2 * (top_k + gate)]
-            if compact
-            else [1, 1, tokens, experts]
-        ),
+        ttnn.Shape([1, 1, tokens // TILE, TILE * 2 * (top_k + gate)]),
         ttnn.bfloat16,
         ttnn.ROW_MAJOR_LAYOUT,
         device,
-        memory_config,
+        ttnn.DRAM_MEMORY_CONFIG,
     )
     all_cores = grid_cores(device)
-    # a compact route is written 8 tokens of a page at a time, so a RISC-V takes whole units of 8;
+    # the route is written 8 tokens of a page at a time, so a RISC-V takes whole units of 8;
     # both data-movement RISC-Vs of a core rank tokens, each with buffers of its own
-    unit = 8 if compact else 1
+    unit = 8
     units = tokens // unit
     n = min(-(-units // 2), len(all_cores))
     cores = all_cores[:n]
     where = core_set(cores)
     cols = experts // TILE
-    out_bytes = TILE * 4 * (top_k + gate) if compact else 2 * experts
+    out_bytes = TILE * 4 * (top_k + gate)
     cbs: list[ttnn.CBDescriptor] = []
     for i in range(2):
         cbs += [
@@ -92,7 +85,7 @@ def route(
         for i in range(2 * n)
     ]
     defines = (
-        ([("COMPACT", "1")] if compact else [])
+        [("COMPACT", "1")]
         + ([] if ranked is None else [("RANKED", str(ranked))])
         + ([("GATE", "1")] if gate else [])
     )
@@ -122,7 +115,7 @@ class DecodeRouter:
     """Routing of a decode step on cores that the program `FeedForwardOp` leaves idle.
 
     x: the router input as `row_tiles`, weight: `router_shards`, cur_pos: int32 [T]
-    positions; rows with a negative one route nowhere. `out` is the dense routing of `route`.
+    positions; rows with a negative one route nowhere. `out` is the dense routing [1, 1, T, E].
     ranked: only the first `ranked` experts compete; with `gate`, column `ranked` of the routing is
     the sigmoid of its logit, the weight of an always-selected shared expert. cores: per chip, the
     cores to run on instead of the idle ones. after: the router runs inside a program whose other

@@ -225,15 +225,7 @@ class Moe:
         router = ops.plain_router(self.router_weight)
         logits = ttnn.linear(x, router, compute_kernel_config=HIFI3, dtype=ttnn.float32)
         router.deallocate(True)
-        routes = route(
-            logits,
-            ops.scale,
-            ops.top_k,
-            compact=True,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            ranked=ops.routed,
-            gate=True,
-        )
+        routes = route(logits, ops.scale, ops.top_k, ranked=ops.routed, gate=True)
         logits.deallocate(True)
         out = routed_experts(
             ops.experts,
