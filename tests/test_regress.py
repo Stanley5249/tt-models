@@ -311,19 +311,20 @@ def test_an_interrupted_suite_stops_its_step(
     assert (tmp_path / "client.txt").read_text() == "first\nsecond\n"
 
 
-def test_signals_wait_for_the_server_to_stop():
-    """Ctrl-C or SIGTERM while the server stops waits for the stop, then interrupts once."""
-    stopped: list[bool] = []
+def test_signals_wait_for_the_server_to_stop(monkeypatch: pytest.MonkeyPatch):
+    server = object.__new__(suite.Server)
+    proc = Mock()
+    server.proc = proc
 
-    def stop() -> None:
-        with suite._deferred_signals():
-            signal.raise_signal(signal.SIGTERM)
-            signal.raise_signal(signal.SIGINT)
-            stopped.append(True)
+    def interrupt() -> list[int]:
+        signal.raise_signal(signal.SIGINT)
+        signal.raise_signal(signal.SIGTERM)
+        return []
 
-    with pytest.raises(KeyboardInterrupt, match="SIGTERM"):
-        stop()
-    assert stopped
+    monkeypatch.setattr(server, "pids", interrupt)
+    with pytest.raises(KeyboardInterrupt, match="SIGINT"):
+        server.stop()
+    proc.wait.assert_called_once()
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
 
 
@@ -333,7 +334,7 @@ def test_stop_tolerates_processes_that_already_exited(monkeypatch: pytest.Monkey
     server = object.__new__(suite.Server)
     server.proc = gone
     monkeypatch.setattr(server, "pids", Mock(return_value=[gone.pid]))
-    server._stop(timeout=0)
+    server.stop(timeout=0)
 
 
 def test_interrupt_during_launch_stops_the_server(

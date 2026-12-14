@@ -70,6 +70,8 @@ KL_TOLERANCE = 0.02  # relative; the device is deterministic, so any change show
 TOP1_TOLERANCE = 0.01
 DECODE_TOLERANCE = 0.03  # Gemma's mean step time, from 100 steps after warm-up
 HEARTBEAT = 60.0  # seconds between progress lines of a running step
+START_TIMEOUT = 1200
+STEP_TIMEOUT = 1800
 POLL = 5.0  # seconds between checks of a running step
 # An engine step, prefill chunks included, takes at most a few seconds; warm-up is not a step.
 STALL_AFTER = 300.0
@@ -116,6 +118,24 @@ class Results(TypedDict, total=False):
 RESULTS = TypeAdapter(Results)
 
 
+@contextlib.contextmanager
+def _deferred_signals() -> Generator[None]:
+    """Delay interrupts until the server has a cleanup owner or has stopped."""
+    got: list[int] = []
+
+    def defer(signum: int, _frame: object) -> None:
+        got.append(signum)
+
+    previous = {s: signal.signal(s, defer) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+    if got:
+        raise KeyboardInterrupt(signal.Signals(got[0]).name)
+
+
 class Server:
     """`just serve-<model>` in its own session; stopping it frees the device and the port."""
 
@@ -134,11 +154,11 @@ class Server:
                 start_new_session=True,
             )
 
-    def wait(self, timeout: float = 1200) -> float:
+    def wait(self) -> float:
         t0 = time.perf_counter()
         beat = t0 + HEARTBEAT
-        while time.perf_counter() - t0 < timeout:
-            if self.proc.poll() is not None:
+        while time.perf_counter() - t0 < START_TIMEOUT:
+            if not self.alive():
                 raise RuntimeError("the server exited:\n" + "\n".join(self.tail(20)))
             try:
                 httpx.get(f"{self.url}/health", timeout=2).raise_for_status()
@@ -150,7 +170,7 @@ class Server:
                 beat += HEARTBEAT
                 last = (self.tail(1) or [""])[0][:160]
                 print(f"serve: {beat - t0 - HEARTBEAT:.0f} s, log: {last}", flush=True)
-        raise TimeoutError(f"the server was not ready after {timeout:.0f} s")
+        raise TimeoutError(f"the server was not ready after {START_TIMEOUT} s")
 
     def tail(self, n: int) -> list[str]:
         return self.log.read_text(errors="replace").splitlines()[-n:]
@@ -163,13 +183,18 @@ class Server:
         (vllm-tenstorrent's `install_stack_dumps`); SIGUSR1 would kill one that does not."""
         if "to print its stacks" not in self.log.read_text(errors="replace"):
             return
+        for pid in self.matching(b"EngineCore"):
+            if _signal(pid, signal.SIGUSR1):
+                time.sleep(2)
+
+    def matching(self, command: bytes) -> Generator[int]:
         for pid in self.pids():
             try:
                 cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
             except OSError:
                 continue
-            if b"EngineCore" in cmd and _signal(pid, signal.SIGUSR1):
-                time.sleep(2)
+            if command in cmd.replace(b"\0", b" "):
+                yield pid
 
     def pids(self) -> list[int]:
         out = subprocess.run(  # noqa: S603
@@ -180,23 +205,15 @@ class Server:
         ).stdout
         return [int(p) for p in out.split()]
 
+    @_deferred_signals()
     def stop(self, timeout: float = 180) -> None:
         """Stop the server; longer than vLLM's 120 s cleanup window, so that vLLM, not this,
         decides when EngineCore gets killed. Ctrl-C and SIGTERM wait until it returns."""
-        with _deferred_signals():
-            self._stop(timeout)
-
-    def _stop(self, timeout: float) -> None:
         # SIGTERM to the vllm serve process shuts the engine down in order; the Rust frontend and
         # the just wrapper follow. Signalling them first can leave the engine holding the device.
         sent = False
-        for pid in self.pids():
-            try:
-                cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
-            except OSError:
-                continue
-            if b"bin/vllm serve" in cmd:
-                sent |= _signal(pid, signal.SIGTERM)
+        for pid in self.matching(b"bin/vllm serve"):
+            sent |= _signal(pid, signal.SIGTERM)
         if not sent:
             # vllm serve has not started or has already exited. An orphaned EngineCore closes
             # its mesh on SIGTERM too.
@@ -204,9 +221,7 @@ class Server:
                 _signal(pid, signal.SIGTERM)
         t0 = time.perf_counter()
         # Reaping `just` matters: as a zombie it would stay in the session's process list.
-        while (
-            self.proc.poll() is None or self.pids()
-        ) and time.perf_counter() - t0 < timeout:
+        while (self.alive() or self.pids()) and time.perf_counter() - t0 < timeout:
             time.sleep(0.5)
         for pid in self.pids():
             _signal(pid, signal.SIGKILL)
@@ -224,24 +239,6 @@ def _signal(pid: int, sig: signal.Signals) -> bool:
 
 def _interrupt(signum: int, _frame: object) -> None:
     raise KeyboardInterrupt(signal.Signals(signum).name)
-
-
-@contextlib.contextmanager
-def _deferred_signals() -> Generator[None]:
-    """Delay interrupts until the server has a cleanup owner or has stopped."""
-    got: list[int] = []
-
-    def defer(signum: int, _frame: object) -> None:
-        got.append(signum)
-
-    previous = {s: signal.signal(s, defer) for s in (signal.SIGINT, signal.SIGTERM)}
-    try:
-        yield
-    finally:
-        for s, handler in previous.items():
-            signal.signal(s, handler)
-    if got:
-        raise KeyboardInterrupt(signal.Signals(got[0]).name)
 
 
 @contextlib.contextmanager
@@ -329,7 +326,7 @@ class Suite:
         self.server: Server | None = None
         self.progress: Progress | None = None
 
-    def run(self, name: str, *argv: str, timeout: float = 1800) -> str:
+    def run(self, name: str, *argv: str) -> str:
         """Run Python with `argv`, one of our scripts or pytest. Its output goes to <name>.txt
         as it arrives, and its standard output to the console too; returns the standard
         output."""
@@ -356,7 +353,7 @@ class Suite:
             for p in pumps:
                 p.start()
             try:
-                reason = self.watch(name, proc, t0, timeout)
+                reason = self.watch(name, proc, t0)
             except BaseException:
                 # On Ctrl-C, end the step's requests now. Otherwise the server drains them
                 # for --shutdown-timeout and then kills the engine before it closes the mesh.
@@ -380,9 +377,7 @@ class Suite:
             self.failed.append(name)
         return "".join(stdout)
 
-    def watch(
-        self, name: str, proc: subprocess.Popen[str], t0: float, timeout: float
-    ) -> str | None:
+    def watch(self, name: str, proc: subprocess.Popen[str], t0: float) -> str | None:
         """Wait for a step, with a heartbeat; stop it and return why if it times out, the
         engine stalls or the server exits."""
         beat = t0 + HEARTBEAT
@@ -398,8 +393,8 @@ class Suite:
                 return None
             now = time.perf_counter()
             reason = None
-            if now - t0 > timeout:
-                reason = f"no exit after {timeout:.0f} s"
+            if now - t0 > STEP_TIMEOUT:
+                reason = f"no exit after {STEP_TIMEOUT} s"
             elif self.server and not self.server.alive():
                 reason = "the server exited"
             elif self.progress:
