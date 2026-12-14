@@ -1,9 +1,10 @@
-"""What the serve scripts and the suite read from a vLLM server: streamed completion chunks and
-the counters in /metrics.
+"""What the serve scripts and the suite read from a vLLM server: completions, streamed or
+whole, and the counters in /metrics.
 
 Only the fields the scripts use are declared; pydantic ignores the rest.
 """
 
+import json
 from collections import defaultdict
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
@@ -21,6 +22,19 @@ class ToolCall(BaseModel):
     index: int = 0
     function: Function | None = None
 
+    @property
+    def name(self) -> str:
+        return (self.function and self.function.name) or ""
+
+    @property
+    def has_object_arguments(self) -> bool:
+        """Whether the arguments are a JSON object, as a tool expects."""
+        try:
+            arguments = json.loads((self.function and self.function.arguments) or "")
+        except json.JSONDecodeError:
+            return False
+        return isinstance(arguments, dict)
+
 
 class Delta(BaseModel):
     content: str | None = None
@@ -29,15 +43,58 @@ class Delta(BaseModel):
     tool_calls: list[ToolCall] | None = None
 
 
+class Message(BaseModel):
+    content: str | None = None
+    tool_calls: list[ToolCall] = []
+
+
+class Logprobs(BaseModel):
+    top_logprobs: list[dict[str, float]] = []
+
+
 class Choice(BaseModel):
     text: str | None = None  # /v1/completions
-    delta: Delta | None = None  # /v1/chat/completions
+    delta: Delta | None = None  # /v1/chat/completions, streamed
+    message: Message | None = None  # /v1/chat/completions, whole
     token_ids: list[int] | None = None
+    logprobs: Logprobs | None = None
+    finish_reason: str | None = None
 
 
 class Chunk(BaseModel):
     choices: list[Choice] = []
     usage: dict[str, Any] | None = None
+
+
+class Usage(BaseModel):
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+
+class Completion(BaseModel):
+    """A response without streaming."""
+
+    choices: list[Choice]
+    usage: Usage = Usage()
+
+    @property
+    def message(self) -> Message:
+        """The first choice's chat message."""
+        return self.choices[0].message or Message()
+
+    @property
+    def token_ids(self) -> list[int]:
+        """The first choice's token ids, which the request must ask for."""
+        ids = self.choices[0].token_ids
+        if ids is None:
+            raise ValueError("the response has no token ids")
+        return ids
+
+
+class Tokens(BaseModel):
+    """A /tokenize response."""
+
+    tokens: list[int]
 
 
 def chunks(response: httpx.Response) -> Iterator[Chunk]:

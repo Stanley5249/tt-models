@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx
+from api import Completion
 
 if TYPE_CHECKING:
     from serve.schemas import Passed, Quality, RetrievalRun, Seed
@@ -226,8 +227,8 @@ async def chat(client, url, messages, max_tokens, thinking, sampling=None, tools
     t0 = time.perf_counter()
     r = await client.post(url + "/v1/chat/completions", json=body)
     r.raise_for_status()
-    d = r.json()
-    return d["choices"][0]["message"], d["usage"], time.perf_counter() - t0
+    d = Completion.model_validate_json(r.content)
+    return d.message, d.usage, time.perf_counter() - t0
 
 
 def code_of(text: str) -> str:
@@ -269,7 +270,7 @@ async def coding(ask) -> "Passed":
             f"complete function and any imports.\n\n{sig}\n"
         )
         msg, _, _ = await ask([{"role": "user", "content": prompt}], 2048, False)
-        return run_tests(code_of(msg.get("content") or ""), tests)
+        return run_tests(code_of(msg.content or ""), tests)
 
     got = await asyncio.gather(*(one_code(s, t) for s, t in CODING))
     return {"passed": sum(got), "of": len(got)}
@@ -283,17 +284,10 @@ async def tools(ask) -> "Passed":
             False,
             tools=[WEATHER, CLOCK],
         )
-        calls = msg.get("tool_calls") or []
-        names = {c["function"]["name"] for c in calls}
-        try:
-            args_ok = all(
-                isinstance(json.loads(c["function"]["arguments"]), dict) for c in calls
-            )
-        except json.JSONDecodeError:
-            args_ok = False
+        names = {c.name for c in msg.tool_calls}
         if not want:
-            return not calls and bool(msg.get("content"))
-        return names == want and args_ok
+            return not names and bool(msg.content)
+        return names == want and all(c.has_object_arguments for c in msg.tool_calls)
 
     got = await asyncio.gather(*(one_tool(p, w) for p, w in TOOLS))
     return {"passed": sum(got), "of": len(got)}
@@ -396,7 +390,7 @@ async def retrieval(client, url, tok, length: int, seed: int) -> "RetrievalRun":
     for i, (q, want, depth) in enumerate(questions):
         messages.append({"role": "user", "content": (head if i == 0 else "") + q})
         msg, usage, dt = await chat(client, url, messages, 24, False)
-        reply = (msg.get("content") or "").strip()
+        reply = (msg.content or "").strip()
         messages.append({"role": "assistant", "content": reply})
         rows.append(
             {
@@ -407,7 +401,7 @@ async def retrieval(client, url, tok, length: int, seed: int) -> "RetrievalRun":
             }
         )
         if i == 0:
-            prompt_tokens = usage["prompt_tokens"]
+            prompt_tokens = usage.prompt_tokens
     return {
         "length": length,
         "seed": seed,
@@ -486,9 +480,9 @@ async def main():
                 msg, usage, _ = await ask(
                     [{"role": "user", "content": prompt}], 8192, True, sampling
                 )
-                got = last_number(msg.get("content") or "")
+                got = last_number(msg.content or "")
                 ok = got is not None and abs(got - int(p["answer"])) < 1e-6
-                return seed, ok, usage["completion_tokens"]
+                return seed, ok, usage.completion_tokens
 
             got = await asyncio.gather(
                 *(one(p, seed) for seed in args.seeds for p in problems)
