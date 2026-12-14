@@ -31,7 +31,6 @@ def haystack(tokens: int) -> str:
 
 async def stream(
     client: httpx.AsyncClient,
-    url: str,
     prompt: str,
     n: int,
     marks: list[float],
@@ -46,7 +45,7 @@ async def stream(
         "stream": True,
         "ignore_eos": True,
     }
-    async with client.stream("POST", url + "/v1/completions", json=body) as r:
+    async with client.stream("POST", "/v1/completions", json=body) as r:
         async for chunk in achunks(r):
             if chunk.choices and chunk.choices[0].text:
                 marks.append(time.perf_counter())
@@ -60,14 +59,13 @@ async def main():
     ap.add_argument("--long", type=int, default=32768, help="prompt tokens, roughly")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
-    async with httpx.AsyncClient(timeout=3600) as client:
+    async with httpx.AsyncClient(base_url=args.url, timeout=3600) as client:
         short: list[float] = []
         long: list[float] = []
         decoding = asyncio.Event()
         task = asyncio.create_task(
             stream(
                 client,
-                args.url,
                 "Write a long, detailed story about a lighthouse keeper.",
                 1500,
                 short,
@@ -86,18 +84,17 @@ async def main():
             raise TimeoutError("the short stream decoded nothing within 600 s")
         await asyncio.sleep(3)
         t0 = time.perf_counter()
-        await stream(client, args.url, haystack(args.long), 64, long)
+        await stream(client, haystack(args.long), 64, long)
         await task
     ttft = long[0] - t0
     gaps = [b - a for a, b in itertools.pairwise(short) if t0 < b <= long[0]]
     before = [b - a for a, b in itertools.pairwise(short) if b < t0]
-    during = [m for m in short if t0 < m <= long[0]]
     result: Coexist = {
         "long_tokens": args.long,
         "long_ttft_s": round(ttft, 2),
         "long_steps_s": round((len(long) - 1) / (long[-1] - long[0]), 1),
         "short_steps_s_before": round(len(before) / sum(before), 1),
-        "short_steps_s_during": round(len(during) / ttft, 2),
+        "short_steps_s_during": round(len(gaps) / ttft, 2),
         "short_max_gap_s": round(max(gaps), 2) if gaps else None,
     }
     print(json.dumps(result))

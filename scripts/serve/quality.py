@@ -34,19 +34,14 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING
 
 import httpx
 from api import Completion
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
-    from api import Message, Usage
     from serve.schemas import Passed, Quality, RetrievalRun, Seed
     from tokenizers import Tokenizer
-
-    type Ask = Callable[..., Awaitable[tuple[Message, Usage, float]]]
 
 
 TEXTS = {
@@ -223,33 +218,29 @@ TOOLS = [  # (prompt, the set of tools it must call; empty: a text answer)
 ]
 
 
-class Answer(TypedDict):
-    depth: float
-    chain: bool
-    ok: bool
-    seconds: float
-
-
 async def chat(
     client: httpx.AsyncClient,
-    url: str,
-    messages: list[dict[str, str]],
+    messages: str | list[dict[str, str]],
     max_tokens: int,
-    thinking: bool,
-    sampling: dict[str, float] | None = None,
-    tools: list[dict[str, object]] | None = None,
+    *,
+    seed: int | None = None,
+    tools: bool = False,
 ):
-    body = {
+    if isinstance(messages, str):
+        messages = [{"role": "user", "content": messages}]
+    body: dict[str, object] = {
         "model": MODEL,
         "messages": messages,
         "max_tokens": max_tokens,
-        "chat_template_kwargs": {"enable_thinking": thinking},
+        "chat_template_kwargs": {"enable_thinking": seed is not None},
+        "temperature": 0,
     }
-    body |= sampling or {"temperature": 0}
+    if seed is not None:
+        body.update(temperature=1.0, top_k=20, top_p=0.95, seed=seed)
     if tools:
-        body |= {"tools": tools, "tool_choice": "auto"}
+        body.update(tools=[WEATHER, CLOCK], tool_choice="auto")
     t0 = time.perf_counter()
-    r = await client.post(url + "/v1/chat/completions", json=body)
+    r = await client.post("/v1/chat/completions", json=body)
     r.raise_for_status()
     d = Completion.model_validate_json(r.content)
     return d.message, d.usage, time.perf_counter() - t0
@@ -257,7 +248,7 @@ async def chat(
 
 def code_of(text: str) -> str:
     blocks = re.findall(r"```(?:python)?\n(.*?)```", text, re.DOTALL)
-    return max(blocks, key=len) if blocks else text
+    return max(blocks, key=len, default=text)
 
 
 def run_tests(code: str, tests: list[str]) -> bool:
@@ -287,27 +278,22 @@ def last_number(text: str) -> float | None:
         return None
 
 
-async def coding(ask: Ask) -> Passed:
+async def coding(client: httpx.AsyncClient) -> Passed:
     async def one_code(sig: str, tests: list[str]):
         prompt = (
             "Implement this Python function. Reply with one ```python block holding the "
             f"complete function and any imports.\n\n{sig}\n"
         )
-        msg, _, _ = await ask([{"role": "user", "content": prompt}], 2048, False)
+        msg, _, _ = await chat(client, prompt, 2048)
         return run_tests(code_of(msg.content or ""), tests)
 
     got = await asyncio.gather(*(one_code(s, t) for s, t in CODING))
     return {"passed": sum(got), "of": len(got)}
 
 
-async def tools(ask: Ask) -> Passed:
+async def tools(client: httpx.AsyncClient) -> Passed:
     async def one_tool(prompt: str, want: set[str]):
-        msg, _, _ = await ask(
-            [{"role": "user", "content": prompt}],
-            1024,
-            False,
-            tools=[WEATHER, CLOCK],
-        )
+        msg, _, _ = await chat(client, prompt, 1024, tools=True)
         names = {c.name for c in msg.tool_calls}
         if not want:
             return not names and bool(msg.content)
@@ -396,11 +382,9 @@ def retrieval_case(text: str, tok: Tokenizer, length: int, seed: int):
                 depths[0],
             )
         )
-    order = sorted(range(len(inserts)), key=lambda k: inserts[k][0])
     doc: list[str] = []
     at = 0
-    for k in order:
-        depth, sentence = inserts[k]
+    for depth, sentence in sorted(inserts, key=lambda entry: entry[0]):
         cut = int(depth * len(body))
         doc += body[at:cut]
         doc.append(sentence)
@@ -411,37 +395,38 @@ def retrieval_case(text: str, tok: Tokenizer, length: int, seed: int):
 
 
 async def retrieval(
-    client: httpx.AsyncClient, url: str, tok: Tokenizer, length: int, seed: int
+    client: httpx.AsyncClient, tok: Tokenizer, length: int, seed: int
 ) -> RetrievalRun:
     doc, questions = retrieval_case(novel_text(), tok, length, seed)
     head = f"{doc}\n\nAnswer my questions about the text above. Reply with the number only.\n\n"
     messages: list[dict[str, str]] = []
-    rows: list[Answer] = []
+    times: list[float] = []
+    missed: list[float] = []
+    facts = chains = 0
     prompt_tokens = 0
     for i, (q, want, depth) in enumerate(questions):
         messages.append({"role": "user", "content": (head if i == 0 else "") + q})
-        msg, usage, dt = await chat(client, url, messages, 24, False)
+        msg, usage, dt = await chat(client, messages, 24)
         reply = (msg.content or "").strip()
         messages.append({"role": "assistant", "content": reply})
-        rows.append(
-            {
-                "depth": round(depth, 3),
-                "chain": "Let" in q,
-                "ok": want in re.findall(r"\d+", reply),
-                "seconds": round(dt, 2),
-            }
-        )
+        times.append(round(dt, 2))
+        if want not in re.findall(r"\d+", reply):
+            missed.append(round(depth, 3))
+        elif "Let" in q:
+            chains += 1
+        else:
+            facts += 1
         if i == 0:
             prompt_tokens = usage.prompt_tokens
     return {
         "length": length,
         "seed": seed,
         "prompt_tokens": prompt_tokens,
-        "first_s": rows[0]["seconds"],
-        "turn_s": round(statistics.median(r["seconds"] for r in rows[1:]), 2),
-        "facts": sum(r["ok"] for r in rows if not r["chain"]),
-        "chains": sum(r["ok"] for r in rows if r["chain"]),
-        "missed_depths": [r["depth"] for r in rows if not r["ok"]],
+        "first_s": times[0],
+        "turn_s": round(statistics.median(times[1:]), 2),
+        "facts": facts,
+        "chains": chains,
+        "missed_depths": missed,
     }
 
 
@@ -456,30 +441,18 @@ async def main():
         "--only", nargs="*", default=["retrieval", "math", "coding", "tools"]
     )
     args = ap.parse_args()
-    gate = asyncio.Semaphore(4)
     result: Quality = {}
     t_all = time.perf_counter()
-    async with httpx.AsyncClient(timeout=3600) as client:
-
-        async def ask(
-            messages: list[dict[str, str]],
-            max_tokens: int,
-            thinking: bool,
-            sampling: dict[str, float] | None = None,
-            tools: list[dict[str, object]] | None = None,
-        ):
-            async with gate:
-                return await chat(
-                    client, args.url, messages, max_tokens, thinking, sampling, tools
-                )
-
+    async with httpx.AsyncClient(
+        base_url=args.url, timeout=3600, limits=httpx.Limits(max_connections=4)
+    ) as client:
         if "retrieval" in args.only:
             tok = tokenizer()
             rows = []
             t0 = time.perf_counter()
             for length in args.lengths:
                 for seed in args.seeds:
-                    rows.append(await retrieval(client, args.url, tok, length, seed))
+                    rows.append(await retrieval(client, tok, length, seed))
                     print("retrieval", json.dumps(rows[-1]), flush=True)
             result["retrieval"] = {
                 str(length): {
@@ -510,15 +483,7 @@ async def main():
                     p["problem"]
                     + "\n\nGive the final answer as a number on the last line."
                 )
-                sampling = {
-                    "temperature": 1.0,
-                    "top_k": 20,
-                    "top_p": 0.95,
-                    "seed": seed,
-                }
-                msg, usage, _ = await ask(
-                    [{"role": "user", "content": prompt}], 8192, True, sampling
-                )
+                msg, usage, _ = await chat(client, prompt, 8192, seed=seed)
                 got = last_number(msg.content or "")
                 ok = got is not None and abs(got - int(p["answer"])) < 1e-6
                 return seed, ok, usage.completion_tokens
@@ -544,11 +509,11 @@ async def main():
             }
 
         if "coding" in args.only:
-            result["coding"] = await coding(ask)
+            result["coding"] = await coding(client)
             print("coding", result["coding"], flush=True)
 
         if "tools" in args.only:
-            result["tools"] = await tools(ask)
+            result["tools"] = await tools(client)
             print("tools", result["tools"], flush=True)
 
     result["seconds"] = round(time.perf_counter() - t_all)
