@@ -30,6 +30,9 @@ from tt_models.common.ops.program import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from tt_models.common.device import WeightLoader
     from tt_models.common.ops.placement import Placement, Workers
     from tt_models.common.ops.prefetch import Fetch, Prefetcher
     from tt_models.common.ops.tail import Tail
@@ -82,8 +85,18 @@ class DramLinear:
         # K rows per read; a block that is alone on its worker still streams in pieces.
         self.chunk = next(c for c in (22, 16, 11, 8, 4, 2, 1) if self.k_t % c == 0)
 
-    def memory_config(self):
-        return self.place.shard_memory_config(self.block_tiles)
+    def upload(
+        self, loader: WeightLoader, name: str, chips: Callable[[], list[torch.Tensor]]
+    ) -> ttnn.Tensor:
+        """The weight as this program streams it, from each chip's [K, N] matrix, which
+        `chips` builds only when the weight cache misses `name`."""
+        return loader.put(
+            name,
+            lambda: linear_blocks(chips(), self.cols),
+            self.dtype,
+            shard_dim=0,
+            memory_config=self.place.shard_memory_config(self.block_tiles),
+        )
 
     def prefetch(self, weight: ttnn.Tensor, prefetcher: Prefetcher):
         """Plan the weight for a prefetched call."""

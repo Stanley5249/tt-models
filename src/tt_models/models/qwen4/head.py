@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 import torch
 import ttnn
 
-from tt_models.common.ops.dram_linear import linear_blocks
 from tt_models.common.ops.lm_head import LmHead
 from tt_models.common.ops.sampling import MAX_TOP_K, SampleHead
 
@@ -40,14 +39,8 @@ class Head:
             if lists
             else None
         )
-        self.weight = loader.put(
-            name,
-            lambda: linear_blocks(
-                list(weight.T.chunk(loader.tp, dim=-1)), self.program.cols
-            ),
-            dtype,
-            shard_dim=0,
-            memory_config=self.program.memory_config(),
+        self.weight = self.program.upload(
+            loader, name, lambda: list(weight.T.chunk(loader.tp, dim=-1))
         )
 
     def winners(self, best: ttnn.Tensor, rows: int):

@@ -33,7 +33,7 @@ import torch
 import ttnn
 
 from tt_models.common.device import HIFI2, HIFI3, TILE, WeightLoader
-from tt_models.common.ops.dram_linear import DramLinear, linear_blocks
+from tt_models.common.ops.dram_linear import DramLinear
 from tt_models.common.ops.heads import concat_heads, qkv_heads
 from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.prefetch import fetched
@@ -44,7 +44,7 @@ from tt_models.models.qwen4.ops.kv_cache import fill_kv, shift_rows, write_kv
 from tt_models.models.qwen4.ops.pages import PageGather, plain_linear
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
@@ -270,27 +270,13 @@ class Attention:
                 per_chip.append(
                     torch.cat([r.reshape(-1, H) for r in rows]).T.contiguous()
                 )
-            return linear_blocks(per_chip, ops.qkv.cols)
+            return per_chip
 
-        def wo():
-            w = get("o_proj.weight")  # [H, heads * dim]
-            step = n_q * dim
-            per_chip = [
-                w[:, c * step : (c + 1) * step].T.contiguous() for c in range(chips)
-            ]
-            return linear_blocks(per_chip, ops.wo.cols)
+        def wo():  # [H, heads * dim], split by heads
+            return list(get("o_proj.weight").T.contiguous().chunk(chips, dim=0))
 
-        def put(name: str, build: Callable[[], torch.Tensor], op: DramLinear):
-            return loader.put(
-                f"{key}.{name}",
-                build,
-                op.dtype,
-                shard_dim=0,
-                memory_config=op.memory_config(),
-            )
-
-        self.qkv = put("attn_qkvi", qkv, ops.qkv)
-        self.wo = put("attn_wo", wo, ops.wo)
+        self.qkv = ops.qkv.upload(loader, f"{key}.attn_qkvi", qkv)
+        self.wo = ops.wo.upload(loader, f"{key}.attn_wo", wo)
 
         def gamma(name: str, order: list[int] = order):
             g = 1.0 + get(name + ".weight").float()[order]

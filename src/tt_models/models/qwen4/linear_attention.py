@@ -16,7 +16,7 @@ import torch
 import ttnn
 
 from tt_models.common.device import HIFI2, HIFI3, TILE, WeightLoader
-from tt_models.common.ops.dram_linear import DramLinear, linear_blocks
+from tt_models.common.ops.dram_linear import DramLinear
 from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.prefetch import fetched
 from tt_models.models.qwen4.ops.conv import causal_conv, shift_tiles, tap_tiles
@@ -183,27 +183,13 @@ class LinearAttention:
                     ab,
                 ]
                 per_chip.append(torch.cat(rows).T.contiguous())
-            return linear_blocks(per_chip, ops.in_proj.cols)
+            return per_chip
 
-        def out_proj():
-            w = get("out_proj.weight")  # [H, value_dim]
-            step = w.shape[1] // chips
-            per_chip = [
-                w[:, c * step : (c + 1) * step].T.contiguous() for c in range(chips)
-            ]
-            return linear_blocks(per_chip, ops.out_proj.cols)
+        def out_proj():  # [H, value_dim], split by heads
+            return list(get("out_proj.weight").T.contiguous().chunk(chips, dim=0))
 
-        def put(name: str, build: Callable[[], torch.Tensor], op: DramLinear):
-            return loader.put(
-                f"{key}.{name}",
-                build,
-                op.dtype,
-                shard_dim=0,
-                memory_config=op.memory_config(),
-            )
-
-        self.in_proj = put("gdn_in_proj", in_proj, ops.in_proj)
-        self.out_proj = put("gdn_out_proj", out_proj, ops.out_proj)
+        self.in_proj = ops.in_proj.upload(loader, f"{key}.gdn_in_proj", in_proj)
+        self.out_proj = ops.out_proj.upload(loader, f"{key}.gdn_out_proj", out_proj)
         self.core = gdn.upload(
             get("conv1d.weight"),
             get("A_log"),

@@ -29,7 +29,7 @@ from tt_models.common.device import (
     matmul_config,
     norm_weight,
 )
-from tt_models.common.ops.dram_linear import DramLinear, linear_blocks
+from tt_models.common.ops.dram_linear import DramLinear
 from tt_models.common.ops.heads import concat_heads, qkv_heads
 from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.prefetch import fetched
@@ -38,8 +38,6 @@ from tt_models.common.ops.rope import apply_rope
 from tt_models.models.gemma4.checkpoint import attention_dims
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
     from tt_models.common.ops.placement import Placement
@@ -178,19 +176,12 @@ class Attention:
         )
 
         # decode copies of the projections, laid out for streaming
-        def stream(name: str, op: DramLinear, build: Callable[[], list[torch.Tensor]]):
-            return loader.put(
-                f"L{layer_idx}.{name}_c{op.cols}",
-                lambda: linear_blocks(build(), op.cols),
-                dtype,
-                shard_dim=0,
-                memory_config=op.memory_config(),
-            )
-
-        self.qkv_stream = stream("qkv_stream", ops.qkv, qkv_chips)
-        self.wo_stream = stream(
-            "wo_stream",
-            ops.wo,
+        self.qkv_stream = ops.qkv.upload(
+            loader, f"L{layer_idx}.qkv_stream_c{ops.qkv.cols}", qkv_chips
+        )
+        self.wo_stream = ops.wo.upload(
+            loader,
+            f"L{layer_idx}.wo_stream_c{ops.wo.cols}",
             lambda: list(ckpt.get(p + "o_proj.weight").T.contiguous().chunk(tp, dim=0)),
         )
         self.gamma_q, self.gamma_k = (

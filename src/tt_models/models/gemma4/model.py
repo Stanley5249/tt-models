@@ -27,7 +27,6 @@ from tt_models.common.device import (
     WeightLoader,
     norm_weight,
 )
-from tt_models.common.ops.dram_linear import linear_blocks
 from tt_models.common.ops.exchange import MAX_TOKENS
 from tt_models.common.ops.lm_head import LmHead, finish_step
 from tt_models.common.ops.norm import fused_norm, gamma_tile_row
@@ -265,15 +264,10 @@ class Gemma4TT:
         self.lm_head = LmHead(
             place, self.hidden, self.vocab // self.tp, precision.lm_head
         )
-        self.lm_head_stream = loader.put(
+        self.lm_head_stream = self.lm_head.upload(
+            loader,
             "lm_head_stream",
-            lambda: linear_blocks(
-                list(ckpt.get("embed_tokens.weight").T.chunk(self.tp, dim=-1)),
-                self.lm_head.cols,
-            ),
-            precision.lm_head,
-            shard_dim=0,
-            memory_config=self.lm_head.memory_config(),
+            lambda: list(ckpt.get("embed_tokens.weight").T.chunk(self.tp, dim=-1)),
         )
         self.sample_head = SampleHead(
             place, self.hidden, self.vocab // self.tp, precision.lm_head
