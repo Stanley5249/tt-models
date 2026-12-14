@@ -146,9 +146,12 @@ def test_reject_stale_output_and_incomplete_baseline(
 
 
 class FakeEngine:
-    """A /metrics endpoint whose step counter advances on each scrape while `moving`."""
+    """A /metrics endpoint whose step counter advances on each scrape while `moving`. A moving
+    engine creates `done` after `GATE_SCRAPES` scrapes, which lets the client finish."""
 
-    def __init__(self, moving: bool):
+    GATE_SCRAPES = 8  # 8 polls of 0.05 s outlast a 0.2 s heartbeat
+
+    def __init__(self, moving: bool, done: Path):
         import http.server
         import threading
 
@@ -160,6 +163,8 @@ class FakeEngine:
             def do_GET(self):
                 if engine.moving:
                     engine.steps += 1
+                    if engine.steps == FakeEngine.GATE_SCRAPES:
+                        done.touch()
                 body = (
                     "# HELP vllm:num_requests_running running\n"
                     'vllm:num_requests_running{engine="0"} 1.0\n'
@@ -188,18 +193,29 @@ def test_step_stops_only_when_the_engine_stalls(
     capsys: pytest.CaptureFixture[str],
     moving: bool,
 ):
+    # The client ends only when a moving engine lets it, so the stalled case cannot finish
+    # first; the 30 s bound turns a missed stall into a failure instead of a hang.
+    done = tmp_path / "done"
     (tmp_path / "client.py").write_text(
-        "import sys, time\nprint('first', flush=True)\n"
-        "print('to stderr', file=sys.stderr, flush=True)\ntime.sleep(1.5)\nprint('done')\n"
+        "import pathlib, sys, time\nprint('first', flush=True)\n"
+        "print('to stderr', file=sys.stderr, flush=True)\n"
+        f"end = time.monotonic() + 30\n"
+        f"while not pathlib.Path({str(done)!r}).exists() and time.monotonic() < end:\n"
+        "    time.sleep(0.01)\n"
+        "print('done')\n"
     )
     monkeypatch.setattr(suite, "SCRIPTS", tmp_path)
     monkeypatch.setattr(suite, "POLL", 0.05)
     monkeypatch.setattr(suite, "HEARTBEAT", 0.2)
     monkeypatch.setattr(suite, "git", lambda *_: "")
-    engine = FakeEngine(moving)
+    engine = FakeEngine(moving, done)
     s = suite.Suite(tmp_path, "quick", tmp_path)
     s.progress = suite.Progress(engine.url, stall_after=0.5)
-    out = s.run("client", "client.py")
+    try:
+        out = s.run("client", "client.py")
+    finally:
+        engine.http.shutdown()
+        engine.http.server_close()
     step = s.results["steps"]["client"]
     console = capsys.readouterr().out
     log = (tmp_path / "client.txt").read_text()
@@ -216,7 +232,6 @@ def test_step_stops_only_when_the_engine_stalls(
         assert step["reason"].startswith("stalled: no engine step for")
         assert "done" not in log
         assert s.failed == ["client"]
-    engine.http.shutdown()
 
 
 def test_progress_ignores_an_idle_engine(monkeypatch: pytest.MonkeyPatch):
