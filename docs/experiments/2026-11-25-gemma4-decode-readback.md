@@ -1,6 +1,10 @@
-# Gemma 4 decode reassessment on Wormhole N300d
+# Gemma 4 greedy readback, RoPE tiles and small gathers
 
-**Setup.** 2026-11-25, baseline `f87908f` (code from `f979992`), CPU governor `performance`, one N300d and the locked tt-scope v0.5.0 stable stack. The installed vLLM uses one Torch thread. The model and benchmark tokenizers were loaded with `HF_HUB_OFFLINE=1`. Each serving point used one discarded warm-up and seeds 0, 1, and 2.
+We kept three changes. The [follow-up audit](2026-11-25-decode-readback-audit.md) measured them separately and found that even one sampled request forces the whole batch to read full logits.
+
+## Serving before and after
+
+2026-11-25, baseline `f87908f` (code from `f979992`), CPU governor `performance`, one N300d and the locked tt-scope v0.5.0 stable stack. The installed vLLM uses one Torch thread. The model and benchmark tokenizers were loaded with `HF_HUB_OFFLINE=1`. Each serving point used one discarded warm-up and seeds 0, 1, and 2.
 
 ```sh
 HF_HUB_OFFLINE=1 just serve-gemma4
@@ -24,6 +28,8 @@ The random dataset chooses distinct vocabulary offsets within a pass. Identical 
 
 Throughput includes prefill. At one user and 128/128, the baseline decode rate rose from 60.6 to 61.9 tokens/s from mean TPOT. At eight users, all runs completed. One reached 150.23 tokens/s versus 210.85 and 211.73 for the others. Its P90 TTFT was 8.06 s versus about 1.02 s while median ITL stayed at 31.31 ms versus 31.39 ms. During its request window, 67 kernel include files were added to the local JIT cache, including matmul, fill/pad and gather kernels. This connects the outlier with cold program compilation and the result stays in the raw mean.
 
+## Where decode spent time
+
 **LM-head output page size.** Kept logits bit-identical and compared one FP32 page per vocabulary row with 4,096, 1,024, 256, and 32 elements per page. At 16 rows, the original took 1.924 ms for blocking head replay and 3.683 ms for readback. The finer layouts did not improve the combined time. With 32 elements per page the read rose to 7.687 ms. At four rows, the best alternative (1,024 elements) saved 0.22 ms across head and readback. The layout alone was not sufficient to justify the change.
 
 **Greedy scan on the host.** On one thread, paired CPU tests with three input seeds measured Torch/NumPy at 0.150/0.033 ms for one row, 0.619/0.092 ms for four, 1.238/0.182 ms for eight, and 2.518/0.423 ms for sixteen. NumPy kept the first vocabulary index for ties, signed zero, and NaNs.
@@ -32,19 +38,29 @@ Throughput includes prefill. At one user and 128/128, the baseline decode rate r
 
 The six-layer tt-scope memory report passed with 1,559 operations and 419,681 buffer records. The 16-row gather NoC capture passed on both chips. For a replay of a 196,608-byte input per chip, the on-chip trace recorded 393,728 bytes of reads and 597,248 bytes of writes on each chip, including forwarding and staging. The NoC counts describe local traffic. The single-link timing measurements use plain trace replay.
 
-**Retained changes.**
+## Which changes we kept
 
 - `bf41a37` reduces FP32 logits on each chip for all-greedy batches with no logprobs. The host receives one candidate per worker and row, and merges in vocabulary order. The prototype took 1.149 ms for the device scan and 0.547 ms for the compact read and merge at 16 rows, versus 3.683 ms for reading full logits plus 2.518 ms for Torch argmax. The NumPy host experiment provided a lower-cost comparison. Device greedy made that host change redundant.
 - `9d2b250` shares identical RoPE tiles. The input now holds 11 FP32 tiles per row including the residual, down from 21. At 16 rows that is about 704 KiB versus 1,344 KiB per replicated input. The 30-layer raw-logit replay, mean over three distinct-token seeds, moved from 37.109 to 36.693 ms at 128 tokens and from 41.672 to 41.293 ms at 1,024. The compared FP32 logit digests matched in all 15 seed/workload pairs.
 - `e87dbd9` uses one fabric worker for small compact gathers. The 3- and 6-tile gathers dropped from 10.94 to 7.97 µs and from 12.03 to 10.28 µs. The larger payloads kept two workers.
 
-**Other probes.** Group-major LM-head weights gave the same FP32 logits. Head replay at 16 rows rose from 1.834 ms to 1.855–1.946 ms across packet sizes, and the best one-row improvement was 0.036 ms. Logit page sizing alone was also rejected. L1 SDPA output and a custom concatenation op produced matching digests in six-layer replay. The direct concatenation saved 0.50 ms at 11 rows, where the original uses a permute fallback. It saved 0.05 ms at 16 rows and was slower at one row, so the generic replacement was left out. Restricting the router's top-k reads to selected rows changed the isolated 16-row router from 68.4 to 64.8 µs, about 0.11 ms per 30-layer step if fully exposed. That result alone was too small to justify changing the routing kernel.
+## Changes we rejected
 
-**Serving and correctness.** The optimized checkout completed all serving requests and the default `serve_check.py` suite. Both rounds of the sixteen-way natural-text isolation check matched the isolated runs token for token. The sampled, prefix-hit, cancel, long-arrival and tool-call checks passed. Across the paired synthetic greedy benchmarks, 467 of 468 visible completions matched. One 16-user long-prompt result had 13 visible characters where the baseline had none, with 256 generated tokens on both runs. The device suite passed 10 tests, including same-shape argmax calls on separate buffers and reuse of the same trace for greedy and raw logits.
+Group-major LM-head weights gave the same FP32 logits. Head replay at 16 rows rose from 1.834 ms to 1.855–1.946 ms across packet sizes, and the best one-row improvement was 0.036 ms. Logit page sizing alone was also rejected.
+
+L1 SDPA output and a custom concatenation op produced matching digests in six-layer replay. The direct concatenation saved 0.50 ms at 11 rows, where the original uses a permute fallback. It saved 0.05 ms at 16 rows and was slower at one row, so the generic replacement was left out.
+
+Restricting the router's top-k reads to selected rows changed the isolated 16-row router from 68.4 to 64.8 µs, about 0.11 ms per 30-layer step if fully exposed. That result alone was too small to justify changing the routing kernel.
+
+## Serving and output checks
+
+The optimized checkout completed all serving requests and the default `serve_check.py` suite. Both rounds of the sixteen-way natural-text isolation check matched the isolated runs token for token. The sampled, prefix-hit, cancel, long-arrival and tool-call checks passed. Across the paired synthetic greedy benchmarks, 467 of 468 visible completions matched. One 16-user long-prompt result had 13 visible characters where the baseline had none, with 256 generated tokens on both runs. The device suite passed 10 tests, including same-shape argmax calls on separate buffers and reuse of the same trace for greedy and raw logits.
 
 The same-day FP32 reference comparison used `scripts/accuracy/compare.py --decode-steps 32 --offsets 0 2048 --trace --batch B --perturb SEED` for `B = 1, 16` and `SEED = 0, 1, 2`. Reported per-position metrics matched for all 192 decode positions per batch. Mean KL was 0.30017 at one row and 0.31062 at 16 rows. Top-1 agreement was 87.50% and 85.94%, respectively. The 16-row reference check used repeated input rows and scored row 0. The separate fixed-token replay and isolation checks exercised distinct inputs.
 
-**Stopping condition.** Five further rounds followed the retained changes. Each started from the validated checkout or used the same input and existing configuration as its control.
+## Why we stopped
+
+Five further rounds followed the retained changes. Each started from the validated checkout or used the same input and existing configuration as its control.
 
 | Round | Measured result | Decision |
 | :-- | :-- | :-- |
@@ -56,4 +72,4 @@ The same-day FP32 reference comparison used `scripts/accuracy/compare.py --decod
 
 Full-vocabulary sampled readback and routed-expert DRAM traffic remain the largest opportunities at high concurrency. A single-user device optimization has to improve QKV, the boundary operations, or the LM head enough to beat the measured spread. The shorter greedy readback requires no extra trace or quantization.
 
-**Data.** [Serving repetitions](2026-11-25-gemma4-decode-readback/serving.json) and [FP32 reference repetitions](2026-11-25-gemma4-decode-readback/reference.json).
+[Serving repetitions](2026-11-25-gemma4-decode-readback/serving.json) and [FP32 reference repetitions](2026-11-25-gemma4-decode-readback/reference.json).
