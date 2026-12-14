@@ -1,12 +1,7 @@
-// Router top-k: per token row, ranks the fp32 router logits, takes the softmax of the k largest
-// renormalized to sum 1 (the normalizer of the full softmax cancels), scales them by the
-// per-expert scale, and writes a dense bf16 row with zeros for the other experts, or with COMPACT the
-// k expert ids in ascending order (uint16) followed by their bf16 weights. With IN_PROGRAM the logits
-// of the single tile row come from the router matmul cores of the same program, and with CANDIDATES
-// so do the sorted lists of every column tile, which the core merges instead of ranking (see
-// router_rank.hpp). With RANKED only the
-// first RANKED logits compete, and with GATE column RANKED of the output is the sigmoid of its logit:
-// the weight of an always-selected shared expert, which COMPACT lists after the k others.
+// Prefill ranks logits from memory and writes compact lists sorted by expert id.
+// Decode (DECODE_SEM) gets one tile row from the matmul cores and writes dense weights.
+// With CANDIDATES it merges their sorted lists (router_rank.hpp). Negative positions route nowhere.
+// Only the first RANKED logits compete. GATE adds the shared expert at column RANKED last.
 #include "api/dataflow/dataflow_api.h"
 #include "exp_neg.hpp"
 #include "router_rank.hpp"
@@ -17,12 +12,10 @@ constexpr uint32_t CB_SCRATCH = get_compile_time_arg_val(1);
 constexpr uint32_t COLS = get_compile_time_arg_val(2);
 constexpr uint32_t E = get_compile_time_arg_val(3);
 constexpr uint32_t K = get_compile_time_arg_val(4);
-constexpr bool HAS_POS = get_compile_time_arg_val(5) == 1;
-constexpr uint32_t POS_PAGE = get_compile_time_arg_val(6);
-constexpr auto l_args = TensorAccessorArgs<7>();
-constexpr auto s_args = TensorAccessorArgs<l_args.next_compile_time_args_offset()>();
+// The first input is the positions for decode or the logits for prefill.
+constexpr auto input_args = TensorAccessorArgs<5>();
+constexpr auto s_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
 constexpr auto o_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
-constexpr auto p_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
 constexpr uint32_t TB = F32_TILE;
 #ifndef RANKED
 #define RANKED E
@@ -32,7 +25,7 @@ constexpr uint32_t K_OUT = K + 1;  // compact entries per token
 #else
 constexpr uint32_t K_OUT = K;
 #endif
-#ifdef COMPACT
+#ifndef DECODE_SEM
 // A core owns whole units of 8 tokens of a page of 32 and writes each unit at once: a token's
 // entries need not be a multiple of the DRAM write alignment, but 8 tokens' entries are.
 constexpr uint32_t OUT_BYTES = 32 * 4 * K_OUT;
@@ -91,7 +84,7 @@ FORCE_INLINE uint16_t shared_gate(const uint32_t* lg, uint32_t row) {
 }
 
 void kernel_main() {
-    const auto s_l = TensorAccessor(l_args, get_arg_val<uint32_t>(0), TB);
+    const uint32_t input = get_arg_val<uint32_t>(0);
     const auto s_s = TensorAccessor(s_args, get_arg_val<uint32_t>(1), 2 * E);
     const auto s_o = TensorAccessor(o_args, get_arg_val<uint32_t>(2), OUT_BYTES);
     const uint32_t first = get_arg_val<uint32_t>(3);
@@ -101,29 +94,28 @@ void kernel_main() {
     const uint32_t scale_addr = get_write_ptr(CB_SCRATCH);
     const uint32_t out_addr = scale_addr + 2 * E;
     noc_async_read(s_s.get_noc_addr(0), scale_addr, 2 * E);
+#ifdef DECODE_SEM
     const uint32_t pos_addr = out_addr + OUT_BYTES;
-    if constexpr (HAS_POS) {
-        const auto s_p = TensorAccessor(p_args, get_arg_val<uint32_t>(5), POS_PAGE);
-        noc_async_read(s_p.get_noc_addr(0), pos_addr, POS_PAGE);
-    }
-    noc_async_read_barrier();
+    const auto s_p = TensorAccessor(input_args, input, 4 * TILE_H);
+    noc_async_read(s_p.get_noc_addr(0), pos_addr, 4 * TILE_H);
     volatile tt_l1_ptr int32_t* pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(pos_addr);
-    volatile tt_l1_ptr uint16_t* scale = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scale_addr);
     volatile tt_l1_ptr uint32_t* out32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_addr);
+#else
+    const auto s_l = TensorAccessor(input_args, input, TB);
+#endif
+    noc_async_read_barrier();
+    volatile tt_l1_ptr uint16_t* scale = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scale_addr);
     volatile tt_l1_ptr uint16_t* out = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(out_addr);
     // plain loads: the logits arrive before the semaphore or the read barrier, and a compiler barrier
     // keeps the loads after those
     const uint32_t* lg = reinterpret_cast<const uint32_t*>(logits);
 
-#ifndef COMPACT
+#ifdef DECODE_SEM
     // a dense row is zero but for the entries of its token, which the loop clears again
     for (uint32_t j = 0; j < E / 2; ++j) {
         out32[j] = 0;
     }
-#endif
-#ifdef IN_PROGRAM
-    uint32_t loaded = 0;
-    volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(IN_PROGRAM));
+    volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(DECODE_SEM));
 #ifdef CANDIDATES
     noc_semaphore_wait(arrived, 2 * COLS);  // the writer and the reader of every matmul core
 #else
@@ -135,7 +127,8 @@ void kernel_main() {
     uint32_t loaded = 0xFFFFFFFFu;
 #endif
     for (uint32_t t = first; t < first + count; ++t) {
-        if (HAS_POS && pos[t] < 0) {
+#ifdef DECODE_SEM
+        if (pos[t] < 0) {
             for (uint32_t j = 0; j < E / 2; ++j) {
                 out32[j] = 0;
             }
@@ -143,6 +136,8 @@ void kernel_main() {
             noc_async_write_barrier();
             continue;
         }
+        const uint32_t row = t;
+#else
         const uint32_t row_tile = t / TILE_H, row = t % TILE_H;
         if (row_tile != loaded) {
             for (uint32_t c = 0; c < COLS; ++c) {
@@ -152,6 +147,7 @@ void kernel_main() {
             asm volatile("" ::: "memory");
             loaded = row_tile;
         }
+#endif
         uint32_t id[K], bits[K];
 #ifdef CANDIDATES
         merge_lists<K, (RANKED + 31) / 32>(
@@ -196,7 +192,7 @@ void kernel_main() {
             sum += pn[s] < 32 ? p[s] >> pn[s] : 0;
         }
         const uint64_t recip = recip62(sum);
-#ifdef COMPACT
+#ifndef DECODE_SEM
         // ascending expert order, by insertion
         for (uint32_t i = 1; i < K; ++i) {
             const uint32_t e = id[i], v = p[i], m = pn[i];
@@ -245,7 +241,7 @@ void kernel_main() {
         noc_async_write(out_addr, s_o.get_noc_addr(t), 2 * E);
 #endif
         noc_async_write_barrier();
-#ifndef COMPACT
+#ifdef DECODE_SEM
         for (uint32_t s = 0; s < K; ++s) {
             out[id[s]] = 0;
         }

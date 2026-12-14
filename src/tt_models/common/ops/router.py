@@ -43,6 +43,17 @@ def router_shards(weight: torch.Tensor, chips: int):
     return t[None].repeat(chips, 1, 1, 1)
 
 
+def _rank_defines(
+    ranked: int | None, gate: bool, listed: int | None = None
+) -> list[tuple[str, str]]:
+    defines = [] if ranked is None else [("RANKED", str(ranked))]
+    if gate:
+        defines.append(("GATE", "1"))
+    if listed is not None:
+        defines.append(("LIST_AT", str(listed)))
+    return defines
+
+
 def route(
     logits: ttnn.Tensor,
     scale: ttnn.Tensor,
@@ -84,17 +95,13 @@ def route(
         unit * (units // (2 * n) + (1 if i < units % (2 * n) else 0))
         for i in range(2 * n)
     ]
-    defines = (
-        [("COMPACT", "1")]
-        + ([] if ranked is None else [("RANKED", str(ranked))])
-        + ([("GATE", "1")] if gate else [])
-    )
+    defines = _rank_defines(ranked, gate)
     kernels = []
     for i, config in enumerate(
         (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())
     ):
-        ct = [2 * i, 2 * i + 1, cols, experts, top_k, 0, 0]
-        ct += accessor_args(logits, scale, out, scale)
+        ct = [2 * i, 2 * i + 1, cols, experts, top_k]
+        ct += accessor_args(logits, scale, out)
         rt = {
             c: [
                 logits.buffer_address(),
@@ -102,7 +109,6 @@ def route(
                 out.buffer_address(),
                 sum(per[: 2 * j + i]),
                 per[2 * j + i],
-                0,
             ]
             for j, c in enumerate(cores)
         }
@@ -211,13 +217,6 @@ class DecodeRouter:
             for i in sems
         ]
 
-    def _topk_defines(self) -> list[tuple[str, str]]:
-        out = [] if self.ranked is None else [("RANKED", str(self.ranked))]
-        out += [("GATE", "1")] if self.gate else []
-        return out + (
-            [("LIST_AT", str(self.listed))] if self.listed is not None else []
-        )
-
     def _list_defines(self, topk: list[ttnn.CoreCoord]) -> list[tuple[str, str]]:
         """The defines of the kernels that rank and merge lists, if `lists`."""
         if not self.lists:
@@ -258,12 +257,11 @@ class DecodeRouter:
             x_defines += [("X_PUSHED", "1")] if self.pushed else []
         topk_rt = {
             c: [
-                0,
+                self.cur_pos.buffer_address(),
                 self.scale.buffer_address(),
                 self.out.buffer_address(),
                 first,
                 count,
-                self.cur_pos.buffer_address(),
             ]
             for (first, count), c in zip(self.share(topk), topk)
         }
@@ -296,20 +294,12 @@ class DecodeRouter:
                 "router_topk.cpp",
                 core_set(topk),
                 ttnn.ReaderConfigDescriptor(),
-                [
-                    CB_LOGITS,
-                    CB_SCRATCH,
-                    self.cols,
-                    self.experts,
-                    self.top_k,
-                    1,
-                    4 * self.tokens,
-                ]
-                + accessor_args(self.x, self.scale, self.out, self.cur_pos),
+                [CB_LOGITS, CB_SCRATCH, self.cols, self.experts, self.top_k]
+                + accessor_args(self.cur_pos, self.scale, self.out),
                 topk_rt,
                 tile_h
-                + [("IN_PROGRAM", str(SEM_LOGITS))]
-                + self._topk_defines()
+                + [("DECODE_SEM", str(SEM_LOGITS))]
+                + _rank_defines(self.ranked, self.gate, self.listed)
                 + lists,
             ),
         ]
