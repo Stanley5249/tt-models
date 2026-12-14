@@ -1,6 +1,6 @@
 # Why BFP4 could not reproduce the Gemma 4 QAT weights
 
-The checkpoint used 16 levels per block. BFP4 had 15 and shared an exponent across a different dimension. We tested whether a different layout, rounding rule or choice of BFP8 layers closed the gap.
+The QAT checkpoint used 16 levels per block. The later [original BF16 checkpoint](2026-12-05-gemma4-weight-sources.md) has no such grid. BFP4 had 15 and shared an exponent across a different dimension. We tested whether a different layout, rounding rule or choice of BFP8 layers closed the gap.
 
 `feat/quality-sampling` (`2d0d735`). Weight SNR of layer 3's experts on the host; CPU emulation of the fp32 reference with bit-exact torch BFP4 experts ([`scripts/q4_emulation.py`](https://github.com/Stanley5249/tt-models/blob/64b8375b454372a561e1f575d29cc22cf51d9a7a/scripts/q4_emulation.py), 2,048 README tokens, and 512 tokens).
 

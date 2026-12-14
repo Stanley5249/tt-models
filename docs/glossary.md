@@ -45,7 +45,7 @@ If two models choose different tokens, the next step starts from different text.
 
 **Top-1 agreement** counts how often the models rank the same token first. A near tie can flip that choice even when the probabilities barely change. **KL divergence** measures how far the device's probability distribution is from the reference across the whole vocabulary. Zero means the distributions match.
 
-Before comparing KL values, check the [reference checkpoint and input sequence](experiments/README.md#compare-measurements). Even adding a beginning-of-sequence token changed the spread of Gemma 4 scores.
+Before comparing KL values, check the [reference checkpoint and input sequence](experiments/README.md#compare-measurements). In the [Gemma 4 arithmetic test](experiments/2026-12-05-gemma4-accuracy-protocol.md), adding a beginning-of-sequence token reduced mean KL from 0.348 to 0.056.
 
 ## How the model stores weights
 

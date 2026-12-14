@@ -39,13 +39,15 @@ The [device decoder](2026-12-08-qwen4-consolidation.md) replaced the hybrid mode
 
 ## Compare measurements
 
-**Gemma 4.** Check the reference checkpoint and whether each segment starts with a beginning-of-sequence token (BOS). The [early runs](2026-11-17-accuracy-noise-floor.md) omitted BOS. Scores varied by 0.04 to 0.07 KL, and BF16 arithmetic alone cost 0.35. The [corrected protocol](2026-12-05-gemma4-accuracy-protocol.md) measured about 0.02 KL of spread across three seeds.
+**Gemma 4.** Check the reference checkpoint and whether each segment starts with a beginning-of-sequence token (BOS). [Gemma 4 runs before December 5, 2026](2026-11-17-accuracy-noise-floor.md) omitted BOS. Scores varied by 0.04 to 0.07 KL across seeds, and BF16 arithmetic alone cost 0.35. The [corrected protocol](2026-12-05-gemma4-accuracy-protocol.md) measured about 0.02 KL of spread across three seeds.
 
 For a same-checkpoint comparison, use teacher-forced decode against the FP32 Hugging Face reference. Report the mean of at least three seeds. Seed 0 uses unchanged embeddings. Other seeds add relative noise of 2^-9. The [checkpoint study](2026-12-05-gemma4-weight-sources.md) also compared different parents against a common reference.
 
 **Qwen4.** The [KL script](../../scripts/accuracy/qwen4_kl.py) computes reference logits in FP32 from the BF16 checkpoint. Use identical reference files and step widths for both builds. Device logits repeat exactly when numerics stay the same. Changing width moved mean KL by up to 0.008 in the [validation suite](2026-12-13-validation-suite.md#the-kl-gate).
 
-**Timing.** Check that `powerprofilesctl get` reports `performance` for both runs. The Qwen4 runs on December 8 and 9 used `balanced`. Rerun their baselines before comparing. Match replay order too. Pi replays on fresh servers varied by about 1%, but the second replay on one server ran about 6% faster than the first and third.
+**Timing.** Check that `powerprofilesctl get` reports `performance` for both runs. The CPU governor alone cannot tell you the active profile. For example, the [MLP replica run](2026-12-05-gemma4-prefill-mlp-replica.md) reported a `powersave` governor with a `performance` energy preference.
+
+After a December 7 upgrade, the test host booted into `balanced` until December 14. Rerun December 8 to 13 baselines before comparing them with new timings. Match replay order too. During suite development we saw about 1% variation on fresh servers, but the second Pi replay on one server ran about 6% faster than the first and third.
 
 ## Record a decision
 

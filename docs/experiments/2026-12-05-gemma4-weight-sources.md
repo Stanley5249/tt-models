@@ -86,6 +86,8 @@ Values are means of the three measured repeats. Time to first token (TTFT) inclu
 
 All timing requests succeeded. The three checkpoints differ by at most 1.2% in mean output throughput at concurrency 4. All three used 9.08 GiB per chip for weights, 11.13 GiB after KV allocation, and 11.17 GiB after trace capture and prefill, out of 11.87 GiB. The serving runs each reported 3,101 KV blocks.
 
+The [earlier precision study](2026-12-05-gemma4-accuracy-protocol.md) used QAT. This comparison measured the cost of packing the original checkpoint but left open whether a different mix of expert and dense precisions would improve accuracy within the same memory and latency limits.
+
 ## Data
 
 The data contains KL and top-1 agreement by position, per-question GPQA scores for every seed, the KL decomposition, per-repeat serving and memory measurements, reference hashes, and the packing and grid checks. GPQA records contain scores and token counts. `gpqa-seeds.sh` serves one checkpoint and runs GPQA for each sampling seed. The decomposition compared FP32 references, BF16 arithmetic and a CPU model loaded with weights read back from the device. [Experiment data](2026-12-05-gemma4-weight-sources/)

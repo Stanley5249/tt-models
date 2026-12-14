@@ -1,6 +1,6 @@
 # Why dense Gemma 4 weights stayed at BFP8
 
-Attention, the dense MLP, the router and the tied embedding all use Q4_0 in the checkpoint. Clamping the rare -8 values worked for the experts but made the dense weights less accurate than BFP8.
+Attention, the dense MLP, the router and the tied embedding all use Q4_0 in the QAT checkpoint. The later [original BF16 checkpoint](2026-12-05-gemma4-weight-sources.md) has no Q4_0 grid. Clamping the rare -8 values worked for the experts but made the dense weights less accurate than BFP8.
 
 `8baf2b7`. BF16-compute emulation with BFP4 experts, 512 tokens:
 

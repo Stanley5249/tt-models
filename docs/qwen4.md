@@ -42,13 +42,13 @@ To measure the workload, replay a captured Pi session against the running server
 
 ## Checking a change
 
-[Stop any manual server](serving.md#stopping-the-server). Generate only the missing [reference logits](../scripts/accuracy/qwen4_kl.py). The short reference covers four texts. The long reference scores the final 512 positions of a 6144-token input.
+[Stop any manual server](serving.md#stopping-the-server). Generate only the missing [reference logits](../scripts/accuracy/qwen4_kl.py). The short reference covers four texts. The long reference stores the final 512 positions of a 6144-token input. The check scores 511 because the last token has no successor.
 
     pixi run python scripts/accuracy/qwen4_kl.py reference cache/qwen4-kl/short.pt
     pixi run python scripts/accuracy/qwen4_kl.py reference cache/qwen4-kl/long.pt \
         --files docs/qwen4.md src/tt_models/models/qwen4/model.py --length 6144 --tail 512
 
-The long input includes this guide. Reuse the same files for the baseline and candidate. If you regenerate a reference after either input changes, rerun the baseline.
+The long input includes this guide. To compare with [the recorded KL](experiments/2026-12-13-validation-suite.md#the-kl-gate), use the original cached `long.pt`. Regenerating it from the revised guide changes the text. Reuse the same files for the baseline and candidate. If you regenerate a reference after either input changes, rerun the baseline.
 
 Run the [suite](experiments/2026-12-13-validation-suite.md) with exclusive access to the N300. It manages its own server. Create the baseline worktree once and run the following commands from the project root.
 
@@ -128,7 +128,7 @@ Pass the token offset at runtime. Using the offset as a program attribute compil
 
 ### Decode speed
 
-- At 3K context, [one lane took 25.0 ms per step](experiments/2026-12-09-qwen4-round-5.md). The [target graph](experiments/2026-12-09-qwen4-decode-bounds.md) spent about 19 ms on the device in small programs and expert reads. Drafts took about 4 ms.
+- At 3K context, [one lane took 25.0 ms per step](experiments/2026-12-09-qwen4-round-5.md). In the [earlier breakdown](experiments/2026-12-09-qwen4-decode-bounds.md), the target graph took 19.7 ms on the device at four rows. The three drafts took 4.70 ms on the host clock, falling to 4.03 ms after round 4.
 - One request decodes at about 100 tok/s in coding-agent sessions: a step keeps about 3 of 4 tokens and takes 29 to 32 ms from 4K to 40K tokens of context ([record](experiments/2026-12-09-qwen4-agentic-serving.md)). The target step of 4 rows alone takes 19.5 to 22 ms on the device ([record](experiments/2026-12-09-qwen4-agent-serving-round-2.md)).
 - Routed experts read their weights at the DRAM limit, so busy lanes share about 250 tok/s at most ([record](experiments/2026-12-08-qwen4-batched-decode.md)).
 
@@ -138,7 +138,7 @@ Pass the token offset at runtime. Using the offset as a program attribute compil
 - Prefill of real text takes about 21 s for 32K, 86 s for 112K and 235 s for 256K (BFP4 V), in 1024-row passes. A pass at 8K spends 180 ms of its 587 ms of device time in the routed experts, 137 ms in the hyper-connection mixes and 133 ms in the GDN blocks, and the sums over both chips take about 70 ms ([record](experiments/2026-12-12-qwen4-round-11.md)). The passes are bound by device time, not by the host: tracing them saved 0 to 7% ([record](experiments/2026-12-10-qwen4-round-8.md)).
 - A prefill pass of up to 128 tokens costs about 195 ms, of which its layers outside attention take 130 ms on the device ([record](experiments/2026-12-10-qwen4-round-8.md)). An agent turn of up to 1024 new tokens runs one pass ([record](experiments/2026-12-09-qwen4-round-6.md)).
 
-- At 190K, prefill took about 160 s. One-lane decode took 25.9 ms per step at 4K and 30.2 ms at 190K ([round 10](experiments/2026-12-12-qwen4-round-10.md), [round 11](experiments/2026-12-12-qwen4-round-11.md)). With BFP4 values, [round 9](experiments/2026-12-11-qwen4-round-9.md) measured KL of 0.0414 to 0.0514 instead of 0.0357 against the CPU reference at 6K. At 64K the reference was a device run with BF16 KV. KL rose from 0.0738 to 0.1159.
+- At 190K, prefill took about 160 s. One-lane decode took 25.9 ms per step at 4K and 30.2 ms at 190K ([round 10](experiments/2026-12-12-qwen4-round-10.md), [round 11](experiments/2026-12-12-qwen4-round-11.md)). With BFP4 values at width 4, [round 9](experiments/2026-12-11-qwen4-round-9.md) measured KL of 0.0414 to 0.0514 instead of 0.0357 against the CPU reference at 6K. At 64K the reference was a device run with BF16 KV. KL rose from 0.0738 to 0.1159.
 
 ### Sampling and tool calls
 

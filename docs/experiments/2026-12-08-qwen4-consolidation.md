@@ -17,7 +17,7 @@ That is 32% smaller. The KL script added in 24a81a3 adds about 190 lines on top.
 
 ## Accuracy across verification widths
 
-`scripts/accuracy/qwen4_kl.py` compares teacher-forced device logits with FP32-compute logits of the BF16 checkpoint, in FP64 over the full vocabulary. Short texts are four texts of 337 positions in total. The long text is 6,144 tokens of repository files, compared at positions 5632-6143 against a BF16-compute reference with QSA.
+`scripts/accuracy/qwen4_kl.py` compares teacher-forced device logits with FP32-compute logits of the BF16 checkpoint, in FP64 over the full vocabulary. With BF16 KV, the four short texts cover 337 positions in total. The long text is 6,144 tokens of repository files, compared at positions 5632-6142 against a BF16-compute reference with QSA.
 
 | Step width | Short KL | Short top-1 | Long KL | Long top-1 |
 | ---------: | -------: | ----------: | ------: | ---------: |

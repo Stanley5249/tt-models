@@ -2,7 +2,7 @@
 
 [Xylolabs](2026-12-05-xylolabs-bfp4.md) reported KL 0.062. We measured 0.47 for their export and 0.36 for our served weights. Their test measured weights alone. Ours included device computation and omitted the beginning-of-sequence token (BOS). Neither [HiFi3 nor replacing just the experts](2026-12-05-gemma4-numerics.md) closed that gap.
 
-The FP32 reference uses [Google's unquantized QAT export](2026-12-05-gemma4-weight-sources.md#which-checkpoints-we-compared) (`f1e06d`).
+The FP32 reference uses [Google's unquantized QAT export](2026-12-05-gemma4-weight-sources.md#which-checkpoints-we-compared) (`f1e06d`). The precision results here apply to QAT. The server later switched to the [original BF16 checkpoint](2026-12-05-gemma4-weight-sources.md).
 
 2026-12-05, N300d, `feat/gemma4-accuracy`. The scripts are at 25eed0 (`git show 25eed0:scripts/accuracy/<name>`).
 

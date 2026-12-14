@@ -20,7 +20,7 @@ Run the [lane comparison script](https://github.com/Stanley5249/tt-models/blob/3
 
 ## When batched and solo tokens agree
 
-With four lanes and three drafts, all four lanes produced the same 48 greedy tokens batched as alone (`qwen4_lanes.py`). Configurations with different tile heights round differently: with 8 lanes and no drafts, two of eight prompts split from their solo runs at near-ties (tokens 4 and 26). Mean KL against the reference stayed 0.0281 at width 1 and 0.0282 at width 4 on the short text.
+With four lanes and three drafts, all four lanes produced the same 48 greedy tokens batched as alone (`qwen4_lanes.py`). Configurations with different tile heights round differently: with 8 lanes and no drafts, two of eight prompts split from their solo runs at near-ties (tokens 4 and 26). Mean KL against the reference stayed 0.0281 at width 1 and 0.0282 at width 4 on one short text with BF16 KV. The record does not identify the text. The [four-text check](2026-12-08-qwen4-consolidation.md) scored 337 positions and gave 0.0676 at width 4.
 
 Greedy MTP decode of real prompts, 48 tokens per lane, all lanes busy:
 

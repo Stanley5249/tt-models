@@ -143,7 +143,7 @@ For a running server, set `timing` in `--additional-config.tenstorrent` to log h
 
 ## Open work
 
-- **Single-user decode.** The [profile](experiments/2026-12-01-gemma4-decode-profile.md) found no cheap way to prune the full head while preserving exact greedy output. [Overlapping the MLP exchange](experiments/2026-12-01-gemma4-ff-fusion.md) moved the wait to the next layer. Overlapping the computation itself remains untested.
+- **Single-user decode.** The [profile](experiments/2026-12-01-gemma4-decode-profile.md) found no cheap way to prune the full head while preserving exact greedy output. [Overlapping the MLP exchange](experiments/2026-12-01-gemma4-ff-fusion.md) moved the wait to the next layer because the prefetcher and the experts share DRAM bandwidth. Starting expert reads while the MLP still computes remains untested.
 - **32 users.** The programs support 32-row steps, but the experiment they come from saw an intermittent device stall at 32 rows whose cause is not found ([integration](experiments/2026-11-29-gemma4-integration.md)).
 - **KV pool.** The device embedding and the separate prefill copies of the attention and MLP weights leave 2.0 GiB per chip to the KV cache, against 2.5 before the integration.
 - **Prefill.** The all-reduces run over one Ethernet link at about 5 GB/s; neither tested kernel change sped them up ([prefill reduce](experiments/2026-12-05-gemma4-prefill-reduce.md)). Prefill now holds the whole dense MLP on each chip, which drops one of the three reductions and makes a 1,024-token pass 4.7% faster ([MLP replica](experiments/2026-12-05-gemma4-prefill-mlp-replica.md)).

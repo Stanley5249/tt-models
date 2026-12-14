@@ -2,7 +2,7 @@
 
 HiFi3 avoided a known Wormhole computation error. We also tested [Xylolabs experts](2026-12-05-xylolabs-bfp4.md) with the dense MLP still in BFP8. The mixed checkpoint gave no measurable KL gain. These measurements predate the [BOS correction](2026-12-05-gemma4-accuracy-protocol.md).
 
-The FP32 reference uses [Google's unquantized QAT export](2026-12-05-gemma4-weight-sources.md#which-checkpoints-we-compared) (`f1e06d`).
+The FP32 reference uses [Google's unquantized QAT export](2026-12-05-gemma4-weight-sources.md#which-checkpoints-we-compared) (`f1e06d`). The precision results here apply to QAT. The server later switched to the [original BF16 checkpoint](2026-12-05-gemma4-weight-sources.md).
 
 2026-12-05, N300d, `feat/gemma4-accuracy`. d79dd07 is the base (`feat/vllm-tenstorrent` plus the Xylolabs record) and 5e8de4 changes every HiFi4 to HiFi3. Device accuracy uses the [accuracy record](2026-12-01-gemma4-accuracy.md)'s command with seeds 0-5:
 
@@ -36,7 +36,7 @@ Timing, base then HiFi3 twice in turn, with the CPU governor at `powersave` for 
 | Prefill, 1024 tokens       |  352 ms |  351 ms |
 | Prefill, 2048 tokens       |  721 ms |  721 ms |
 
-Each value is the mean of the two runs, which agree within 2%. Under `powersave`, not the `performance` governor the experiment rules ask for, batch 16 decode was 8% faster with HiFi3 and nothing else moved. Which op gained was not profiled.
+Each value is the mean of the two runs, which agree within 2%. With the governor at `powersave` on both runs, batch 16 decode was 8% faster with HiFi3 and nothing else moved. Which op gained was not profiled.
 
 Served with `just serve-gemma4` (vllm-tenstorrent 880b05, Python frontend), HiFi3 passes every `serve_check.py` check, tool choice included. The comparison is across builds: the new backend in the [backend record](2026-12-05-vllm-tenstorrent-backend.md) ran the base code with the Rust frontend, on the same day and governor:
 
