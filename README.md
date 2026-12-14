@@ -55,7 +55,7 @@ pixi global install bun tombi
 just ci
 ```
 
-See the [developer guide](docs/README.md#development) for device checks, model registration and dependency updates.
+See the [developer guide](docs/README.md#development) for device checks, model registration and dependency updates. See [Contributing](CONTRIBUTING.md) for commit conventions.
 
 ## License
 

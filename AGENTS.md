@@ -1,5 +1,7 @@
 # tt-models
 
+Follow the [commit conventions](CONTRIBUTING.md).
+
 Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/SKILL.md) for N300d access and recovery, TTNN bring-up, kernel debugging, profiling and model validation.
 
 ## Checks
