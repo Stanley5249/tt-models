@@ -17,13 +17,16 @@ steps, running and waiting requests and generated tokens from vLLM's /metrics. T
 counter advances on every prefill chunk too, so a slow step keeps it moving: a step whose requests
 see no engine step for `--stall-after` seconds is stopped as stalled, and a step stops at once when
 the server exits. `results.json` collects the metrics, the commit and each step's time. The server starts in its own session and stops with SIGTERM to `vllm serve`,
-so no process keeps the device. With `--baseline`, the suite prints each metric next to the
+so no process keeps the device. SIGTERM to the suite stops it as Ctrl-C does, and a Ctrl-C while
+the server stops waits for the stop. A lock file keeps a second suite from starting. With `--baseline`, the suite prints each metric next to the
 baseline's and exits nonzero on a regression: higher KL, lower top-1, slower replays or lower
 quality scores beyond the tolerances below. A successful Qwen4 comparison drops byte-identical copies of baseline
 logits unless you pass --keep-logits.
 """
 
 import argparse
+import contextlib
+import fcntl
 import filecmp
 import json
 import os
@@ -31,8 +34,10 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from collections.abc import Generator
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 
@@ -48,6 +53,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 KL_TEXTS = ROOT / "cache/qwen4-kl"
 DEVICE = "/dev/tenstorrent/0"
+# Held for a whole run, so a second suite fails at once instead of racing for the device.
+LOCK = Path(tempfile.gettempdir()) / "tt-models-suite.lock"
 # A single replay from a fresh server repeated within 1%; the medians of three within 0.5%.
 REPLAY_TOLERANCE = {"kl": 0.03, "quick": 0.03, "full": 0.02}
 KL_TOLERANCE = 0.02  # relative; the device is deterministic, so any change shows
@@ -108,11 +115,12 @@ class Server:
         busy(port)
         env = {**os.environ, "HF_HUB_OFFLINE": "1", "PORT": str(port)}
         self.log = log
+        self.log_file = log.open("w")
         self.proc = subprocess.Popen(  # noqa: S603 - our own recipe
             ["just", f"serve-{model}", *args],  # noqa: S607
             cwd=ROOT,
             env=env,
-            stdout=log.open("w"),
+            stdout=self.log_file,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
@@ -151,8 +159,7 @@ class Server:
                 cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
             except OSError:
                 continue
-            if b"EngineCore" in cmd:
-                os.kill(pid, signal.SIGUSR1)
+            if b"EngineCore" in cmd and _signal(pid, signal.SIGUSR1):
                 time.sleep(2)
 
     def pids(self) -> list[int]:
@@ -164,16 +171,29 @@ class Server:
         ).stdout
         return [int(p) for p in out.split()]
 
-    def stop(self, timeout: float = 120) -> None:
+    def stop(self, timeout: float = 180) -> None:
+        """Stop the server; longer than vLLM's 120 s cleanup window, so that vLLM, not this,
+        decides when EngineCore gets killed. Ctrl-C and SIGTERM wait until it returns."""
+        with _deferred_signals():
+            self._stop(timeout)
+        self.log_file.close()
+
+    def _stop(self, timeout: float) -> None:
         # SIGTERM to the vllm serve process shuts the engine down in order; the Rust frontend and
         # the just wrapper follow. Signalling them first can leave the engine holding the device.
+        sent = False
         for pid in self.pids():
             try:
                 cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
             except OSError:
                 continue
             if b"bin/vllm serve" in cmd:
-                os.kill(pid, signal.SIGTERM)
+                sent |= _signal(pid, signal.SIGTERM)
+        if not sent:
+            # vllm serve has not started or has already exited. An orphaned EngineCore closes
+            # its mesh on SIGTERM too.
+            for pid in self.pids():
+                _signal(pid, signal.SIGTERM)
         t0 = time.perf_counter()
         # Reaping `just` matters: as a zombie it would stay in the session's process list.
         while (
@@ -181,8 +201,57 @@ class Server:
         ) and time.perf_counter() - t0 < timeout:
             time.sleep(0.5)
         for pid in self.pids():
-            os.kill(pid, signal.SIGKILL)
+            _signal(pid, signal.SIGKILL)
         self.proc.wait()
+
+
+def _signal(pid: int, sig: signal.Signals) -> bool:
+    """Send a signal to a process that may have just exited; return whether it was there."""
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _interrupt(signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt(signal.Signals(signum).name)
+
+
+@contextlib.contextmanager
+def _deferred_signals() -> Generator[None]:
+    """Hold Ctrl-C and SIGTERM until the block ends, then raise KeyboardInterrupt once.
+
+    Stopping the server is bounded, and interrupting it would leave the server, which runs in its
+    own session, holding the device."""
+    got: list[int] = []
+
+    def defer(signum: int, _frame: object) -> None:
+        if not got:
+            print(
+                "stopping the server first; it takes up to 3 minutes", file=sys.stderr
+            )
+        got.append(signum)
+
+    previous = {s: signal.signal(s, defer) for s in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+    if got:
+        raise KeyboardInterrupt(signal.Signals(got[0]).name)
+
+
+@contextlib.contextmanager
+def exclusive() -> Generator[None]:
+    """Hold the suite lock, or exit if another suite holds it."""
+    with LOCK.open("a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(f"another suite holds {LOCK}; wait for it to finish")
+        yield
 
 
 class Progress:
@@ -670,6 +739,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    # A CI timeout or `kill` sends SIGTERM; stop the step and the server as Ctrl-C does.
+    previous = signal.signal(signal.SIGTERM, _interrupt)
+    try:
+        with exclusive():
+            _main(args)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _main(args: argparse.Namespace) -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     if args.src:
         # The server and the KL step import tt_models from here before the editable install.

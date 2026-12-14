@@ -1,4 +1,5 @@
 import json
+import signal
 import subprocess
 import sys
 import threading
@@ -108,6 +109,7 @@ def test_qwen4_logit_retention(
         )
 
     monkeypatch.setattr(suite.Suite, "kl", fake_kl)
+    monkeypatch.setattr(suite, "LOCK", tmp_path / "lock")
     monkeypatch.setattr(sys, "argv", ["suite.py", "kl", str(base)])
     suite.main()
     args = ["suite.py", "kl", str(out), "--baseline", str(base)]
@@ -302,3 +304,37 @@ def test_an_interrupted_suite_stops_its_step(
     assert started[0].returncode is not None  # reaped by run, not by this test
     assert started[0].returncode != 0
     assert (tmp_path / "client.txt").read_text() == "first\nsecond\n"
+
+
+def test_signals_wait_for_the_server_to_stop():
+    """Ctrl-C or SIGTERM while the server stops waits for the stop, then interrupts once."""
+    stopped: list[bool] = []
+
+    def stop() -> None:
+        with suite._deferred_signals():
+            signal.raise_signal(signal.SIGTERM)
+            signal.raise_signal(signal.SIGINT)
+            stopped.append(True)
+
+    with pytest.raises(KeyboardInterrupt, match="SIGTERM"):
+        stop()
+    assert stopped
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_stop_tolerates_processes_that_already_exited():
+    gone = subprocess.Popen([sys.executable, "-c", ""])
+    gone.wait()
+    server = object.__new__(suite.Server)
+    server.proc = gone
+    server.pids = lambda: [gone.pid]  # pyrefly: ignore[bad-assignment]
+    server._stop(timeout=0)
+
+
+def test_a_second_suite_does_not_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(suite, "LOCK", tmp_path / "lock")
+    with suite.exclusive(), pytest.raises(SystemExit, match="another suite"):  # noqa: SIM117
+        with suite.exclusive():
+            pass
+    with suite.exclusive():
+        pass
