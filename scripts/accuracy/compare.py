@@ -27,7 +27,7 @@ from transformers import AutoTokenizer
 from tt_models.models.gemma4.checkpoint import Checkpoint
 
 if TYPE_CHECKING:
-    from accuracy.schemas import Compare, Metrics, Row
+    from accuracy.schemas import Compare, Row
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -79,7 +79,7 @@ def reference_logits(
     return logits
 
 
-def metrics(tt: torch.Tensor, ref: torch.Tensor) -> "Metrics":
+def metrics(tt: torch.Tensor, ref: torch.Tensor, offset: int, pos: int) -> "Row":
     tt, ref = tt.float(), ref.float()
     pcc = torch.corrcoef(torch.stack([tt, ref]))[0, 1].item()
     t5, r5 = tt.topk(5).indices, ref.topk(5).indices
@@ -91,6 +91,8 @@ def metrics(tt: torch.Tensor, ref: torch.Tensor) -> "Metrics":
         log_q, log_p, reduction="sum", log_target=True
     ).item()
     return {
+        "offset": offset,
+        "pos": pos,
         "pcc": round(pcc, 5),
         "top1": bool(t5[0] == r5[0]),
         "top5_overlap": len(set(t5.tolist()) & set(r5.tolist())),
@@ -211,13 +213,7 @@ def main():
                 f"{time.time() - t0:.2f}s",
                 flush=True,
             )
-            rows.append(
-                {
-                    "offset": offset,
-                    "pos": args.prompt_len - 1,
-                    **metrics(logits, ref[0]),
-                }
-            )
+            rows.append(metrics(logits, ref[0], offset, args.prompt_len - 1))
             for step in range(args.decode_steps):
                 pos = args.prompt_len + step
                 t0 = time.time()
@@ -226,14 +222,9 @@ def main():
                 decoder.step(LOGITS)
                 logits = decoder.read_logits()
                 dt = time.time() - t0
-                rows.append(
-                    {
-                        "offset": offset,
-                        "pos": pos,
-                        "sec": round(dt, 3),
-                        **metrics(logits[0], ref[step + 1]),
-                    }
-                )
+                measurement = metrics(logits[0], ref[step + 1], offset, pos)
+                measurement["sec"] = round(dt, 3)
+                rows.append(measurement)
         ttnn.synchronize_device(mesh)
     for r in rows:
         print(json.dumps(r))

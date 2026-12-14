@@ -10,15 +10,22 @@ without input reloads, next to an inactive row, and must produce the same chains
 Exits 1 on any difference.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 
 from tt_models.common.mesh import open_n300
 from tt_models.models.gemma4.model import GREEDY, LOGITS, Gemma4TT
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 
 HERE = Path(__file__).resolve().parent
 PREFILL = 96
@@ -73,7 +80,7 @@ def main() -> int:
         # three active rows of 1000 tokens and one inactive, over position 1024
         decoder = model.decoder(4)
         prompt = torch.stack([torch.cat([rows[i]] * 8)[:1000] for i in range(3)])
-        kinds = {
+        kinds: dict[str, Callable[[int], str]] = {
             "full": lambda _: LOGITS,
             "greedy": lambda _: GREEDY,
             "mixed": lambda step: LOGITS if step % 3 == 0 else GREEDY,

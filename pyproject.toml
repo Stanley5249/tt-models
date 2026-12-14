@@ -85,24 +85,13 @@ torchvision = { version = ">=0.29.0,<0.30", index = "https://download.pytorch.or
 default = ["dev"]
 
 [tool.pyrefly]
-preset = "default"
+preset = "strict"
 project-includes = ["src", "scripts", "tests"]
 # ttnn registers its ops at import time, so static analysis sees few of its
 # attributes; treat it as untyped rather than report every op.
 replace-imports-with-any = ["ttnn"]
 # Resolve local helpers the same way scripts and pytest do.
 search-path = ["src", "scripts", "scripts/serve", "tests"]
-sub-config = [
-  { matches = "src/**/*.py", preset = "strict" },
-  { matches = "tests/test_qwen4*.py", preset = "strict" },
-  { matches = "tests/test_device.py", preset = "strict" },
-  { matches = "tests/test_host.py", preset = "strict" },
-  { matches = "tests/test_pair_reduce.py", preset = "strict" },
-]
-
-[tool.pyrefly.errors]
-possibly-uninitialized-attribute = "error"
-missing-override-decorator = "error"
 
 [tool.pytest.ini_options]
 addopts = "-m 'not device'"

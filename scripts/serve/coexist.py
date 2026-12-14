@@ -29,7 +29,14 @@ def haystack(tokens: int) -> str:
     return tok.decode(tok.encode(novel_text()[: tokens * 6]).ids[:tokens])
 
 
-async def stream(client, url, prompt, n, marks, decoding: asyncio.Event | None = None):
+async def stream(
+    client: httpx.AsyncClient,
+    url: str,
+    prompt: str,
+    n: int,
+    marks: list[float],
+    decoding: asyncio.Event | None = None,
+):
     """Stream a completion and record when each chunk arrives; set `decoding` at the second."""
     body = {
         "model": "qwen4",
@@ -54,7 +61,8 @@ async def main():
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
     async with httpx.AsyncClient(timeout=3600) as client:
-        short, long = [], []
+        short: list[float] = []
+        long: list[float] = []
         decoding = asyncio.Event()
         task = asyncio.create_task(
             stream(

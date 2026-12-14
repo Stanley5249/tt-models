@@ -20,6 +20,8 @@ pass that starts within an attention grid row).
 
 # ruff: noqa: RUF001 - the Chinese text uses full-width commas
 
+from __future__ import annotations
+
 import argparse
 import json
 import time
@@ -84,15 +86,24 @@ def reference(args: argparse.Namespace) -> None:
     model = ref.model
     if args.attention == "dense":
 
-        def dense(_self, _hidden, _rope, mask, _cache=None, **_kwargs):
+        def dense(
+            _self: Qwen4ExpTextQSAIndexer,
+            _hidden: torch.Tensor,
+            _rope: tuple[torch.Tensor, torch.Tensor],
+            mask: torch.Tensor,
+            _cache: object = None,
+            **_kwargs: object,
+        ):
             return mask if mask.dtype == torch.bool else mask == 0
 
         for m in model.modules():
             if isinstance(m, Qwen4ExpTextQSAIndexer):
-                m.forward = MethodType(dense, m)
+                m.forward = MethodType(dense, m)  # pyrefly: ignore[method-assign]
 
-    def to_fp32(module, inputs):
-        module.saved = {n: p.data for n, p in module.named_parameters()}
+    saved_weights: dict[torch.nn.Module, dict[str, torch.Tensor]] = {}
+
+    def to_fp32(module: torch.nn.Module, inputs: tuple[object, ...]):
+        saved_weights[module] = {n: p.data for n, p in module.named_parameters()}
         for p in module.parameters():
             p.data = p.data.float()
         return tuple(
@@ -100,19 +111,26 @@ def reference(args: argparse.Namespace) -> None:
             for a in inputs
         )
 
-    def restore(module, _inputs, _output):
+    def restore(module: torch.nn.Module, _inputs: tuple[object, ...], _output: object):
+        weights = saved_weights.pop(module)
         for n, p in module.named_parameters():
-            p.data = module.saved[n]
+            p.data = weights[n]
 
     # FP32 compute with the BF16 weights, one layer at a time: FP32 copies of all of them would
     # not fit in host memory.
     for m in [*model.layers, model.hyper_connection_mixer]:
         m.register_forward_pre_hook(to_fp32)
         m.register_forward_hook(restore)
-    model.embed_tokens.register_forward_hook(lambda _m, _a, o: o.float())
+
+    def float_output(
+        _module: torch.nn.Module, _inputs: tuple[object, ...], output: torch.Tensor
+    ) -> torch.Tensor:
+        return output.float()
+
+    model.embed_tokens.register_forward_hook(float_output)
     for name, m in model.named_modules():
         if name.endswith("ple.ple_embedding"):
-            m.register_forward_hook(lambda _m, _a, o: o.float())
+            m.register_forward_hook(float_output)
     head = ref.head.float()
     out = []
     for text in texts:
@@ -157,9 +175,10 @@ def device(args: argparse.Namespace) -> None:
         )
         model.prepare(target=STEP_ROWS, write_logits=True)
         skip = max(max(stops(p), default=0) for p in args.prefill)
-        saved = []
+        saved: list[dict[str, torch.Tensor]] = []
         for width, prefill in ((w, p) for p in args.prefill for w in args.widths):
-            kls, tops = [], []
+            kls: list[torch.Tensor] = []
+            tops: list[torch.Tensor] = []
             for e in entries:
                 ids = e["ids"].tolist()
                 # the position of the first reference row
@@ -189,7 +208,7 @@ def device(args: argparse.Namespace) -> None:
                 tops.append(t)
             if args.save and not args.save.exists():
                 torch.save(saved, args.save)
-            saved = []
+            saved.clear()
             if not kls:
                 continue
             k, t = torch.cat(kls), torch.cat(tops)

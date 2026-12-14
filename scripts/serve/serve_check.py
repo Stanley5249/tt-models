@@ -255,11 +255,14 @@ def check_isolation(url: str):
     prompts = {p: chat_ids(url, p) for p in PROMPTS}
     alone = [top_logprobs(url, prompts[p], n) for p, n in requests]
     ok = True
+
+    def run(request: tuple[str, int]) -> list[int]:
+        p, n = request
+        return complete(url, prompts[p], n)
+
     for rnd in range(2):  # the second round replays every captured trace again
         with ThreadPoolExecutor(len(requests)) as pool:
-            together = list(
-                pool.map(lambda r: complete(url, prompts[r[0]], r[1]), requests)
-            )
+            together = list(pool.map(run, requests))
         for (p, n), a, b in zip(requests, alone, together, strict=True):
             ok &= near_tie(f"concurrent round {rnd}: {p[:32]!r} x{n}", a, b)
     return ok

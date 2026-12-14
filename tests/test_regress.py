@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 import json
 import signal
@@ -5,12 +7,18 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import override
+from typing import TYPE_CHECKING, override
+from unittest.mock import Mock
 
 import pytest
 import suite
 import torch
 from serve.api import Engine
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from typing import TextIO
+
 
 DATA = Path(__file__).parent / "data"
 
@@ -208,7 +216,7 @@ def test_step_stops_only_when_the_engine_stalls(
     monkeypatch.setattr(suite, "SCRIPTS", tmp_path)
     monkeypatch.setattr(suite, "POLL", 0.05)
     monkeypatch.setattr(suite, "HEARTBEAT", 0.2)
-    monkeypatch.setattr(suite, "git", lambda *_: "")
+    monkeypatch.setattr(suite, "git", Mock(return_value=""))
     engine = FakeEngine(moving, done)
     s = suite.Suite(tmp_path, "quick", tmp_path)
     s.progress = suite.Progress(engine.url, stall_after=0.5)
@@ -256,17 +264,13 @@ def test_step_stops_when_the_server_exits(
     log.write_text("Fatal Python error: Bus error\n")
     monkeypatch.setattr(suite, "SCRIPTS", tmp_path)
     monkeypatch.setattr(suite, "POLL", 0.05)
-    monkeypatch.setattr(suite, "git", lambda *_: "")
+    monkeypatch.setattr(suite, "git", Mock(return_value=""))
 
-    class Dead:
-        def alive(self) -> bool:
-            return False
-
-        def tail(self, n: int) -> list[str]:
-            return log.read_text().splitlines()[-n:]
-
+    server = Mock(spec=suite.Server)
+    server.alive.return_value = False
+    server.tail.return_value = log.read_text().splitlines()
     s = suite.Suite(tmp_path, "quick", tmp_path)
-    s.server = Dead()  # pyrefly: ignore[bad-assignment]
+    s.server = server
     t0 = __import__("time").perf_counter()
     s.run("client", "client.py")
     assert __import__("time").perf_counter() - t0 < 10
@@ -284,12 +288,18 @@ def test_an_interrupted_suite_stops_its_step(
         "time.sleep(10)\n"
     )
     monkeypatch.setattr(suite, "SCRIPTS", tmp_path)
-    monkeypatch.setattr(suite, "git", lambda *_: "")
+    monkeypatch.setattr(suite, "git", Mock(return_value=""))
     logged_first, killed = threading.Event(), threading.Event()
-    started: list[subprocess.Popen] = []
+    started: list[subprocess.Popen[str]] = []
     pump = suite._pump
 
-    def slow_pump(stream, log, lock, name, keep) -> None:
+    def slow_pump(
+        stream: Iterable[str],
+        log: TextIO,
+        lock: threading.Lock,
+        name: str | None,
+        keep: list[str] | None,
+    ) -> None:
         def lines():
             for i, line in enumerate(stream):
                 if name is not None and i == 1:
@@ -300,7 +310,9 @@ def test_an_interrupted_suite_stops_its_step(
 
         pump(lines(), log, lock, name, keep)
 
-    def interrupt(_self: suite.Suite, _name: str, proc: subprocess.Popen, *_) -> None:
+    def interrupt(
+        _self: suite.Suite, _name: str, proc: subprocess.Popen[str], *_: float
+    ) -> None:
         started.append(proc)
         kill = proc.kill
 
@@ -308,7 +320,7 @@ def test_an_interrupted_suite_stops_its_step(
             kill()
             killed.set()
 
-        proc.kill = kill_and_signal
+        monkeypatch.setattr(proc, "kill", kill_and_signal)
         assert logged_first.wait(timeout=10)
         raise KeyboardInterrupt
 
@@ -338,29 +350,29 @@ def test_signals_wait_for_the_server_to_stop():
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
 
 
-def test_stop_tolerates_processes_that_already_exited():
+def test_stop_tolerates_processes_that_already_exited(monkeypatch: pytest.MonkeyPatch):
     gone = subprocess.Popen([sys.executable, "-c", ""])
     gone.wait()
     server = object.__new__(suite.Server)
     server.proc = gone
-    server.pids = lambda: [gone.pid]  # pyrefly: ignore[bad-assignment]
+    monkeypatch.setattr(server, "pids", Mock(return_value=[gone.pid]))
     server._stop(timeout=0)
 
 
 def test_interrupt_during_launch_stops_the_server(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    stopped = []
+    stopped = Mock()
 
     def launch(*_args):
         signal.raise_signal(signal.SIGINT)
 
     monkeypatch.setattr(suite.Server, "__init__", launch)
-    monkeypatch.setattr(suite.Server, "stop", lambda _self: stopped.append(True))
+    monkeypatch.setattr(suite.Server, "stop", stopped)
     args = argparse.Namespace(model="qwen4", serve_args=[], out=tmp_path, port=8000)
     with pytest.raises(KeyboardInterrupt):
         suite.serve(suite.Suite(tmp_path, "quick", suite.ROOT), args, full=False)
-    assert len(stopped) == 1
+    stopped.assert_called_once()
 
 
 def test_a_second_suite_does_not_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

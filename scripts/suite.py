@@ -24,6 +24,8 @@ quality scores beyond the tolerances below. A successful Qwen4 comparison drops 
 logits unless you pass --keep-logits.
 """
 
+from __future__ import annotations
+
 import argparse
 import contextlib
 import fcntl
@@ -37,9 +39,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Generator
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 import httpx
 import torch
@@ -49,6 +50,11 @@ from pydantic import TypeAdapter
 from serve.api import Engine
 from serve.api import metrics as server_metrics
 from serve.schemas import COEXIST, QUALITY, REPLAY, Coexist, Quality
+
+if TYPE_CHECKING:
+    from collections.abc import Generator, Iterable
+    from typing import TextIO
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -373,7 +379,7 @@ class Suite:
         return "".join(stdout)
 
     def watch(
-        self, name: str, proc: subprocess.Popen, t0: float, timeout: float
+        self, name: str, proc: subprocess.Popen[str], t0: float, timeout: float
     ) -> str | None:
         """Wait for a step, with a heartbeat; stop it and return why if it times out, the
         engine stalls or the server exits."""
@@ -532,7 +538,11 @@ class Suite:
 
 
 def _pump(
-    stream, log, lock: threading.Lock, name: str | None, keep: list[str] | None
+    stream: Iterable[str],
+    log: TextIO,
+    lock: threading.Lock,
+    name: str | None,
+    keep: list[str] | None,
 ) -> None:
     """Copy a step's output to its log as it arrives; standard output also to the console."""
     for line in stream:

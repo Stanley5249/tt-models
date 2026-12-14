@@ -14,16 +14,13 @@ class KL(TypedDict):
     top1: float
 
 
-class Metrics(TypedDict):
+class Row(TypedDict):
     """One position of compare.py."""
 
     pcc: float
     top1: bool
     top5_overlap: int
     kl: float
-
-
-class Row(Metrics):
     offset: int
     pos: int
     sec: NotRequired[float]  # decode steps only

@@ -76,7 +76,9 @@ def main() -> int:
                 decoder.capture()
             n = args.prompt_len
             for mode in ("fed", "chained"):
-                tokens, times, produced = first[:batch], [], []
+                tokens = first[:batch]
+                times: list[float] = []
+                produced: list[list[int]] = []
                 decoder.load(tokens, torch.full((batch,), n), tables[:, :batch])
                 if kind == SAMPLE:
                     decoder.load_sampling(

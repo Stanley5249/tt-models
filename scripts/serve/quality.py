@@ -21,6 +21,8 @@ The texts download once to `cache/texts/`. Each seed's results are kept, so that
 compare per seed and as a mean.
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import json
@@ -32,13 +34,20 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 import httpx
 from api import Completion
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from api import Message, Usage
     from serve.schemas import Passed, Quality, RetrievalRun, Seed
+    from tokenizers import Tokenizer
+
+    type Ask = Callable[..., Awaitable[tuple[Message, Usage, float]]]
+
 
 TEXTS = {
     "moby": "https://www.gutenberg.org/cache/epub/2701/pg2701.txt",
@@ -214,7 +223,22 @@ TOOLS = [  # (prompt, the set of tools it must call; empty: a text answer)
 ]
 
 
-async def chat(client, url, messages, max_tokens, thinking, sampling=None, tools=None):
+class Answer(TypedDict):
+    depth: float
+    chain: bool
+    ok: bool
+    seconds: float
+
+
+async def chat(
+    client: httpx.AsyncClient,
+    url: str,
+    messages: list[dict[str, str]],
+    max_tokens: int,
+    thinking: bool,
+    sampling: dict[str, float] | None = None,
+    tools: list[dict[str, object]] | None = None,
+):
     body = {
         "model": MODEL,
         "messages": messages,
@@ -263,8 +287,8 @@ def last_number(text: str) -> float | None:
         return None
 
 
-async def coding(ask) -> "Passed":
-    async def one_code(sig, tests):
+async def coding(ask: Ask) -> Passed:
+    async def one_code(sig: str, tests: list[str]):
         prompt = (
             "Implement this Python function. Reply with one ```python block holding the "
             f"complete function and any imports.\n\n{sig}\n"
@@ -276,8 +300,8 @@ async def coding(ask) -> "Passed":
     return {"passed": sum(got), "of": len(got)}
 
 
-async def tools(ask) -> "Passed":
-    async def one_tool(prompt, want):
+async def tools(ask: Ask) -> Passed:
+    async def one_tool(prompt: str, want: set[str]):
         msg, _, _ = await ask(
             [{"role": "user", "content": prompt}],
             1024,
@@ -329,7 +353,7 @@ def tokenizer():
     return Tokenizer.from_file(str(root / "tokenizer-compat/tokenizer.json"))
 
 
-def retrieval_case(text: str, tok, length: int, seed: int):
+def retrieval_case(text: str, tok: Tokenizer, length: int, seed: int):
     """A document of about `length` tokens with facts and chains, and the questions with their
     answers."""
     rng = random.Random(seed * 1_000_003 + length)
@@ -338,7 +362,8 @@ def retrieval_case(text: str, tok, length: int, seed: int):
     start = rng.randrange(len(paras))
     paras = paras[start:] + paras[:start]
     budget = length - 3000  # the insertions and the questions
-    body, used = [], 0
+    body: list[str] = []
+    used = 0
     for p in paras:
         n = len(tok.encode(p).ids) + 1
         if used + n > budget:
@@ -348,7 +373,8 @@ def retrieval_case(text: str, tok, length: int, seed: int):
     keys = rng.sample(
         [(a, b) for a in ADJECTIVES.split() for b in ANIMALS.split()], FACTS
     )
-    inserts, questions = [], []
+    inserts: list[tuple[float, str]] = []
+    questions: list[tuple[str, str, float]] = []
     for i, (adj, animal) in enumerate(keys):
         code = rng.randrange(100000, 999999)
         depth = (i + rng.random()) / FACTS
@@ -371,7 +397,8 @@ def retrieval_case(text: str, tok, length: int, seed: int):
             )
         )
     order = sorted(range(len(inserts)), key=lambda k: inserts[k][0])
-    doc, at = [], 0
+    doc: list[str] = []
+    at = 0
     for k in order:
         depth, sentence = inserts[k]
         cut = int(depth * len(body))
@@ -383,10 +410,14 @@ def retrieval_case(text: str, tok, length: int, seed: int):
     return "\n\n".join(doc), questions
 
 
-async def retrieval(client, url, tok, length: int, seed: int) -> "RetrievalRun":
+async def retrieval(
+    client: httpx.AsyncClient, url: str, tok: Tokenizer, length: int, seed: int
+) -> RetrievalRun:
     doc, questions = retrieval_case(novel_text(), tok, length, seed)
     head = f"{doc}\n\nAnswer my questions about the text above. Reply with the number only.\n\n"
-    messages, rows, prompt_tokens = [], [], 0
+    messages: list[dict[str, str]] = []
+    rows: list[Answer] = []
+    prompt_tokens = 0
     for i, (q, want, depth) in enumerate(questions):
         messages.append({"role": "user", "content": (head if i == 0 else "") + q})
         msg, usage, dt = await chat(client, url, messages, 24, False)
@@ -430,9 +461,17 @@ async def main():
     t_all = time.perf_counter()
     async with httpx.AsyncClient(timeout=3600) as client:
 
-        async def ask(*a, **k):
+        async def ask(
+            messages: list[dict[str, str]],
+            max_tokens: int,
+            thinking: bool,
+            sampling: dict[str, float] | None = None,
+            tools: list[dict[str, object]] | None = None,
+        ):
             async with gate:
-                return await chat(client, args.url, *a, **k)
+                return await chat(
+                    client, args.url, messages, max_tokens, thinking, sampling, tools
+                )
 
         if "retrieval" in args.only:
             tok = tokenizer()
@@ -466,7 +505,7 @@ async def main():
             ][: args.math]
             t0 = time.perf_counter()
 
-            async def one(p, seed):
+            async def one(p: dict[str, str], seed: int):
                 prompt = (
                     p["problem"]
                     + "\n\nGive the final answer as a number on the last line."
