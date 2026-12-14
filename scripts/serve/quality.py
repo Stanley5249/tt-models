@@ -31,7 +31,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 from pathlib import Path
 
 import httpx
@@ -300,8 +299,9 @@ def fetch(name: str, url: str) -> str:
     path = CACHE / name
     if not path.exists():
         CACHE.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(url, timeout=60) as r:  # noqa: S310 - fixed URLs
-            path.write_bytes(r.read())
+        r = httpx.get(url, timeout=60, follow_redirects=True)
+        r.raise_for_status()
+        path.write_bytes(r.content)
     return path.read_text(encoding="utf-8", errors="ignore")
 
 
