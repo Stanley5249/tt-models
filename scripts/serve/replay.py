@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from api import chunks
 
 
 def load(path: Path) -> list[dict]:
@@ -42,30 +43,27 @@ def replay(client: httpx.Client, url: str, body: dict) -> dict:
     calls: dict[int, dict] = {}
     with client.stream("POST", url, json=body) as r:
         r.raise_for_status()
-        for line in r.iter_lines():
-            if not line.startswith("data: ") or line == "data: [DONE]":
-                continue
-            event = json.loads(line[6:])
-            if event.get("usage"):
-                usage = event["usage"]
-            for choice in event.get("choices", []):
-                delta = choice.get("delta", {})
+        for chunk in chunks(r):
+            if chunk.usage:
+                usage = chunk.usage
+            for choice in chunk.choices:
+                delta = choice.delta
+                if delta is None:
+                    continue
                 got = False
-                for key, field in (
-                    ("content", "content"),
-                    ("reasoning", "reasoning"),
-                    ("reasoning_content", "reasoning"),
+                for field, value in (
+                    ("content", delta.content),
+                    ("reasoning", delta.reasoning),
+                    ("reasoning", delta.reasoning_content),
                 ):
-                    if delta.get(key):
-                        text[field] += delta[key]
+                    if value:
+                        text[field] += value
                         got = True
-                for call in delta.get("tool_calls") or []:
-                    slot = calls.setdefault(
-                        call.get("index", 0), {"name": "", "arguments": ""}
-                    )
-                    function = call.get("function") or {}
-                    slot["name"] += function.get("name") or ""
-                    slot["arguments"] += function.get("arguments") or ""
+                for call in delta.tool_calls or []:
+                    slot = calls.setdefault(call.index, {"name": "", "arguments": ""})
+                    if call.function:
+                        slot["name"] += call.function.name or ""
+                        slot["arguments"] += call.function.arguments or ""
                     got = True
                 if got:
                     now = time.perf_counter() - t0

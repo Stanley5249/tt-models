@@ -14,6 +14,7 @@ import json
 import time
 
 import httpx
+from api import achunks
 from quality import novel_text, tokenizer
 
 
@@ -33,11 +34,9 @@ async def stream(client, url, prompt, n, marks):
         "ignore_eos": True,
     }
     async with client.stream("POST", url + "/v1/completions", json=body) as r:
-        async for line in r.aiter_lines():
-            if line.startswith("data: ") and line != "data: [DONE]":
-                d = json.loads(line[6:])
-                if d["choices"] and d["choices"][0]["text"]:
-                    marks.append(time.perf_counter())
+        async for chunk in achunks(r):
+            if chunk.choices and chunk.choices[0].text:
+                marks.append(time.perf_counter())
 
 
 async def main():
