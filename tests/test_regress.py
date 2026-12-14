@@ -8,17 +8,49 @@ import suite
 import torch
 from serve.api import Engine
 
+DATA = Path(__file__).parent / "data"
 
-def run(kl: float, tok_s: list[float], facts: int) -> dict:
-    return {
-        "kl": {"short": {"4": {"kl": kl, "top1": 0.89, "positions": 337}}},
-        "replay": {"fix-bug": [{"overall_tok_s": t, "decode_tok_s": t} for t in tok_s]},
-        "quality": {
-            "retrieval": {"32768": {"facts": facts, "chains": 16}, "seconds": 9},
-            "math": {"seeds": {"0": {"correct": 23}, "1": {"correct": 22}}},
-            "coding": {"passed": 9, "of": 10},
-        },
-    }
+
+def run(kl: float, tok_s: list[float], facts: int) -> suite.Results:
+    replay = {"ttft_s": 12.2, "kept": 21}
+    seed = {"mean_tokens": 2400}
+    return suite.RESULTS.validate_python(
+        {
+            "kl": {"short": {"4": {"kl": kl, "top1": 0.89, "positions": 337}}},
+            "replay": {
+                "fix-bug": [
+                    {"overall_tok_s": t, "decode_tok_s": t, **replay} for t in tok_s
+                ]
+            },
+            "quality": {
+                "retrieval": {
+                    "32768": {
+                        "facts": facts,
+                        "chains": 16,
+                        "of": [150, 18],
+                        "first_s": 30.0,
+                    },
+                    "seconds": 9,
+                },
+                "math": {
+                    "of": 24,
+                    "mean_correct": 22.5,
+                    "seeds": {
+                        "0": {"correct": 23, **seed},
+                        "1": {"correct": 22, **seed},
+                    },
+                    "seconds": 600,
+                },
+                "coding": {"passed": 9, "of": 10},
+            },
+        }
+    )
+
+
+def test_a_quick_run_from_main_loads_as_a_baseline():
+    base = suite.RESULTS.validate_json((DATA / "results-qwen4-quick.json").read_bytes())
+    assert suite.metrics(base)["kl.short.w4"] == base["kl"]["short"]["4"]["kl"]
+    assert suite.compare(base, base, "quick") == []
 
 
 def test_metrics_take_replay_medians_and_skip_timings():

@@ -34,10 +34,15 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Literal, NotRequired, TypedDict
 
 import httpx
 import torch
+from accuracy.accuracy_results import COMPARE, KL, KL_BY_WIDTH
+from bench.bench_results import DECODE
+from pydantic import TypeAdapter
 from serve.api import Engine
+from serve.serve_results import COEXIST, QUALITY, REPLAY, Coexist, Quality
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -52,6 +57,47 @@ HEARTBEAT = 60.0  # seconds between progress lines of a running step
 POLL = 5.0  # seconds between checks of a running step
 # An engine step, prefill chunks included, takes at most a few seconds; warm-up is not a step.
 STALL_AFTER = 300.0
+
+
+class Step(TypedDict):
+    exit: int
+    seconds: float
+    reason: NotRequired[str]  # why the suite stopped the step
+
+
+class ReplayRun(TypedDict):
+    overall_tok_s: float
+    decode_tok_s: float
+    ttft_s: float
+    kept: int
+
+
+class Results(TypedDict, total=False):
+    """results.json. Each key is set by the step that measures it, so a run has a subset."""
+
+    tier: str
+    commit: str
+    dirty: bool
+    model: str
+    serve_args: list[str]
+    pythonpath: str
+    steps: dict[str, Step]
+    kl: dict[str, dict[str, KL]]  # text -> width -> KL
+    kl_rows: list[float]  # Gemma's KL per position
+    decode: dict[str, float]  # "b{batch}-{mode}" -> mean ms
+    decode_tokens: list[list[list[int]]]
+    serve_check: str  # the last line of its output
+    replay: dict[str, list[ReplayRun]]
+    quality: Quality
+    capacity: Quality
+    coexist: Coexist
+    seconds: int
+    failed: list[str]
+    same_logits: dict[str, float | bool]
+    worse: list[str]
+
+
+RESULTS = TypeAdapter(Results)
 
 
 class Server:
@@ -206,7 +252,7 @@ class Suite:
     def __init__(self, out: Path, tier: str, src: Path):
         self.out = out
         self.tier = tier
-        self.results: dict = {
+        self.results: Results = {
             "tier": tier,
             "commit": git(src, "rev-parse", "HEAD"),
             "dirty": bool(git(src, "status", "--porcelain", "--untracked-files=no")),
@@ -317,7 +363,9 @@ class Suite:
                 str(out),
             )
             if out.exists():
-                self.results.setdefault("kl", {})[text] = json.loads(out.read_text())
+                self.results.setdefault("kl", {})[text] = KL_BY_WIDTH.validate_json(
+                    out.read_bytes()
+                )
 
     def gemma_kl(self, offsets: list[str]) -> None:
         busy()
@@ -333,7 +381,7 @@ class Suite:
             str(out),
         )
         if out.exists():
-            rows = json.loads(out.read_text())["rows"]
+            rows = COMPARE.validate_json(out.read_bytes())["rows"]
             self.results.setdefault("kl", {})["gemma"] = {
                 "1": {
                     "positions": len(rows),
@@ -350,7 +398,7 @@ class Suite:
             "decode-gemma", "bench/decode.py", "--batches", "1", "4", "--out", str(out)
         )
         if out.exists():
-            rows = json.loads(out.read_text())
+            rows = DECODE.validate_json(out.read_bytes())
             self.results["decode"] = {
                 f"b{r['batch']}-{r['mode']}": r["mean_ms"] for r in rows
             }
@@ -382,7 +430,7 @@ class Suite:
         )
         if not path.exists():
             return
-        rows = json.loads(path.read_text())["requests"]
+        rows = REPLAY.validate_json(path.read_bytes())["requests"]
         wall = sum(r["total"] for r in rows)
         ttft = sum(r["ttft"] for r in rows)
         out = sum(r["output"] for r in rows)
@@ -397,19 +445,21 @@ class Suite:
             }
         )
 
-    def quality(self, url: str, name: str, *args: str) -> None:
+    def quality(
+        self, url: str, name: Literal["quality", "capacity"], *args: str
+    ) -> None:
         path = self.out / f"{name}.json"
         self.run(name, "serve/quality.py", "--url", url, "--out", str(path), *args)
         if path.exists():
-            q = json.loads(path.read_text())
+            q = QUALITY.validate_json(path.read_bytes())
             q.get("retrieval", {}).pop("rows", None)
             self.results[name] = q
 
     def coexist(self, url: str) -> None:
-        text = self.run("coexist", "serve/coexist.py", "--url", url)
-        lines = [x for x in text.splitlines() if x.startswith("{")]
-        if lines:
-            self.results["coexist"] = json.loads(lines[-1])
+        path = self.out / "coexist.json"
+        self.run("coexist", "serve/coexist.py", "--url", url, "--out", str(path))
+        if path.exists():
+            self.results["coexist"] = COEXIST.validate_json(path.read_bytes())
 
 
 def _pump(
@@ -436,7 +486,7 @@ def git(where: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def metrics(results: dict) -> dict[str, float]:
+def metrics(results: Results) -> dict[str, float]:
     """The comparable numbers of a run, flattened, with the replay runs as medians."""
     flat: dict[str, float] = {}
     for text, widths in results.get("kl", {}).items():
@@ -448,8 +498,10 @@ def metrics(results: dict) -> dict[str, float]:
             flat[f"replay.{session}.{key}"] = statistics.median(r[key] for r in runs)
     for key, ms in results.get("decode", {}).items():
         flat[f"decode_ms.{key}"] = ms
-    for name in ("quality", "capacity"):
-        q = results.get(name, {})
+    for name, q in (
+        ("quality", results.get("quality", Quality())),
+        ("capacity", results.get("capacity", Quality())),
+    ):
         for length, r in q.get("retrieval", {}).items():
             if not isinstance(r, dict):
                 continue
@@ -477,7 +529,7 @@ def verdict(key: str, base: float, new: float, tier: str) -> str:
     return "worse" if new < base - 1 else ""
 
 
-def compare(results: dict, base: dict, tier: str) -> list[str]:
+def compare(results: Results, base: Results, tier: str) -> list[str]:
     new_m, base_m = metrics(results), metrics(base)
     worse = []
     print(f"\n{'metric':42} {'baseline':>10} {'this run':>10}")
@@ -489,10 +541,12 @@ def compare(results: dict, base: dict, tier: str) -> list[str]:
     return worse
 
 
-def same_logits(out: Path, base: Path, results: dict, base_results: dict) -> dict:
+def same_logits(
+    out: Path, base: Path, results: Results, base_results: Results
+) -> dict[str, float | bool]:
     """KL(baseline device logits || this run's) per Qwen4 text, 0 for bit-identical logits; for
     Gemma, whether every row's KL and every decoded token repeat."""
-    found: dict = {}
+    found: dict[str, float | bool] = {}
     for key in ("kl_rows", "decode_tokens"):
         if key in results and key in base_results:
             found[key] = results[key] == base_results[key]
@@ -634,7 +688,7 @@ def main() -> None:
     suite.results["failed"] = suite.failed
     worse: list[str] = []
     if args.baseline:
-        base = json.loads((args.baseline / "results.json").read_text())
+        base = RESULTS.validate_json((args.baseline / "results.json").read_bytes())
         worse = compare(suite.results, base, args.tier)
         suite.results["same_logits"] = same_logits(
             args.out, args.baseline, suite.results, base

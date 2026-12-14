@@ -25,8 +25,12 @@ import json
 import time
 from pathlib import Path
 from types import MethodType
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from accuracy_results import KL
 
 SNAPSHOT = "Qwen/Qwen4-35B-A3B"
 REVISION = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
@@ -140,7 +144,7 @@ def device(args: argparse.Namespace) -> None:
     entries = torch.load(args.path)
     longest = max(len(e["ids"]) for e in entries)
     cache = Path("cache/qwen4") / cache_revision(root)
-    results = {}
+    results: dict[str, KL] = {}
     with open_n300(trace_region_size=400_000_000) as mesh:
         model = Qwen4TT(
             mesh,

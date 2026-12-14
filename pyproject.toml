@@ -91,7 +91,7 @@ project-includes = ["src", "scripts", "tests"]
 # attributes; treat it as untyped rather than report every op.
 replace-imports-with-any = ["ttnn", "ttnn.*"]
 # Resolve local helpers the same way scripts and pytest do.
-search-path = ["src", "scripts", "scripts/accuracy", "scripts/serve", "tests"]
+search-path = ["src", "scripts", "scripts/accuracy", "scripts/bench", "scripts/serve", "tests"]
 sub-config = [
   { matches = "src/tt_models/common/checkpoint.py", preset = "strict" },
   { matches = "src/tt_models/common/device.py", preset = "strict" },

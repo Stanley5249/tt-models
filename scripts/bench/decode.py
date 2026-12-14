@@ -20,6 +20,7 @@ import statistics
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 import ttnn
@@ -27,6 +28,9 @@ import ttnn
 from tt_models.common.mesh import open_n300
 from tt_models.models.gemma4.config import Precision
 from tt_models.models.gemma4.model import GREEDY, LOGITS, SAMPLE, Gemma4TT
+
+if TYPE_CHECKING:
+    from bench_results import Decode
 
 KINDS = {"greedy": GREEDY, "logits": LOGITS, "sample": SAMPLE}
 
@@ -46,7 +50,8 @@ def main() -> int:
     args = ap.parse_args()
     kind = KINDS[args.kind]
     rows = max(args.batches)
-    results, equal = [], True
+    results: list[Decode] = []
+    equal = True
     with open_n300(trace_region_size=100_000_000) as mesh:
         model = Gemma4TT(
             mesh,
@@ -91,7 +96,7 @@ def main() -> int:
                     times.append(time.perf_counter() - t0)
                     produced.append(tokens.tolist())
                 ms = [t * 1e3 for t in times[args.warmup :]]
-                row = {
+                row: Decode = {
                     "batch": batch,
                     "kind": args.kind,
                     "mode": mode,

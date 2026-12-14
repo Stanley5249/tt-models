@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 import torch
+from accuracy_results import Compare, Metrics, Row
 from transformers import AutoTokenizer
 
 from tt_models.models.gemma4.checkpoint import Checkpoint
@@ -75,7 +76,7 @@ def reference_logits(
     return logits
 
 
-def metrics(tt: torch.Tensor, ref: torch.Tensor) -> dict[str, bool | int | float]:
+def metrics(tt: torch.Tensor, ref: torch.Tensor) -> Metrics:
     tt, ref = tt.float(), ref.float()
     pcc = torch.corrcoef(torch.stack([tt, ref]))[0, 1].item()
     t5, r5 = tt.topk(5).indices, ref.topk(5).indices
@@ -163,7 +164,7 @@ def main():
     from tt_models.models.gemma4.config import Precision
     from tt_models.models.gemma4.model import LOGITS, Gemma4TT
 
-    rows = []
+    rows: list[Row] = []
     with open_n300(trace_region_size=200_000_000 if args.trace else 0) as mesh:
         t0 = time.time()
         model = Gemma4TT(
@@ -235,11 +236,8 @@ def main():
         print(json.dumps(r))
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(
-            json.dumps(
-                {"args": vars(args) | {"out": str(args.out)}, "rows": rows}, indent=1
-            )
-        )
+        result: Compare = {"args": vars(args) | {"out": str(args.out)}, "rows": rows}
+        args.out.write_text(json.dumps(result, indent=1))
 
 
 if __name__ == "__main__":

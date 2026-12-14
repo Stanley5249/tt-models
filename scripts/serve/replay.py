@@ -22,10 +22,13 @@ import gzip
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from api import chunks
+
+if TYPE_CHECKING:
+    from serve_results import Replay, Request
 
 
 def load(path: Path) -> list[dict]:
@@ -120,7 +123,7 @@ def main():
     args = ap.parse_args()
     requests = load(args.session)[: args.limit or None]
     replies: dict[int, dict] = {}  # message index -> the server's assistant turn there
-    rows: list[dict[str, Any]] = []
+    rows: list[Request] = []
     with httpx.Client(timeout=1800) as client:
         for i, rec in enumerate(requests):
             body = dict(rec["request"])
@@ -142,16 +145,17 @@ def main():
                 kept = message is not None
                 if message is not None:
                     replies[at] = message
-            row: dict[str, Any] = {
-                "prompt": got.get("prompt_tokens"),
-                "output": got.get("completion_tokens"),
+            output = got["completion_tokens"]
+            decode = (got["last"] or 0) - (got["first"] or 0)
+            row: Request = {
+                "prompt": got["prompt_tokens"],
+                "output": output,
                 "captured": rec["completion_tokens"],
                 "ttft": got["first"],
                 "total": got["total"],
                 "kept": kept,
+                "decode_tps": (output - 1) / decode if decode > 0 else None,
             }
-            decode = (got["last"] or 0) - (got["first"] or 0)
-            row["decode_tps"] = (row["output"] - 1) / decode if decode > 0 else None
             rows.append(row)
             tps = f"{row['decode_tps']:6.1f}" if row["decode_tps"] else "     -"
             print(
@@ -169,9 +173,8 @@ def main():
     )
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(
-            json.dumps({"session": str(args.session), "requests": rows}, indent=1)
-        )
+        result: Replay = {"session": str(args.session), "requests": rows}
+        args.out.write_text(json.dumps(result, indent=1))
 
 
 if __name__ == "__main__":
