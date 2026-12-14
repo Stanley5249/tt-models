@@ -49,7 +49,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import httpx
-from api import Chunk, chunks, metrics, wait_idle
+from api import Chunk, Completion, Tokens, chunks, metrics, wait_idle
+from pydantic import BaseModel
 
 from tt_models.models.gemma4.checkpoint import resolve_snapshot
 
@@ -69,10 +70,12 @@ TIE = 2.0
 TOP = 5
 
 
-def post(url: str, path: str, body: Mapping[str, object]):
+def post[M: BaseModel](
+    url: str, path: str, body: Mapping[str, object], response: type[M]
+) -> M:
     r = httpx.post(f"{url}{path}", json=body, timeout=900)
     r.raise_for_status()
-    return r.json()
+    return response.model_validate_json(r.content)
 
 
 @contextmanager
@@ -106,7 +109,7 @@ def chat(
         **GREEDY,
         **extra,
     }
-    return post(url, "/v1/chat/completions", body)["choices"][0]["token_ids"]
+    return post(url, "/v1/chat/completions", body, Completion).token_ids
 
 
 def complete(
@@ -120,7 +123,7 @@ def complete(
         **GREEDY,
         **extra,
     }
-    return post(url, "/v1/completions", body)["choices"][0]["token_ids"]
+    return post(url, "/v1/completions", body, Completion).token_ids
 
 
 def prefix_hits(url: str) -> float:
@@ -174,8 +177,11 @@ def compare(name: str, ref: list[int], got: list[int], need: int | None = None) 
 
 def tokens(url: str, text: str, *, bos: bool) -> list[int]:
     ids = post(
-        url, "/tokenize", {"model": MODEL, "prompt": text, "add_special_tokens": False}
-    )["tokens"]
+        url,
+        "/tokenize",
+        {"model": MODEL, "prompt": text, "add_special_tokens": False},
+        Tokens,
+    ).tokens
     return ([2] if bos else []) + ids  # 2 is Gemma's <bos>
 
 
@@ -199,7 +205,8 @@ def chat_ids(url: str, prompt: str) -> list[int]:
             "messages": [{"role": "user", "content": prompt}],
             "add_generation_prompt": True,
         },
-    )["tokens"]
+        Tokens,
+    ).tokens
 
 
 def top_logprobs(
@@ -214,10 +221,12 @@ def top_logprobs(
         "return_tokens_as_token_ids": True,
         **GREEDY,
     }
-    choice = post(url, "/v1/completions", body)["choices"][0]
+    logprobs = post(url, "/v1/completions", body, Completion).choices[0].logprobs
+    if logprobs is None:
+        raise ValueError("the response has no logprobs")
     return [
         {int(k.split(":")[1]): v for k, v in cands.items()}
-        for cands in choice["logprobs"]["top_logprobs"]
+        for cands in logprobs.top_logprobs
     ]
 
 
@@ -318,10 +327,11 @@ def check_prefix(url: str):
         url,
         "/v1/chat/completions",
         {"model": MODEL, "messages": turn1, "max_tokens": 64, **GREEDY},
-    )["choices"][0]["message"]
+        Completion,
+    ).message
     turn2 = [
         *turn1,
-        {"role": "assistant", "content": answer.get("content") or ""},
+        {"role": "assistant", "content": answer.content or ""},
         {"role": "user", "content": "Now name one function that touches the KV cache."},
     ]
     h0 = prefix_hits(url)
@@ -519,14 +529,11 @@ def check_tools(url: str):
                 "tool_choice": choice,
                 "chat_template_kwargs": {"enable_thinking": thinking},
             }
-            choice0 = post(url, "/v1/chat/completions", body)["choices"][0]
-            calls = choice0["message"].get("tool_calls") or []
-            names = [c["function"]["name"] for c in calls]
-            args_ok = all(
-                isinstance(json.loads(c["function"]["arguments"]), dict) for c in calls
-            )
+            response = post(url, "/v1/chat/completions", body, Completion)
+            message, finish = response.message, response.choices[0].finish_reason
+            names = [c.name for c in message.tool_calls]
             if want is None:
-                good = not calls and bool(choice0["message"].get("content"))
+                good = not names and bool(message.content)
             else:
                 if isinstance(choice, str):
                     good = bool(names) and set(names) <= (
@@ -534,9 +541,9 @@ def check_tools(url: str):
                     )
                 else:  # a named choice allows exactly one call, to that tool
                     good = names == [want]
-                good &= args_ok
+                good &= all(c.has_object_arguments for c in message.tool_calls)
                 # OpenAI (and vLLM) finish a forced named call with "stop"
-                good &= choice0["finish_reason"] in (
+                good &= finish in (
                     ("tool_calls",)
                     if isinstance(choice, str)
                     else ("stop", "tool_calls")
@@ -545,8 +552,7 @@ def check_tools(url: str):
             print(
                 f"[{'OK' if good else 'DIFF'}] {label}, thinking "
                 f"{'on' if thinking else 'off'}: "
-                f"{names or repr((choice0['message'].get('content') or '')[:60])} "
-                f"({choice0['finish_reason']})",
+                f"{names or repr((message.content or '')[:60])} ({finish})",
                 flush=True,
             )
             ok &= good
