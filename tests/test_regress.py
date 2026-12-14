@@ -1,7 +1,7 @@
 import json
 import subprocess
 import sys
-import time
+import threading
 from pathlib import Path
 from typing import override
 
@@ -259,22 +259,46 @@ def test_step_stops_when_the_server_exits(
 def test_an_interrupted_suite_stops_its_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Ctrl-C kills the step, reaps it and keeps the output it printed."""
+    """Ctrl-C while output is still pending kills the step, reaps it and keeps the output."""
+    # Exits on its own, so a missing kill fails the test instead of hanging it.
     (tmp_path / "client.py").write_text(
-        "import time\nprint('started')\ntime.sleep(60)\n"
+        "import sys, time\nsys.stdout.write('first\\nsecond\\n')\nsys.stdout.flush()\n"
+        "time.sleep(10)\n"
     )
     monkeypatch.setattr(suite, "SCRIPTS", tmp_path)
     monkeypatch.setattr(suite, "git", lambda *_: "")
+    logged_first, killed = threading.Event(), threading.Event()
     started: list[subprocess.Popen] = []
+    pump = suite._pump
+
+    def slow_pump(stream, log, lock, name, keep) -> None:
+        def lines():
+            for i, line in enumerate(stream):
+                if name is not None and i == 1:
+                    # "first" is in the log; hold "second" until the step is killed
+                    logged_first.set()
+                    killed.wait(timeout=10)
+                yield line
+
+        pump(lines(), log, lock, name, keep)
 
     def interrupt(_self: suite.Suite, _name: str, proc: subprocess.Popen, *_) -> None:
         started.append(proc)
-        time.sleep(1)  # let the step print
+        kill = proc.kill
+
+        def kill_and_signal() -> None:
+            kill()
+            killed.set()
+
+        proc.kill = kill_and_signal
+        assert logged_first.wait(timeout=10)
         raise KeyboardInterrupt
 
+    monkeypatch.setattr(suite, "_pump", slow_pump)
     monkeypatch.setattr(suite.Suite, "watch", interrupt)
     with pytest.raises(KeyboardInterrupt):
         suite.Suite(tmp_path, "quick", tmp_path).run("client", "client.py")
-    assert started[0].returncode is not None
+    assert killed.is_set()
+    assert started[0].returncode is not None  # reaped by run, not by this test
     assert started[0].returncode != 0
-    assert "started" in (tmp_path / "client.txt").read_text()
+    assert (tmp_path / "client.txt").read_text() == "first\nsecond\n"
