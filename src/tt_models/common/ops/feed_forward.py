@@ -151,23 +151,18 @@ class FeedForwardOp:
         routing: ttnn.Tensor | None,
         gate_up: ttnn.Tensor,
         down: ttnn.Tensor,
-        first: int = 0,
         tail: Tail | None = None,
         router: DecodeRouter | None = None,
         fetch: tuple[Prefetcher, Item, Item] | None = None,
         claim: Prefetcher | None = None,
-        memory_config: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
-        exchange: bool = False,
     ):
-        """x [1, 1, T, H] bf16 TILE (T <= 64), or with a tail a `row_tiles` tensor. routing [1, 1,
-        >= T, E] bf16 ROW_MAJOR (zeros where not selected) or None; `first` is the routing row
-        of token 0.
+        """x: one `row_tiles` tile row of tokens. routing [1, 1, >= T, E] bf16 ROW_MAJOR (zeros
+        where not selected) or None.
 
-        Returns this chip's partial output [1, 1, T, H] bf16 TILE. With a tail, the partials of
-        both chips are added and the list of the tail's outputs is returned. A `DecodeRouter` runs
-        next to the program, on idle cores. fetch: (prefetcher, item of gate_up, item of down).
-        claim: the `Prefetcher` that must not read while the workers do. exchange: without a tail,
-        add both chips' partials into the output, a `row_tiles` tensor like x.
+        Returns the sum of both chips' outputs, a `row_tiles` tensor like x, or with a tail the list
+        of the tail's outputs. A `DecodeRouter` runs next to the program, on idle cores. fetch:
+        (prefetcher, item of gate_up, item of down). claim: the `Prefetcher` that must not read
+        while the workers do.
         """
         if fetch and self.down_stride != self.stride:
             raise ValueError("compact down blocks do not support prefetch")
@@ -180,7 +175,7 @@ class FeedForwardOp:
                     ttnn.bfloat16,
                     x.layout,
                     self.place.mesh,
-                    memory_config,
+                    ttnn.L1_MEMORY_CONFIG,
                 )
             ]
         io = [x, gate_up, down] + (tail.io() if tail else [])
@@ -207,8 +202,6 @@ class FeedForwardOp:
                 chip,
                 workers,
                 hub,
-                first,
-                exchange or tail is not None,
             ),
         )
         return outs if tail else outs[0]
@@ -227,14 +220,9 @@ class FeedForwardOp:
         chip: int,
         workers: Workers,
         hub_core: ttnn.CoreCoord,
-        first: int,
-        exchange: bool,
     ):
         out = outs[0]
-        # `rows` tile rows of `height` tokens
-        height = tile_rows(x)
-        tokens = x.shape[2] if not exchange and x.layout == ttnn.TILE_LAYOUT else height
-        rows = -(-tokens // height)
+        height = tile_rows(x)  # tokens in the one tile row of x
         place = self.place
         # Every buffer exists on every core at the same address, so multicasts may cover the grid.
         everywhere = place.everywhere
@@ -247,35 +235,31 @@ class FeedForwardOp:
         k_max = batch * self.i_t
         depth = 2 if height < 16 else 1  # units of gate/up weights, as L1 permits
         cbs = [
-            cb(self.CB_X, rows * self.h_t, bf16, everywhere, rows=height),
+            cb(self.CB_X, self.h_t, bf16, everywhere, rows=height),
             fetch[0].buffer(self.CB_GU)
             if fetch
             else cb(self.CB_GU, depth * self.gu_tiles, self.dtype, everywhere),
-            cb(self.CB_RW, 4 * rows, bf16, everywhere, rows=height),
+            cb(self.CB_RW, 4, bf16, everywhere, rows=height),
             cb(self.CB_CTL, 4, ttnn.uint32, everywhere, 32),
-            cb(self.CB_H, 4 * rows, bf16, everywhere, rows=height),
-            cb(self.CB_HM, rows * k_max, bf16, everywhere, rows=height),
+            cb(self.CB_H, 4, bf16, everywhere, rows=height),
+            cb(self.CB_HM, k_max, bf16, everywhere, rows=height),
             fetch[0].buffer(self.CB_D)
             if fetch
             else cb(self.CB_D, batch * self.d_tiles, self.dtype, everywhere),
-            cb(self.CB_ACC, rows * DOWN_COLS, ttnn.float32, everywhere, rows=height),
-            cb(self.CB_ROUTE, tokens, bf16, everywhere, 2 * max(16, self.experts)),
+            cb(self.CB_ACC, DOWN_COLS, ttnn.float32, everywhere, rows=height),
+            cb(self.CB_ROUTE, height, bf16, everywhere, 2 * max(16, self.experts)),
             cb(self.CB_LIST, 1, ttnn.uint32, everywhere, self._list_bytes()),
-            cb(self.CB_OUT, max(4, rows) * DOWN_COLS, bf16, everywhere, rows=height),
+            cb(self.CB_OUT, 4 * DOWN_COLS, bf16, everywhere, rows=height),
         ]
         sems = [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, everywhere, 0)
             for i in range(4)
         ]
-        gate = [0, 0]
-        ex = None
-        if exchange:
-            ex = Exchange(place, self.down_workers, DOWN_COLS, height)
-            cbs += ex.buffers()
-            sems += ex.semaphores()
-            gate = ex.gateway_args(chip)
+        ex = Exchange(place, self.down_workers, DOWN_COLS, height)
+        cbs += ex.buffers()
+        sems += ex.semaphores()
         defines = (
-            (ex.defines() if ex else [])
+            ex.defines()
             + [
                 ("MM_FIDELITY", f"MathFidelity::{self.fidelity.name}"),
                 ("TILE_H", str(height)),
@@ -309,7 +293,6 @@ class FeedForwardOp:
             sems += router.semaphores(place)
         program = ttnn.ProgramDescriptor(kernels=[], semaphores=sems, cbs=cbs)
         common = [
-            rows,
             self.h_t,
             self.i_t,
             self.experts,
@@ -320,12 +303,10 @@ class FeedForwardOp:
             place.banks,
             place.per_bank,
             TILE_BYTES[self.dtype],
-            tokens,
             int(self.routed),
             hub.x,
             hub.y,
-            int(exchange),
-            *gate,
+            *ex.gateway_args(chip),
         ]
         reader_ct = common + accessor_args(route)
         writer_ct = common + accessor_args(out) + tail_ct
@@ -341,7 +322,6 @@ class FeedForwardOp:
                 bank,
                 w,
                 q,
-                first,
             ]
             writer_rt[core] = [out.buffer_address(), bank, w, q] + tail_rt
             compute_rt[core] = [
@@ -357,7 +337,7 @@ class FeedForwardOp:
                 compute_rt[core] += [
                     item.first[q] % prefetcher.slots * SLOT for item in (gu, d)
                 ]
-        hub_rt = {hub_core: [x.buffer_address(), route.buffer_address(), first]}
+        hub_rt = {hub_core: [x.buffer_address(), route.buffer_address()]}
         kernels = place.stream_kernels(
             workers,
             "ff_reader.cpp",
@@ -395,7 +375,6 @@ class FeedForwardOp:
             )
         if router is not None:
             kernels += router.kernels(place, chip)
-        if ex:
-            kernels += ex.kernels(program, chip)
+        kernels += ex.kernels(program, chip)
         program.kernels = kernels
         return program

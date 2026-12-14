@@ -3,15 +3,15 @@
 #include <cstdint>
 #include "rows.hpp"
 
-constexpr uint32_t CB_X = 0;      // [ROWS, H_T] input, multicast by the hub
+constexpr uint32_t CB_X = 0;      // [1, H_T] input, multicast by the hub
 constexpr uint32_t CB_GU = 1;     // gate/up units of this worker
 constexpr uint32_t CB_RW = 2;     // routing weight tiles of a unit's expert
 constexpr uint32_t CB_CTL = 3;    // per batch: (units of this worker, experts), experts 0 ends
 constexpr uint32_t CB_H = 4;      // this worker's intermediates on their way to the hub
-constexpr uint32_t CB_HM = 5;     // [ROWS, K] all intermediates of a batch, multicast by the hub
+constexpr uint32_t CB_HM = 5;     // [1, K] all intermediates of a batch, multicast by the hub
 constexpr uint32_t CB_D = 6;      // [K, DC] down blocks of a batch
-constexpr uint32_t CB_ACC = 7;    // [ROWS, DC] fp32 running output
-constexpr uint32_t CB_ROUTE = 8;  // [TOKENS, E] dense bf16 routing weights
+constexpr uint32_t CB_ACC = 7;    // [1, DC] fp32 running output
+constexpr uint32_t CB_ROUTE = 8;  // [TILE_H, E] dense bf16 routing weights
 constexpr uint32_t CB_LIST = 9;   // reader to writer: the number of selected experts, then their ids
 constexpr uint32_t CB_OUT = 16;
 
@@ -20,25 +20,23 @@ constexpr uint32_t SEM_CNT = 1;  // hub: h units received
 constexpr uint32_t SEM_H = 2;    // workers: number of h batches multicast
 constexpr uint32_t SEM_ACK = 3;  // hub: workers that finished reading the previous h batch
 
-constexpr uint32_t ROWS = get_compile_time_arg_val(0);
-constexpr uint32_t H_T = get_compile_time_arg_val(1);
-constexpr uint32_t I_T = get_compile_time_arg_val(2);
-constexpr uint32_t E = get_compile_time_arg_val(3);
-constexpr uint32_t BATCH = get_compile_time_arg_val(4);   // experts per batch
-constexpr uint32_t STRIDE = get_compile_time_arg_val(5);  // workers
-constexpr uint32_t DOWN_WORKERS = get_compile_time_arg_val(6);
-constexpr uint32_t DC = get_compile_time_arg_val(7);  // output column tiles per down worker
-constexpr uint32_t BANKS = get_compile_time_arg_val(8);
-constexpr uint32_t PER_BANK = get_compile_time_arg_val(9);
-constexpr uint32_t W_TILE = get_compile_time_arg_val(10);
-constexpr uint32_t TOKENS = get_compile_time_arg_val(11);
-constexpr bool ROUTED = get_compile_time_arg_val(12) == 1;
-constexpr uint32_t HUB_X = get_compile_time_arg_val(13);
-constexpr uint32_t HUB_Y = get_compile_time_arg_val(14);
-constexpr bool EXCHANGE = get_compile_time_arg_val(15) == 1;  // add the partial output of the other chip
-constexpr uint32_t GATE_X = get_compile_time_arg_val(16);
-constexpr uint32_t GATE_Y = get_compile_time_arg_val(17);
-constexpr uint32_t NEXT_CT = 18;
+// x is one tile row of TILE_H tokens.
+constexpr uint32_t H_T = get_compile_time_arg_val(0);
+constexpr uint32_t I_T = get_compile_time_arg_val(1);
+constexpr uint32_t E = get_compile_time_arg_val(2);
+constexpr uint32_t BATCH = get_compile_time_arg_val(3);   // experts per batch
+constexpr uint32_t STRIDE = get_compile_time_arg_val(4);  // workers
+constexpr uint32_t DOWN_WORKERS = get_compile_time_arg_val(5);
+constexpr uint32_t DC = get_compile_time_arg_val(6);  // output column tiles per down worker
+constexpr uint32_t BANKS = get_compile_time_arg_val(7);
+constexpr uint32_t PER_BANK = get_compile_time_arg_val(8);
+constexpr uint32_t W_TILE = get_compile_time_arg_val(9);
+constexpr bool ROUTED = get_compile_time_arg_val(10) == 1;
+constexpr uint32_t HUB_X = get_compile_time_arg_val(11);
+constexpr uint32_t HUB_Y = get_compile_time_arg_val(12);
+constexpr uint32_t GATE_X = get_compile_time_arg_val(13);  // the exchange with the other chip
+constexpr uint32_t GATE_Y = get_compile_time_arg_val(14);
+constexpr uint32_t NEXT_CT = 15;
 constexpr uint32_t GU_T = 2 * H_T;
 constexpr uint32_t D_T = I_T * DC;
 constexpr uint32_t TB = BF16_TILE;
@@ -72,7 +70,7 @@ FORCE_INLINE uint32_t selected_experts(volatile tt_l1_ptr uint16_t* route, Exper
 #ifdef ROUTE_LIST
     constexpr uint32_t WORDS = (E + 31) / 32;
     uint32_t bits[WORDS] = {};
-    for (uint32_t t = 0; t < TOKENS; ++t) {
+    for (uint32_t t = 0; t < TILE_H; ++t) {
         volatile tt_l1_ptr uint16_t* row = route + t * E + ROUTE_LIST;
         const uint32_t k = row[0];
         for (uint32_t i = 1; i <= k; ++i) {
@@ -88,7 +86,7 @@ FORCE_INLINE uint32_t selected_experts(volatile tt_l1_ptr uint16_t* route, Exper
     return n;
 #endif
     for (uint32_t e = 0; e < E; ++e) {
-        for (uint32_t t = 0; t < TOKENS; ++t) {
+        for (uint32_t t = 0; t < TILE_H; ++t) {
             if (route_weight(route, t, e) != 0) {
                 list[n++] = e;
                 break;
@@ -98,13 +96,13 @@ FORCE_INLINE uint32_t selected_experts(volatile tt_l1_ptr uint16_t* route, Exper
     return n;
 }
 
-// Reads the routing rows of tokens first .. first + TOKENS - 1 into CB_ROUTE (scratch, never pushed).
+// Reads the routing rows of the TILE_H tokens into CB_ROUTE (scratch, never pushed).
 template <typename Accessor>
-FORCE_INLINE volatile tt_l1_ptr uint16_t* read_routing(const Accessor& s, uint32_t first) {
+FORCE_INLINE volatile tt_l1_ptr uint16_t* read_routing(const Accessor& s) {
     const uint32_t base = get_write_ptr(CB_ROUTE);
     if constexpr (ROUTED) {
-        for (uint32_t t = 0; t < TOKENS; ++t) {
-            noc_async_read(s.get_noc_addr(first + t), base + t * 2 * E, 2 * E);
+        for (uint32_t t = 0; t < TILE_H; ++t) {
+            noc_async_read(s.get_noc_addr(t), base + t * 2 * E, 2 * E);
         }
         noc_async_read_barrier();
     }

@@ -27,9 +27,9 @@ void kernel_main() {
         tail.load();
     }
 #endif
-    cb_reserve_back(CB_X, ROWS * H_T);
+    cb_reserve_back(CB_X, H_T);
     noc_semaphore_wait(x_ready, 1);
-    cb_push_back(CB_X, ROWS * H_T);
+    cb_push_back(CB_X, H_T);
 
     cb_wait_front(CB_LIST, 1);
     volatile tt_l1_ptr ExpertId* list = reinterpret_cast<volatile tt_l1_ptr ExpertId*>(get_read_ptr(CB_LIST));
@@ -41,23 +41,19 @@ void kernel_main() {
         const uint32_t k = nb * I_T;
         for (uint32_t i = 0; i < nb; ++i) {
             for_my_units(list[b + i], bank, w, seen, [&](uint32_t c, uint32_t) {
-                cb_wait_front(CB_H, ROWS);
-                const uint32_t src = get_read_ptr(CB_H);
-                for (uint32_t r = 0; r < ROWS; ++r) {
-                    noc_async_write(
-                        src + r * TB, get_noc_addr(HUB_X, HUB_Y, hm + (r * k + i * I_T + c) * TB), TB);
-                }
+                cb_wait_front(CB_H, 1);
+                noc_async_write(get_read_ptr(CB_H), get_noc_addr(HUB_X, HUB_Y, hm + (i * I_T + c) * TB), TB);
                 noc_async_write_barrier();  // the data is in place before it is counted
                 noc_semaphore_inc(hub_cnt, 1);
-                cb_pop_front(CB_H, ROWS);
+                cb_pop_front(CB_H, 1);
             });
         }
         ++batches;
         if (q < DOWN_WORKERS) {
-            cb_reserve_back(CB_HM, ROWS * BATCH * I_T);
-            {            noc_semaphore_wait_min(h_ready, batches);}
-            cb_push_back(CB_HM, ROWS * BATCH * I_T);
-            cb_reserve_back(CB_HM, ROWS * BATCH * I_T);  // the compute kernel is done with this batch
+            cb_reserve_back(CB_HM, BATCH * I_T);
+            noc_semaphore_wait_min(h_ready, batches);
+            cb_push_back(CB_HM, BATCH * I_T);
+            cb_reserve_back(CB_HM, BATCH * I_T);  // the compute kernel is done with this batch
         } else {
             noc_semaphore_wait_min(h_ready, batches);
         }
@@ -66,22 +62,18 @@ void kernel_main() {
     noc_semaphore_set(x_ready, 0);
     noc_semaphore_set(h_ready, 0);
     if (q < DOWN_WORKERS) {
-        if constexpr (EXCHANGE) {
-            exchange_partials(q, DC, GATE_X, GATE_Y);
-        }
+        exchange_partials(q, DC, GATE_X, GATE_Y);
 #if TAIL > 0
         tail.run(HUB_X, HUB_Y, CB_OUT);
 #else
         const auto s_out = TensorAccessor(out_args, out_addr, TB);
-        cb_wait_front(CB_OUT, ROWS * DC);
+        cb_wait_front(CB_OUT, DC);
         uint32_t p = get_read_ptr(CB_OUT);
-        for (uint32_t r = 0; r < ROWS; ++r) {
-            for (uint32_t c = 0; c < DC; ++c, p += TB) {
-                noc_async_write(p, s_out.get_noc_addr(r * H_T + q * DC + c), TB);
-            }
+        for (uint32_t c = 0; c < DC; ++c, p += TB) {
+            noc_async_write(p, s_out.get_noc_addr(q * DC + c), TB);
         }
         noc_async_write_barrier();
-        cb_pop_front(CB_OUT, ROWS * DC);
+        cb_pop_front(CB_OUT, DC);
 #endif
     }
     noc_async_atomic_barrier();

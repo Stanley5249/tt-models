@@ -24,11 +24,11 @@ void kernel_main() {
     const auto s_r = TensorAccessor(r_args, route_addr, 2 * E);
 
     const uint32_t x = get_write_ptr(CB_X);
-    const uint32_t src = local_input<TB>(x_args, x_addr, x, ROWS * H_T);
-    noc_async_write_multicast(src, get_noc_multicast_addr(X0, Y0, X1, Y1, x), ROWS * H_T * TB, DESTS);
+    const uint32_t src = local_input<TB>(x_args, x_addr, x, H_T);
+    noc_async_write_multicast(src, get_noc_multicast_addr(X0, Y0, X1, Y1, x), H_T * TB, DESTS);
     signal_grid(SEM_X, 1);
 
-    volatile tt_l1_ptr uint16_t* route = read_routing(s_r, get_arg_val<uint32_t>(2));
+    volatile tt_l1_ptr uint16_t* route = read_routing(s_r);
     ExpertId list[E];
     const uint32_t n = selected_experts(route, list);
     volatile tt_l1_ptr uint32_t* cnt =
@@ -42,7 +42,7 @@ void kernel_main() {
         units += k;
         {        noc_semaphore_wait_min(cnt, units);}
         noc_semaphore_wait_min(ack, batches * STRIDE);  // nobody reads the previous batch any more
-        noc_async_write_multicast(hm, get_noc_multicast_addr(X0, Y0, X1, Y1, hm), ROWS * k * TB, DESTS);
+        noc_async_write_multicast(hm, get_noc_multicast_addr(X0, Y0, X1, Y1, hm), k * TB, DESTS);
         signal_grid(SEM_H, ++batches);
     }
     noc_async_write_barrier();

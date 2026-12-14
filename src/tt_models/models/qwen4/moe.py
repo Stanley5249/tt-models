@@ -214,9 +214,7 @@ class Moe:
         claim = self.prefetcher
         if claim is not None and claim.ring is None:
             claim = None
-        out = self.ops.experts(
-            x, router.out, self.gate_up, self.down, claim=claim, exchange=True
-        )
+        out = self.ops.experts(x, router.out, self.gate_up, self.down, claim=claim)
         router.out.deallocate(True)
         return out
 

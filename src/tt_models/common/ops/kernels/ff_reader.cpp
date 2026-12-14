@@ -15,13 +15,13 @@ void kernel_main() {
     const auto s_r = TensorAccessor(r_args, route_addr, 2 * E);
 
 #ifdef CLAIM_DRAM
-    const DramClaim claim(7);
+    const DramClaim claim(6);
 #endif
-    volatile tt_l1_ptr uint16_t* route = read_routing(s_r, get_arg_val<uint32_t>(6));
+    volatile tt_l1_ptr uint16_t* route = read_routing(s_r);
     if constexpr (ROUTED) {
         // routing weight tiles start as zeros; only the rows of real tokens are written later
         const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
-        constexpr uint32_t bytes = 4 * ROWS * TB;
+        constexpr uint32_t bytes = 4 * TB;
         for (uint32_t i = 0; i < bytes; i += MEM_ZEROS_SIZE) {
             noc_async_read(zeros, get_write_ptr(CB_RW) + i, bytes - i < MEM_ZEROS_SIZE ? bytes - i : MEM_ZEROS_SIZE);
         }
@@ -41,7 +41,7 @@ void kernel_main() {
     uint32_t seen = 0;
 #ifdef PREFETCHED
     static_assert(!ROUTED);
-    Ring ring = make_ring(9);
+    Ring ring = make_ring(8);
 #endif
     for (uint32_t b = 0; b < n; b += BATCH) {
         const uint32_t nb = n - b < BATCH ? n - b : BATCH;
@@ -55,8 +55,8 @@ void kernel_main() {
         ctl[1] = nb;
         cb_push_back(CB_CTL, 1);
 #ifdef PREFETCHED
-        ring.feed(CB_GU, get_arg_val<uint32_t>(7));
-        ring.feed(CB_D, get_arg_val<uint32_t>(8));
+        ring.feed(CB_GU, get_arg_val<uint32_t>(6));
+        ring.feed(CB_D, get_arg_val<uint32_t>(7));
 #else
         for (uint32_t i = b; i < b + nb; ++i) {
             const uint32_t e = list[i];
@@ -67,21 +67,21 @@ void kernel_main() {
                     get_write_ptr(CB_GU),
                     gu_bytes);
                 if constexpr (ROUTED) {
-                    cb_reserve_back(CB_RW, ROWS);
+                    cb_reserve_back(CB_RW, 1);
                     volatile tt_l1_ptr uint32_t* rw =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_RW));
-                    for (uint32_t t = 0; t < TOKENS; ++t) {
+                    for (uint32_t t = 0; t < TILE_H; ++t) {
                         const uint32_t v = route_weight(route, t, e);
                         const uint32_t vv = (v << 16) | v;
                         for (uint32_t f = 0; f < 2; ++f) {
                             volatile tt_l1_ptr uint32_t* p =
-                                rw + ((t / TILE_H) * TB + face_row(t % TILE_H, f, 2)) / 4;
+                                rw + face_row(t, f, 2) / 4;
                             for (uint32_t j = 0; j < 8; ++j) {
                                 p[j] = vv;
                             }
                         }
                     }
-                    cb_push_back(CB_RW, ROWS);
+                    cb_push_back(CB_RW, 1);
                 }
                 noc_async_read_barrier();
                 cb_push_back(CB_GU, GU_T);
