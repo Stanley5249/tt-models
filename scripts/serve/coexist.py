@@ -29,7 +29,8 @@ def haystack(tokens: int) -> str:
     return tok.decode(tok.encode(novel_text()[: tokens * 6]).ids[:tokens])
 
 
-async def stream(client, url, prompt, n, marks):
+async def stream(client, url, prompt, n, marks, decoding: asyncio.Event | None = None):
+    """Stream a completion and record when each chunk arrives; set `decoding` at the second."""
     body = {
         "model": "qwen4",
         "prompt": prompt,
@@ -42,6 +43,8 @@ async def stream(client, url, prompt, n, marks):
         async for chunk in achunks(r):
             if chunk.choices and chunk.choices[0].text:
                 marks.append(time.perf_counter())
+                if decoding is not None and len(marks) == 2:  # one gap to measure
+                    decoding.set()
 
 
 async def main():
@@ -52,6 +55,7 @@ async def main():
     args = ap.parse_args()
     async with httpx.AsyncClient(timeout=3600) as client:
         short, long = [], []
+        decoding = asyncio.Event()
         task = asyncio.create_task(
             stream(
                 client,
@@ -59,8 +63,19 @@ async def main():
                 "Write a long, detailed story about a lighthouse keeper.",
                 1500,
                 short,
+                decoding,
             )
         )
+        # Measure the short stream's rate for 3 s of decoding, so `before` is never empty.
+        started = asyncio.create_task(decoding.wait())
+        await asyncio.wait(
+            {started, task}, timeout=600, return_when=asyncio.FIRST_COMPLETED
+        )
+        if not decoding.is_set():
+            started.cancel()
+            if task.done():
+                task.result()  # surfaces the stream's error
+            raise TimeoutError("the short stream decoded nothing within 600 s")
         await asyncio.sleep(3)
         t0 = time.perf_counter()
         await stream(client, args.url, haystack(args.long), 64, long)

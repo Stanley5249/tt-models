@@ -130,6 +130,17 @@ def metric(url: str, name: str) -> float:
     return counters(r.text).get(name, 0.0)
 
 
+def idle(url: str, timeout: float = 30) -> None:
+    """Wait until the engine has no request, such as after a stream was cancelled."""
+    deadline = time.monotonic() + timeout
+    while metric(url, "vllm:num_requests_running") + metric(
+        url, "vllm:num_requests_waiting"
+    ):
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"the engine still had requests after {timeout:.0f} s")
+        time.sleep(0.05)
+
+
 def prefix_hits(url: str) -> float:
     """Prompt tokens served from the prefix cache so far."""
     return metric(url, "vllm:prefix_cache_hits_total")
@@ -307,7 +318,7 @@ def check_cancel(url: str):
     prompt = tokens(url, "Write a long story about a lighthouse keeper.", bos=True)
     ref = complete(url, prompt, 64)
     stream(url, prompt, 512, stop_after=1)
-    time.sleep(0.5)
+    idle(url)
     return compare("after a cancelled stream", ref, complete(url, prompt, 64))
 
 
