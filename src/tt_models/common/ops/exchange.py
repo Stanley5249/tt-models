@@ -9,8 +9,6 @@ import ttnn
 from tt_models.common.ops.program import cb, core_set, kernel
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from tt_models.common.ops.placement import Placement
 
 MAX_TOKENS = 32  # tile rows
@@ -32,28 +30,25 @@ class Exchange:
         self.workers = workers
         self.cols = cols
         self.rows = rows
-        self.bytes = workers * rows * cols * 32 * 4
+        self.worker_bytes = rows * cols * 32 * 4
+        self.bytes = workers * self.worker_bytes
         self.direct = rows >= DIRECT_ROWS
 
     def defines(self) -> list[tuple[str, str]]:
         """For the kernels of the workers."""
-        packets = -(-self.bytes // self.workers // PACKET)
+        packets = -(-self.worker_bytes // PACKET)
         return [("EXCHANGE_DIRECT", str(packets))] if self.direct else []
 
     def buffers(self) -> list[ttnn.CBDescriptor]:
         e = self.place.everywhere
-        if self.direct:
-            return [
-                cb(CB_PART, self.cols, ttnn.float32, e, rows=self.rows),
-                cb(CB_REMOTE, self.cols, ttnn.float32, e, rows=self.rows),
-                cb(CB_TX, 1, ttnn.uint32, e, 2 * PACKET),
-            ]
-        return [
+        buffers = [
             cb(CB_PART, self.cols, ttnn.float32, e, rows=self.rows),
             cb(CB_REMOTE, self.cols, ttnn.float32, e, rows=self.rows),
-            cb(CB_TX, 1, ttnn.uint32, e, self.bytes),
-            cb(CB_RX, 1, ttnn.uint32, e, self.bytes),
+            cb(CB_TX, 1, ttnn.uint32, e, 2 * PACKET if self.direct else self.bytes),
         ]
+        if not self.direct:
+            buffers.append(cb(CB_RX, 1, ttnn.uint32, e, self.bytes))
+        return buffers
 
     def semaphores(self) -> list[ttnn.SemaphoreDescriptor]:
         return self.place.semaphores(SEM_GATHER, SEM_REMOTE)
@@ -67,6 +62,13 @@ class Exchange:
     ) -> list[ttnn.KernelDescriptor]:
         """Gateway kernels of `chip`; also registers its fabric connection with `program`."""
         place = self.place
+        if self.direct:
+            owners = slice(self.workers)
+            return [
+                direct_gateway(
+                    place, program, chip, owners, self.worker_bytes, CB_PART, CB_REMOTE
+                )
+            ]
         fabric = self.fabric
         gate = place.gateways[chip]
         peer = place.noc(place.gateways[1 - chip])
@@ -76,14 +78,6 @@ class Exchange:
         workers = [place.noc(c) for _, _, c in place.chips[chip][0][: self.workers]]
         ct = [self.workers, self.bytes, PACKET]
         link = fabric.connect(program, chip, gate)
-        if self.direct:
-            cores = [c for _, _, c in place.chips[chip][0][: self.workers]]
-            others = [c for _, _, c in place.chips[1 - chip][0][: self.workers]]
-            return [
-                direct_gateway(
-                    place, link, chip, cores, others, self.bytes, CB_PART, CB_REMOTE
-                )
-            ]
         return [
             kernel(
                 "gateway_tx.cpp",
@@ -104,29 +98,27 @@ class Exchange:
 
 def direct_gateway(
     place: Placement,
-    link: Sequence[int],
+    program: ttnn.ProgramDescriptor,
     chip: int,
-    cores: Sequence[ttnn.CoreCoord],
-    others: Sequence[ttnn.CoreCoord],
-    size: int,
+    workers: slice,
+    worker_bytes: int,
     src_cb: int,
     dst_cb: int,
 ) -> ttnn.KernelDescriptor:
-    """Gateway kernel that sends the start of buffer `src_cb` of every core to the start of buffer
-    `dst_cb` of the counterpart in `others` on the other chip, `size` bytes of all cores together.
-    `link`: the fabric connection that the program set up for the gateway."""
+    """Connect matching workers on both chips and send each worker's src_cb to its peer's dst_cb."""
     fabric = place.require_fabric()
     gate = place.gateways[chip]
+    link = fabric.connect(program, chip, gate)
     peer = place.noc(place.gateways[1 - chip])
     ready = ttnn.get_global_semaphore_address(fabric.ready)
-    coords = [place.noc(c) for c in cores] + [
-        place.mesh.worker_core_from_logical_core(c) for c in others
-    ]
+    local = place.chips[chip][0][workers]
+    remote = place.chips[1 - chip][0][workers]
+    coords = [place.noc(c) for _, _, c in local + remote]
     args = [ready, peer.x << 16 | peer.y] + [c.x << 16 | c.y for c in coords]
     return kernel(
         "gateway_direct.cpp",
         core_set([gate]),
         ttnn.WriterConfigDescriptor(),
-        [len(cores), size, PACKET, src_cb, dst_cb],
+        [len(local), len(local) * worker_bytes, PACKET, src_cb, dst_cb],
         {gate: args + list(link)},
     )

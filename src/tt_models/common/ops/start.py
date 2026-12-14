@@ -95,8 +95,7 @@ def _norm_rows(
             assert x is not None
             base = [t.buffer_address() for t in (tokens, source, x)]
             # this chip's columns, its owners, and what each sends
-            owners = cores[chip * n // 2 : (chip + 1) * n // 2]
-            others = place.chips[1 - chip][0][chip * n // 2 : (chip + 1) * n // 2]
+            owners = slice(chip * n // 2, (chip + 1) * n // 2)
             size = COLS * 64 * rows  # bytes of a bf16 tile of `rows` rows, per column
             packets = -(-size // PACKET)
             gate = place.noc(place.gateways[chip])
@@ -104,7 +103,7 @@ def _norm_rows(
             defines.append(("TAIL_ARGS", str(len(tail.writer_args(outs)))))
             sems += place.semaphores(SEM_GATHER, SEM_REMOTE)
             cbs.append(cb(CB_TX, 1, ttnn.uint32, place.everywhere, 2 * PACKET))
-            transfer = (owners, [c for _, _, c in others], size)
+            transfer = (owners, size)
         ct = [COLS, source.buffer_page_size(), hub.x, hub.y]
         ct += accessor_args(ids, source, residual) + tail.accessors(outs[0])
         kernels = [
@@ -139,14 +138,9 @@ def _norm_rows(
         ]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         if transfer is not None:
-            owners, peers, size = transfer
-            fabric = place.require_fabric()
-            link = fabric.connect(program, chip, place.gateways[chip])
-            program.kernels = list(program.kernels) + [
-                direct_gateway(
-                    place, link, chip, owners, peers, size * len(owners), CB_Z, CB_Z
-                )
-            ]
+            owners, size = transfer
+            gateway = direct_gateway(place, program, chip, owners, size, CB_Z, CB_Z)
+            program.kernels = list(program.kernels) + [gateway]
         return program
 
     io = [source, gamma] if from_tiles else [tokens, source, gamma, x]
