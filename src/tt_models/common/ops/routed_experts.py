@@ -139,7 +139,7 @@ def _jobs_program(
         kernel(
             "routed_compute.cpp",
             where,
-            compute_config(op.fidelity, fp32=True, full_sync=True),
+            compute_config(op.fidelity, full_sync=True),
             common,
             None,
             [("MM_FIDELITY", f"MathFidelity::{op.fidelity.name}")]
@@ -188,7 +188,7 @@ def _sum_program(staging: ttnn.Tensor, out: ttnn.Tensor, layers: int):
         kernel(
             "layer_sum_compute.cpp",
             where,
-            compute_config(ttnn.MathFidelity.HiFi2, fp32=True),
+            compute_config(ttnn.MathFidelity.HiFi2),
             [layers, tiles],
             {c: [per[i]] for i, c in enumerate(cores)},
         ),

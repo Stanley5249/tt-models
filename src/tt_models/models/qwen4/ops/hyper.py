@@ -545,7 +545,7 @@ class HyperMix:
         red_rt = {red: [wo_t.buffer_address()]}
         red_compute_rt = {red: [f32_bits(self.eps), f32_bits(1.0 / (self.h_t * TILE))]}
         work_set, red_set = core_set(workers), core_set([red])
-        compute = compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True)
+        compute = compute_config(ttnn.MathFidelity.HiFi3, full_sync=True)
         ring_defines = defines + [("PREFETCHED", "1"), ("W_CB", str(RING_CB))]
         groups = [(ringed, ring_defines), (direct, defines)]
         kernels = [
@@ -591,7 +591,7 @@ class HyperMix:
             kernel(
                 "hyper_reduce_compute.cpp",
                 red_set,
-                compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
+                compute_config(ttnn.MathFidelity.HiFi3, full_sync=True),
                 common,
                 red_compute_rt,
                 defines,

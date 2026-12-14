@@ -115,7 +115,7 @@ class VocabProjection(DramLinear):
             kernel(
                 "linear_compute.cpp",
                 core_set(list(reader_rt)),
-                compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
+                compute_config(ttnn.MathFidelity.HiFi3, full_sync=True),
                 common,
                 compute_rt,
                 defines,

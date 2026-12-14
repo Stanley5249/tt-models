@@ -138,7 +138,7 @@ def qkv_heads(
         kernel(
             "compute_qkv_heads_norm_rope.cpp",
             where,
-            compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
+            compute_config(ttnn.MathFidelity.HiFi3, full_sync=True),
             compute_ct,
             compute_rt,
             [("RAW_V", "1")] if raw_v else [],
@@ -186,7 +186,7 @@ def concat_heads(
         counts = {
             c: [min(group, heads - i % groups * group)] for i, c in enumerate(cores)
         }
-        compute = compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True)
+        compute = compute_config(ttnn.MathFidelity.HiFi3, full_sync=True)
         kernels.append(
             kernel("concat_heads_gate.cpp", where, compute, [], counts, defines)
         )

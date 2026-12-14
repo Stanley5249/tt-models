@@ -122,24 +122,17 @@ def kernel(
 
 
 def compute_config(
-    fidelity: ttnn.MathFidelity,
-    fp32: bool = True,
-    full_sync: bool = False,
-    approx: bool = False,
-    fp32_cbs: Sequence[int] = (),
+    fidelity: ttnn.MathFidelity, full_sync: bool = False, fp32_cbs: Sequence[int] = ()
 ) -> ttnn.ComputeConfigDescriptor:
-    """`fp32_cbs`: buffers whose tiles are unpacked straight into dest with all 32 bits.
-
-    With `fp32`, use at most HiFi3 (see common.HIFI3).
-    """
+    """FP32 accumulation, so at most HiFi3 (see common.HIFI3). `fp32_cbs`: buffers whose
+    tiles are unpacked straight into dest with all 32 bits."""
     modes = [ttnn.UnpackToDestMode.Default] * 64  # one per buffer index
     for i in fp32_cbs:
         modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     config = ttnn.ComputeConfigDescriptor(
         math_fidelity=fidelity,
-        fp32_dest_acc_en=fp32,
+        fp32_dest_acc_en=True,
         dst_full_sync_en=full_sync,
-        math_approx_mode=approx,
     )
     if fp32_cbs:
         config.unpack_to_dest_mode = modes

@@ -106,7 +106,7 @@ def causal_conv(
         kernel(
             "causal_conv_compute.cpp",
             where,
-            compute_config(ttnn.MathFidelity.HiFi3, fp32=True),
+            compute_config(ttnn.MathFidelity.HiFi3),
             [r_t],
             rt,
         ),

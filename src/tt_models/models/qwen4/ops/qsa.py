@@ -291,7 +291,7 @@ def score(
         kernel(
             "qsa_score_compute.cpp",
             where,
-            compute_config(ttnn.MathFidelity.HiFi3, fp32=True),
+            compute_config(ttnn.MathFidelity.HiFi3),
             [qt, lanes],
             {c: [] for c in cores},
         ),
@@ -369,7 +369,7 @@ def indexer_heads(
         shared_kernel(
             "compute_qkv_heads_norm_rope.cpp",
             where,
-            compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
+            compute_config(ttnn.MathFidelity.HiFi3, full_sync=True),
             compute_ct,
             compute_rt,
             [("RAW_V", "1")],
@@ -442,7 +442,7 @@ def indexer_compress(
         kernel(
             "qsa_compress_compute.cpp",
             where,
-            compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
+            compute_config(ttnn.MathFidelity.HiFi3, full_sync=True),
             compute_ct,
             {c: [] for c in cores},
         ),
@@ -644,7 +644,7 @@ def attend(
         kernel(
             "qsa_attend_compute.cpp",
             where,
-            compute_config(ttnn.MathFidelity.HiFi3, fp32=True),
+            compute_config(ttnn.MathFidelity.HiFi3),
             [sk, scale_bits],
             {c: [per[i]] for i, c in enumerate(cores)},
             defines,
@@ -714,7 +714,7 @@ def prefill_scores(
         kernel(
             "qsa_pscore_compute.cpp",
             where,
-            compute_config(ttnn.MathFidelity.HiFi3, fp32=True),
+            compute_config(ttnn.MathFidelity.HiFi3),
             [],
             {c: [kn] for c, (r, k0, kn) in zip(cores, units)},
         ),

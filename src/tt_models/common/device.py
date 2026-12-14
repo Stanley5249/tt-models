@@ -61,26 +61,21 @@ class WeightLoader:
         )
 
 
-def compute_config(
-    fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2,
-    fp32_acc: bool = True,
-    packer_l1_acc: bool = True,
-    approx: bool = False,
-) -> ttnn.WormholeComputeKernelConfig:
+def _compute(fidelity: ttnn.MathFidelity) -> ttnn.WormholeComputeKernelConfig:
+    # The config approximates math unless told otherwise.
     return ttnn.WormholeComputeKernelConfig(
         math_fidelity=fidelity,
-        math_approx_mode=approx,
-        fp32_dest_acc_en=fp32_acc,
-        packer_l1_acc=packer_l1_acc,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
     )
 
 
 MAX_CONFIG_ROWS = 32  # tile rows
 # HiFi3 is the highest fidelity used: on Wormhole, HiFi4 with fp32 accumulation
 # gives rare matmul outputs off by powers of two (tenstorrent/tt-metal#38306).
-HIFI3 = compute_config(ttnn.MathFidelity.HiFi3)
-HIFI2 = compute_config(ttnn.MathFidelity.HiFi2)
-LOFI = compute_config(ttnn.MathFidelity.LoFi)
+HIFI3 = _compute(ttnn.MathFidelity.HiFi3)
+HIFI2 = _compute(ttnn.MathFidelity.HiFi2)
 
 
 def matmul_config(

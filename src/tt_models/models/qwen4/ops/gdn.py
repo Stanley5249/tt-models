@@ -386,7 +386,6 @@ class GatedDeltaNet:
                 where,
                 compute_config(
                     ttnn.MathFidelity.HiFi3,
-                    fp32=True,
                     full_sync=True,
                     fp32_cbs=(CB["SX"], CB["C"]),
                 ),

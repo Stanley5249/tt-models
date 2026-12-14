@@ -286,7 +286,7 @@ class DecodeRouter:
             kernel(
                 "router_compute.cpp",
                 mm_set,
-                compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
+                compute_config(ttnn.MathFidelity.HiFi3, full_sync=True),
                 [CB_X, CB_W, CB_LOGIT, k],
                 None,
                 tile_h,

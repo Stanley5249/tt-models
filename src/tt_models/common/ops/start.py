@@ -125,7 +125,7 @@ def _norm_rows(
             kernel(
                 "start_compute.cpp",
                 where,
-                compute_config(ttnn.MathFidelity.HiFi3, fp32=True, full_sync=True),
+                compute_config(ttnn.MathFidelity.HiFi3, full_sync=True),
                 [COLS],
                 None,
                 defines,

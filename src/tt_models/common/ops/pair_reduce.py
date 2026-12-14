@@ -127,7 +127,7 @@ def _program(
         kernel(
             "pair_add_compute.cpp",
             add_set,
-            compute_config(ttnn.MathFidelity.HiFi2, fp32=True),
+            compute_config(ttnn.MathFidelity.HiFi2),
             [],
             {c: [n] for c in adders},
         ),
