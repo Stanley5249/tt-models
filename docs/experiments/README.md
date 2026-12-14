@@ -55,8 +55,10 @@ Saved results omit local output paths. A model or tokenizer ID followed by `@rev
 
 Keep one record per decision in `YYYY-MM-DD-short-topic.md`, dated when you made the decision. Write a record when a result changes a future choice or a failure is worth reproducing. Leave routine passes in CI.
 
-Explain what you tested, under which conditions, what happened and why it changed a decision. A short record can use paragraphs. In a longer one, use headings that name the choices and tables for values readers compare side by side. Link supporting files where you discuss them. Add a matching directory only when a reader needs those files.
+Open with the result and the conditions that affect how readers should interpret it. Distinguish what you measured from what you think caused it.
 
-If a later experiment changes the conclusion, link back from a new record. Keep the original measurements and conditions intact.
+Explain what you tested and why you kept or rejected the change. Use headings for questions readers may return to and tables for values they need to compare. Link supporting files where you discuss them. Add a matching directory only when a reader needs those files.
+
+If a later experiment changes the conclusion, link the two records in both directions. Explain what changed beside the original conclusion. Preserve the original measurements and conditions.
 
 For a removed script, give the last commit that contains it and its path at that revision. Read it with `git show <commit>:<path>`. Link to tracked evidence. Commands that read generated inputs must show how to create them.

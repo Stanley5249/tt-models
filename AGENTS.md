@@ -27,7 +27,8 @@ Follow the [backend configuration rules](https://github.com/Stanley5249/vllm-ten
 
 ## Documentation
 
-- Follow existing examples for layout.
+- Choose the layout that makes the reader's question easiest to answer.
+- Check related experiments before stating a conclusion. Look for changes in the workload, reference model or measurement method.
 - Keep model constraints and the decisions behind them in the [Gemma 4](docs/serving.md#architecture) and [Qwen4](docs/qwen4.md#architecture) guides. Use reports to explain how an optimization worked and link to the experiments behind it.
 - Keep advice while it affects a choice. When guidance changes, preserve the evidence in the dated record. Quote only measurements that help readers choose.
 - Keep project instructions self-contained. Put verified TT terms and reusable techniques in the Tenstorrent skill with sources and conditions.
