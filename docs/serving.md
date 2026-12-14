@@ -13,7 +13,7 @@ See [capabilities](#capabilities) for supported requests, [checking a change](#c
 
 For a manual run, identify the Python `vllm serve` process under your `just serve-gemma4` or `just serve-qwen4` launch. Use `ps -u "$USER" -o pid,ppid,tty,args --forest` to verify the process tree and model. If you cannot distinguish your server from another run, stop here.
 
-Send `kill -TERM <pid>` to that Python process. Stopping only the launcher or the optional Rust listener can leave `EngineCore` holding the N300. Allow the configured `--shutdown-timeout` for cleanup, then verify that the server's workers have exited and the port and card are free.
+Send `kill -TERM <pid>` to that Python process. Stopping only the launcher or the optional Rust listener can leave `EngineCore` holding the N300. The server aborts its requests and gives `EngineCore` up to `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`, 120 s by default, to close the mesh. Wait that long, then verify that the server's workers have exited and the port and card are free.
 
 ## Architecture
 

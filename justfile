@@ -5,6 +5,10 @@ host := env("HOST", "127.0.0.1")
 port := env("PORT", "8000")
 # Optional command to run before vllm serve in the Pixi environment.
 launcher := env("LAUNCHER", "")
+# On SIGTERM the servers abort their requests (--shutdown-timeout 0), and vLLM then gives
+# EngineCore this many seconds to close the mesh before it kills EngineCore. A drain timeout
+# would count against that window instead. Newer vllm-tenstorrent sets the same default.
+export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS := env("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
 
 # Serve Gemma 4 26B-A4B as model "gemma4"; extra vllm serve flags pass through.
 serve-gemma4 checkpoint="google/gemma-4-26B-A4B-it" *args:
@@ -22,7 +26,7 @@ serve-gemma4 checkpoint="google/gemma-4-26B-A4B-it" *args:
         --tool-parser-plugin src/tt_models/models/gemma4/tool_parser.py \
         --tool-call-parser gemma4 \
         --default-chat-template-kwargs '{"enable_thinking": true}' \
-        --shutdown-timeout 60 \
+        --shutdown-timeout 0 \
         {{ args }}
 
 # Serve Qwen4-35B-A3B as model "qwen4" with MTP drafts (0 for target-only), with a 192K context for up to 2 sequences,
@@ -45,7 +49,7 @@ serve-qwen4 drafts="3" seqs="4" checkpoint="Qwen/Qwen4-35B-A3B" revision="e45bb9
         --enable-auto-tool-choice \
         --reasoning-parser qwen4 \
         --tool-call-parser qwen4 \
-        --shutdown-timeout 60 \
+        --shutdown-timeout 0 \
         {{ if drafts == "0" { "" } else { "--speculative-config '{\"method\":\"mtp\",\"num_speculative_tokens\":" + drafts + "}'" } }} \
         {{ args }}
 
