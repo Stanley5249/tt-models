@@ -231,7 +231,6 @@ class Moe:
             ops.experts,
             x,
             routes,
-            0,
             self.gate_up,
             self.down,
             ops.top_k + 1,

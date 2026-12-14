@@ -22,7 +22,6 @@ from tt_models.common.ops.program import (
     writer_config,
 )
 
-TILE = 32
 JOB_TOKENS = 64
 
 
@@ -30,14 +29,13 @@ def routed_experts(
     op: FeedForwardOp,
     x: ttnn.Tensor,
     routes: ttnn.Tensor,
-    first: int,
     gate_up: ttnn.Tensor,
     down: ttnn.Tensor,
     top_k: int,
     staging: ttnn.Tensor | None = None,
 ):
-    """x [1, 1, T, H] bf16 TILE (T a multiple of 32), routes from `route(compact=True)`, whose
-    token `first` is token 0 of x. staging: a row-major bf16 buffer of at least top_k * T rows
+    """x [1, 1, T, H] bf16 TILE (T a multiple of 32), routes from `route` of the
+    same tokens. staging: a row-major bf16 buffer of at least top_k * T rows
     of H for the experts' outputs, kept by the caller; by default one of this call.
 
     Returns this chip's partial expert output [1, 1, T, H] bf16 TILE.
@@ -60,7 +58,7 @@ def routed_experts(
         staging = rows(top_k * tokens)
     assert staging.shape[2] >= top_k * tokens
     total = rows(tokens)
-    program = _jobs_program(op, x_rm, routes, first, gate_up, down, staging, top_k)
+    program = _jobs_program(op, x_rm, routes, gate_up, down, staging, top_k)
     ttnn.generic_op([x_rm, routes, gate_up, down, staging], program)
     x_rm.deallocate(True)
     ttnn.generic_op([staging, total], _sum_program(staging, total, top_k))
@@ -75,7 +73,6 @@ def _jobs_program(
     op: FeedForwardOp,
     x: ttnn.Tensor,
     routes: ttnn.Tensor,
-    first: int,
     gate_up: ttnn.Tensor,
     down: ttnn.Tensor,
     staging: ttnn.Tensor,
@@ -114,7 +111,7 @@ def _jobs_program(
     ]
     addr = [t.buffer_address() for t in (routes, gate_up, down)]
     home = op.place.noc(cores[0])
-    tail = [home.x, home.y, first // TILE]  # job counter, first routing page
+    counter = [home.x, home.y]  # the core that holds the job counter
     sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, where, 0)]
     kernels: list[ttnn.KernelDescriptor] = []
     for noc in (0, 1):  # half of the cores read the weights over each NoC
@@ -125,7 +122,7 @@ def _jobs_program(
                 core_set(some),
                 reader_config(noc),
                 common + accessor_args(routes),
-                dict.fromkeys(some, addr + tail),
+                dict.fromkeys(some, addr + counter),
             ),
             kernel(
                 "routed_writer.cpp",

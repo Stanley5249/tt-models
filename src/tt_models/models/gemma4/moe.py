@@ -276,7 +276,7 @@ class FeedForward:
         ops = self.ops
         mlp = self._mlp(mlp_in)
         experts = routed_experts(
-            ops.experts, exp_in, routing, 0, self.exp_gu, self.exp_d, self.top_k
+            ops.experts, exp_in, routing, self.exp_gu, self.exp_d, self.top_k
         )
         for x in (mlp_in, exp_in, routing):
             x.deallocate(True)

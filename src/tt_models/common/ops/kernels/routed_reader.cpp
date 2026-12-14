@@ -57,14 +57,13 @@ void kernel_main() {
     const uint32_t gu_addr = get_arg_val<uint32_t>(1);
     const uint32_t d_addr = get_arg_val<uint32_t>(2);
     const uint64_t counter = get_noc_addr(get_arg_val<uint32_t>(3), get_arg_val<uint32_t>(4), get_semaphore(0));
-    const uint32_t first_page = get_arg_val<uint32_t>(5);
     const auto s_r = TensorAccessor(r_args, route_addr, ROUTE_PAGE);
 
     {    cb_reserve_back(CB_JOBS, 1);
     }
     const uint32_t base = get_write_ptr(CB_JOBS);
     for (uint32_t g = 0; g < G; ++g) {
-        noc_async_read(s_r.get_noc_addr(first_page + g), base + g * ROUTE_PAGE, ROUTE_PAGE);
+        noc_async_read(s_r.get_noc_addr(g), base + g * ROUTE_PAGE, ROUTE_PAGE);
     }
     noc_async_read_barrier();
     tt_l1_ptr uint16_t* route = reinterpret_cast<tt_l1_ptr uint16_t*>(base);
