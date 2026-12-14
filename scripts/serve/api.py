@@ -4,6 +4,7 @@ the counters in /metrics.
 Only the fields the scripts use are declared; pydantic ignores the rest.
 """
 
+import time
 from collections import defaultdict
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
@@ -69,6 +70,12 @@ def counters(text: str) -> dict[str, float]:
     return dict(totals)
 
 
+def metrics(url: str, timeout: float = 30) -> dict[str, float]:
+    response = httpx.get(f"{url}/metrics", timeout=timeout)
+    response.raise_for_status()
+    return counters(response.text)
+
+
 class Engine(BaseModel):
     """The counters that show whether the engine moves. The step counter also advances on each
     prefill chunk."""
@@ -80,10 +87,16 @@ class Engine(BaseModel):
     waiting: float = Field(0, alias="vllm:num_requests_waiting")
     generated: float = Field(0, alias="vllm:generation_tokens_total")
 
-    @classmethod
-    def parse(cls, text: str) -> "Engine":
-        return cls.model_validate(counters(text))
-
     @property
     def busy(self) -> bool:
         return self.running + self.waiting > 0
+
+
+def wait_idle(url: str, timeout: float = 30) -> None:
+    """Check running and queued requests in the same sample."""
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not Engine.model_validate(metrics(url, remaining)).busy:
+            return
+        time.sleep(0.05)
+    raise TimeoutError(f"the engine still had requests after {timeout:.0f} s")

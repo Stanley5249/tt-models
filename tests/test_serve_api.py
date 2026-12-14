@@ -1,5 +1,22 @@
+from unittest.mock import Mock
+
 import httpx
+from serve import api
 from serve.api import chunks
+
+
+def test_wait_idle_follows_a_queued_request_into_execution(monkeypatch):
+    samples = Mock(
+        side_effect=[
+            {"vllm:num_requests_waiting": 1, "vllm:num_requests_running": 0},
+            {"vllm:num_requests_waiting": 0, "vllm:num_requests_running": 1},
+            {"vllm:num_requests_waiting": 0, "vllm:num_requests_running": 0},
+        ]
+    )
+    monkeypatch.setattr(api, "metrics", samples)
+    api.wait_idle("http://test")
+    assert samples.call_count == 3
+
 
 STREAM = (
     'data: {"choices":[{"index":0,"text":"Hi","token_ids":[5]}]}\n\n'

@@ -49,7 +49,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import httpx
-from api import Chunk, chunks, counters
+from api import Chunk, chunks, metrics, wait_idle
 
 from tt_models.models.gemma4.checkpoint import resolve_snapshot
 
@@ -123,27 +123,9 @@ def complete(
     return post(url, "/v1/completions", body)["choices"][0]["token_ids"]
 
 
-def metric(url: str, name: str) -> float:
-    """A vLLM counter from /metrics, summed over its labels."""
-    r = httpx.get(f"{url}/metrics", timeout=30)
-    r.raise_for_status()
-    return counters(r.text).get(name, 0.0)
-
-
-def idle(url: str, timeout: float = 30) -> None:
-    """Wait until the engine has no request, such as after a stream was cancelled."""
-    deadline = time.monotonic() + timeout
-    while metric(url, "vllm:num_requests_running") + metric(
-        url, "vllm:num_requests_waiting"
-    ):
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"the engine still had requests after {timeout:.0f} s")
-        time.sleep(0.05)
-
-
 def prefix_hits(url: str) -> float:
     """Prompt tokens served from the prefix cache so far."""
-    return metric(url, "vllm:prefix_cache_hits_total")
+    return metrics(url).get("vllm:prefix_cache_hits_total", 0.0)
 
 
 def stream(
@@ -318,7 +300,7 @@ def check_cancel(url: str):
     prompt = tokens(url, "Write a long story about a lighthouse keeper.", bos=True)
     ref = complete(url, prompt, 64)
     stream(url, prompt, 512, stop_after=1)
-    idle(url)
+    wait_idle(url)
     return compare("after a cancelled stream", ref, complete(url, prompt, 64))
 
 
@@ -450,14 +432,14 @@ def check_preempt(url: str):
             f"[DIFF] the lists from {short} ended early; pick other start values",
             flush=True,
         )
-    before = metric(url, "vllm:num_preemptions_total")
+    before = metrics(url).get("vllm:num_preemptions_total", 0.0)
 
     def replay(prompt: str, salt: str) -> list[int]:
         return chat(url, prompt, 1536, cache_salt=salt + "-b", **run)
 
     with ThreadPoolExecutor(len(prompts)) as pool:
         together = list(pool.map(replay, prompts, salts))
-    preempted = metric(url, "vllm:num_preemptions_total") - before
+    preempted = metrics(url).get("vllm:num_preemptions_total", 0.0) - before
     print(f"    {preempted:.0f} preemptions during the concurrent run", flush=True)
     ok = preempted > 0 and not short
     if not preempted:

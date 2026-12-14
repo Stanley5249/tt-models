@@ -47,6 +47,7 @@ from accuracy.schemas import COMPARE, KL, KL_BY_WIDTH
 from bench.schemas import DECODE
 from pydantic import TypeAdapter
 from serve.api import Engine
+from serve.api import metrics as server_metrics
 from serve.schemas import COEXIST, QUALITY, REPLAY, Coexist, Quality
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -260,11 +261,9 @@ class Progress:
 
     def sample(self) -> Engine | None:
         try:
-            r = httpx.get(f"{self.url}/metrics", timeout=5)
-            r.raise_for_status()
+            return Engine.model_validate(server_metrics(self.url, timeout=5))
         except httpx.HTTPError:
             return None
-        return Engine.parse(r.text)
 
     def idle_seconds(self) -> float | None:
         """Seconds since the engine last stepped while requests waited on it; None if the
