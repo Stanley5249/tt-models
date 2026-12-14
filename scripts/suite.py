@@ -287,9 +287,18 @@ class Suite:
             ]
             for p in pumps:
                 p.start()
-            reason = self.watch(name, proc, t0, timeout)
-            for p in pumps:
-                p.join()
+            try:
+                reason = self.watch(name, proc, t0, timeout)
+            except BaseException:
+                # On Ctrl-C, end the step's requests now. Otherwise the server drains them
+                # for --shutdown-timeout and then kills the engine before it closes the mesh.
+                proc.kill()
+                raise
+            finally:
+                # Reap the step and drain its pipes while the log is still open.
+                proc.wait()
+                for p in pumps:
+                    p.join()
         code = proc.returncode if reason is None else -1
         seconds = round(time.perf_counter() - t0, 1)
         self.results["steps"][name] = {"exit": code, "seconds": seconds}

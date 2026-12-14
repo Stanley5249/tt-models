@@ -1,5 +1,7 @@
 import json
+import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import override
 
@@ -252,3 +254,27 @@ def test_step_stops_when_the_server_exits(
     assert __import__("time").perf_counter() - t0 < 10
     assert s.results["steps"]["client"]["reason"] == "the server exited"
     assert s.failed == ["client"]
+
+
+def test_an_interrupted_suite_stops_its_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Ctrl-C kills the step, reaps it and keeps the output it printed."""
+    (tmp_path / "client.py").write_text(
+        "import time\nprint('started')\ntime.sleep(60)\n"
+    )
+    monkeypatch.setattr(suite, "SCRIPTS", tmp_path)
+    monkeypatch.setattr(suite, "git", lambda *_: "")
+    started: list[subprocess.Popen] = []
+
+    def interrupt(_self: suite.Suite, _name: str, proc: subprocess.Popen, *_) -> None:
+        started.append(proc)
+        time.sleep(1)  # let the step print
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(suite.Suite, "watch", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        suite.Suite(tmp_path, "quick", tmp_path).run("client", "client.py")
+    assert started[0].returncode is not None
+    assert started[0].returncode != 0
+    assert "started" in (tmp_path / "client.txt").read_text()
