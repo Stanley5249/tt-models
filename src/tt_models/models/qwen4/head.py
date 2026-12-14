@@ -1,5 +1,9 @@
 """Vocabulary-parallel output projection shared by the target and the MTP layer."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 import ttnn
 
@@ -7,15 +11,19 @@ from tt_models.common.ops.dram_linear import linear_blocks
 from tt_models.common.ops.lm_head import LmHead
 from tt_models.common.ops.sampling import MAX_TOP_K, SampleHead
 
+if TYPE_CHECKING:
+    from tt_models.common.device import WeightLoader
+    from tt_models.common.ops.placement import Placement
+
 
 class Head:
     def __init__(
         self,
-        place,
-        loader,
+        place: Placement,
+        loader: WeightLoader,
         weight: torch.Tensor,
-        dtype=ttnn.bfloat8_b,
-        name="lm_head",
+        dtype: ttnn.DataType = ttnn.bfloat8_b,
+        name: str = "lm_head",
         lists: bool = False,
     ):
         """lists: also build `top`, which keeps each row's MAX_TOP_K largest logits per chip."""
@@ -42,7 +50,7 @@ class Head:
             memory_config=self.program.memory_config(),
         )
 
-    def winners(self, best, rows):
+    def winners(self, best: ttnn.Tensor, rows: int):
         """Merge each chip's local argmax, breaking ties by vocabulary order."""
         pairs = ttnn.to_torch(
             best, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)
@@ -51,7 +59,9 @@ class Head:
         scores = cells[..., 0].contiguous().view(torch.float32)
         return cells[..., 1].long().gather(0, scores.argmax(0, keepdim=True))[0]
 
-    def candidates(self, lists, rows) -> tuple[torch.Tensor, torch.Tensor]:
+    def candidates(
+        self, lists: ttnn.Tensor, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Each row's largest logits of the whole vocabulary from the lists of `top`, largest
         first and of equal logits the lowest token first: float32 [rows, K] logits and int64
         [rows, K] tokens. The first K = MAX_TOP_K hold the K largest of the vocabulary."""

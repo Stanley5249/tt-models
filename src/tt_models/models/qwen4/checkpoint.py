@@ -1,7 +1,10 @@
 """Read-only tensor mappings for the Qwen4 BF16 checkpoint."""
 
+from __future__ import annotations
+
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -9,8 +12,11 @@ from huggingface_hub import snapshot_download
 
 from tt_models.common.checkpoint import TensorIndex
 
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig
 
-def snapshot_path(cfg) -> Path:
+
+def snapshot_path(cfg: ModelConfig) -> Path:
     path = Path(cfg.model)
     if path.is_dir():
         return path.resolve()

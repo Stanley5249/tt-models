@@ -15,7 +15,12 @@ pytestmark = pytest.mark.device
 TILE_ROWS, DIM = 6, qsa.KEY_DIM
 
 
-def put(mesh, t, dtype, layout=ttnn.TILE_LAYOUT):
+def put(
+    mesh: ttnn.MeshDevice,
+    t: torch.Tensor,
+    dtype: ttnn.DataType,
+    layout: ttnn.Layout = ttnn.TILE_LAYOUT,
+):
     return ttnn.from_torch(
         t,
         dtype=dtype,
@@ -26,11 +31,16 @@ def put(mesh, t, dtype, layout=ttnn.TILE_LAYOUT):
     )
 
 
-def back(t):
+def back(t: ttnn.Tensor):
     return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()
 
 
-def expected(mesh, cache, dtype, writes):
+def expected(
+    mesh: ttnn.MeshDevice,
+    cache: torch.Tensor,
+    dtype: ttnn.DataType,
+    writes: list[tuple[int, torch.Tensor]],
+):
     """The cache as the host packs it, with `writes` (row, values) applied."""
     want = back(put(mesh, cache, dtype)).clone()
     for row, values in writes:
@@ -39,7 +49,7 @@ def expected(mesh, cache, dtype, writes):
 
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-def test_write_rows(mesh, dtype):
+def test_write_rows(mesh: ttnn.MeshDevice, dtype: ttnn.DataType):
     g = torch.Generator().manual_seed(0)
     src = torch.randn(1, 1, 64, DIM, generator=g)
     src[0, 0, :, 7] *= 30  # an outlier the others of its face row round under
@@ -53,7 +63,7 @@ def test_write_rows(mesh, dtype):
 
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
-def test_pack_keys(mesh, dtype):
+def test_pack_keys(mesh: ttnn.MeshDevice, dtype: ttnn.DataType):
     """Row u is the key of the group that pos[u] completes, in block pos / 64 of table row u."""
     g = torch.Generator().manual_seed(1)
     src = torch.randn(1, 1, 32, DIM, generator=g)

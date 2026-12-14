@@ -16,13 +16,24 @@ Decode uses TTNN ops on [1, S, 32, H] tiles (streams in dim 1, tokens in the row
 residual from and to `row_tiles`; prefill takes [1, S, T, H] rows.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 import ttnn
 
 from tt_models.common.device import HIFI3, TILE, WeightLoader
 from tt_models.common.ops.program import grid_cores, row_tiles
-from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.ops.kv_cache import shift_rows
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+
+    from tt_models.models.qwen4.checkpoint import Weights
+
 
 TAPS = 4
 DILATION = 3
@@ -45,7 +56,7 @@ def tap_matrices(rows: int) -> torch.Tensor:
     return m
 
 
-def keep_matrix(keep: int, rows: int = 0, where: int = TILE) -> torch.Tensor:
+def keep_matrix(keep: int | None, rows: int = 0, where: int = TILE) -> torch.Tensor:
     """[32, 64]: from a state whose last step's `rows` rows start at row `where`, the history
     after the first `keep` of them in rows 0..8. A lane that does not run (`keep` None) keeps its
     history and moves the rows of its last step to row 16, out of the way of this step's rows."""
@@ -64,7 +75,12 @@ def keep_matrix(keep: int, rows: int = 0, where: int = TILE) -> torch.Tensor:
 
 class PleBlock:
     def __init__(
-        self, loader: WeightLoader, weights: Weights, cfg, layer: str, key: str
+        self,
+        loader: WeightLoader,
+        weights: Weights,
+        cfg: Qwen4ExpTextConfig,
+        layer: str,
+        key: str,
     ):
         self.mesh = loader.mesh
         self.streams = cfg.hc_count
@@ -73,7 +89,7 @@ class PleBlock:
         S, H = self.streams, self.hidden
         p = layer + "ple."
 
-        def get(name):
+        def get(name: str):
             return weights.tensor(p + name)
 
         def kv():  # [E, S * H + H]: the keys of the streams, then the value
@@ -81,10 +97,14 @@ class PleBlock:
 
         self.kv = loader.put(f"{key}.ple_kv", kv, ttnn.bfloat8_b)
 
-        def streams(t):  # [S * H] -> [1, S, 1, H]
+        def streams(t: torch.Tensor):  # [S * H] -> [1, S, 1, H]
             return t.float().reshape(1, S, 1, H)
 
-        def rep(name, build, dtype=ttnn.bfloat16):
+        def rep(
+            name: str,
+            build: Callable[[], torch.Tensor],
+            dtype: ttnn.DataType = ttnn.bfloat16,
+        ):
             return loader.put(f"{key}.ple_{name}", build, dtype)
 
         self.g_key = rep("g_key", lambda: streams(1.0 + get("norm_key.weight").float()))
@@ -114,7 +134,7 @@ class PleBlock:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def keep_host(self, keeps: list[tuple]) -> torch.Tensor:
+    def keep_host(self, keeps: list[tuple[int | None, int, int]]) -> torch.Tensor:
         """The host value of the `keep` input of a step: per lane the `keep_matrix` arguments."""
         m = torch.stack([keep_matrix(*k) for k in keeps])[:, None]
         return m.expand(-1, self.streams, -1, -1).contiguous()
@@ -128,7 +148,13 @@ class PleBlock:
             self.shifts[key] = [self._put(t.contiguous()) for t in m]
         return self.shifts[key]
 
-    def __call__(self, x, e, states: list, keep) -> ttnn.Tensor:
+    def __call__(
+        self,
+        x: ttnn.Tensor,
+        e: ttnn.Tensor,
+        states: list[ttnn.Tensor],
+        keep: ttnn.Tensor,
+    ) -> ttnn.Tensor:
         """x: the residual as `row_tiles` [S * H_T] of L * T rows, T consecutive rows per lane;
         e: [1, 1, 32, E] their n-gram rows. states: the `history` of each of the L lanes; keep:
         `keep_host` of the lanes.
@@ -177,7 +203,9 @@ class PleBlock:
         out = ttnn.add(xs, ttnn.add(gated, ttnn.silu(conv)))
         return from_streams(from_lanes(out, lanes, T), S, H, rows)
 
-    def prefill(self, x, e, state, active: int) -> ttnn.Tensor:
+    def prefill(
+        self, x: ttnn.Tensor, e: ttnn.Tensor, state: ttnn.Tensor, active: int
+    ) -> ttnn.Tensor:
         """x: the residual [1, S, T, H] of T rows, of which the first `active` continue the sequence
         after the state's history (rows 0..8, see `history`); e: their n-gram rows [1, 1, T, E].
 
@@ -259,7 +287,7 @@ class PleBlock:
         return out
 
 
-def to_lanes(t, lanes: int, rows: int) -> ttnn.Tensor:
+def to_lanes(t: ttnn.Tensor, lanes: int, rows: int) -> ttnn.Tensor:
     """[1, C, 32, W] tiles of L * T rows -> [L, C, 32, W], lane b's rows first in its tile."""
     if lanes == 1:
         return t
@@ -271,7 +299,7 @@ def to_lanes(t, lanes: int, rows: int) -> ttnn.Tensor:
     return ttnn.to_layout(t, ttnn.TILE_LAYOUT)
 
 
-def from_lanes(t, lanes: int, rows: int) -> ttnn.Tensor:
+def from_lanes(t: ttnn.Tensor, lanes: int, rows: int) -> ttnn.Tensor:
     """Inverse of `to_lanes`."""
     if lanes == 1:
         return t
@@ -283,7 +311,7 @@ def from_lanes(t, lanes: int, rows: int) -> ttnn.Tensor:
     return ttnn.to_layout(t, ttnn.TILE_LAYOUT)
 
 
-def to_streams(x, streams: int, hidden: int, rows: int) -> ttnn.Tensor:
+def to_streams(x: ttnn.Tensor, streams: int, hidden: int, rows: int) -> ttnn.Tensor:
     """`row_tiles` [S * H_T] of R rows -> [1, S, 32, H] tiles, zero below row R."""
     t = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
     if rows == 1:
@@ -296,7 +324,7 @@ def to_streams(x, streams: int, hidden: int, rows: int) -> ttnn.Tensor:
     return ttnn.to_layout(t, ttnn.TILE_LAYOUT)
 
 
-def from_streams(t, streams: int, hidden: int, rows: int) -> ttnn.Tensor:
+def from_streams(t: ttnn.Tensor, streams: int, hidden: int, rows: int) -> ttnn.Tensor:
     """Inverse of `to_streams`, into a new L1 `row_tiles` tensor."""
     t = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
     t = ttnn.slice(t, [0, 0, 0, 0], [1, streams, rows, hidden])

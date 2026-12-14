@@ -11,6 +11,10 @@ keys of its positions p in rows 16 + p % 16 of a ring [1, 1, 32, 128] of its own
 incomplete group until it completes.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 import ttnn
 
@@ -27,6 +31,10 @@ from tt_models.common.ops.program import (
 from tt_models.common.ops.program import kernel as shared_kernel
 from tt_models.models.qwen4.ops import kernel
 from tt_models.models.qwen4.ops.kv_cache import FORMATS
+
+if TYPE_CHECKING:
+    from tt_models.common.ops.placement import Placement
+
 
 TILE = 32
 GROUP = 4  # tokens per indexer key
@@ -56,9 +64,13 @@ def score_pages(rows: int, blocks: int) -> list[int]:
     return [-(-rows * blocks // 16), 16 * SLOTS]
 
 
+def _align32(size: int) -> int:
+    return -(-size // 32) * 32
+
+
 def select(
-    mesh,
-    cores,
+    mesh: ttnn.MeshDevice,
+    cores: list[ttnn.CoreCoord],
     scores: ttnn.Tensor,
     pos: ttnn.Tensor,
     sel: ttnn.Tensor,
@@ -81,7 +93,8 @@ def select(
     ct = [topk, per_row, seg_ints(topk), SLOTS] + accessor_args(scores, pos, sel)
     sizes = [blocks, pos_bytes, keys]
     addr = [t.buffer_address() for t in (scores, pos, sel)]
-    rt, rt2 = {}, {}
+    rt: dict[ttnn.CoreCoord, list[int]] = {}
+    rt2: dict[ttnn.CoreCoord, list[int]] = {}
     for r in range(rows):
         if r >= first:  # a second row of a core, which has no other cores
             n = mesh.worker_core_from_logical_core(cores[r - first])
@@ -90,7 +103,7 @@ def select(
             continue
         group = cores[r * per_row : (r + 1) * per_row]
         lead = mesh.worker_core_from_logical_core(group[0])
-        coords = []
+        coords: list[int] = []
         for c in group:
             n = mesh.worker_core_from_logical_core(c)
             coords += [n.x, n.y]
@@ -133,7 +146,7 @@ def select(
 
 
 def gather_kv(
-    cores,
+    cores: list[ttnn.CoreCoord],
     k_cache: ttnn.Tensor,
     v_cache: ttnn.Tensor,
     sel: ttnn.Tensor,
@@ -179,11 +192,16 @@ def gather_kv(
         for j in range(per_row)
     }
 
-    def up(x):
-        return -(-x // 32) * 32
-
-    head = up(pos_bytes) + 32 * select_cores + 64 + up(table_bytes)  # per cache
-    size = 2 * head + 2 * 8 * page + 2 * 8 * 8 * 64 + 32 * select_cores + up(pos_bytes)
+    head = (
+        _align32(pos_bytes) + 32 * select_cores + 64 + _align32(table_bytes)
+    )  # per cache
+    size = (
+        2 * head
+        + 2 * 8 * page
+        + 2 * 8 * 8 * 64
+        + 32 * select_cores
+        + _align32(pos_bytes)
+    )
     # K on one data movement RISC, V on the other, each in the format of its cache
     configs = (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())
     formats = [
@@ -207,7 +225,7 @@ def gather_kv(
 
 
 def score(
-    cores,
+    cores: list[ttnn.CoreCoord],
     q: ttnn.Tensor,
     cache: ttnn.Tensor,
     hsum: ttnn.Tensor,
@@ -228,7 +246,7 @@ def score(
     assert q.shape[-1] == KEY_DIM
     where = core_set(cores)
     table_bytes, pos_bytes = table.shape[-1] * 4, pos.shape[-1] * 4
-    up = lambda b: -(-b // 32) * 32  # noqa: E731
+
     bf16, f32 = ttnn.bfloat16, ttnn.float32
     kt = KEY_DIM // TILE
     cbs = [
@@ -238,8 +256,14 @@ def score(
         cb(3, 2, ttnn.uint32, where, 32),
         cb(4, 2 * qt, f32, where),
         cb(5, 2, f32, where),
-        cb(6, 1, ttnn.uint32, where, page_size=up(pos_bytes) + up(table_bytes)),
-        cb(7, 1, ttnn.uint32, where, page_size=up(pos_bytes)),
+        cb(
+            6,
+            1,
+            ttnn.uint32,
+            where,
+            page_size=_align32(pos_bytes) + _align32(table_bytes),
+        ),
+        cb(7, 1, ttnn.uint32, where, page_size=_align32(pos_bytes)),
     ]
     n = len(cores)
     io_r = [q, cache, table, pos, hsum]
@@ -282,7 +306,7 @@ def _norm_constants(eps: float, dim: int) -> list[int]:
 
 
 def indexer_heads(
-    place,
+    place: Placement,
     x: ttnn.Tensor,
     col_base: int,
     gamma: ttnn.Tensor,
@@ -317,7 +341,9 @@ def indexer_heads(
     compute_ct += _norm_constants(eps, KEY_DIM) + [10]
     raddr = [t.buffer_address() for t in (x, gamma, cos, sin)]
     waddr = [t.buffer_address() for t in (q, pos)]
-    reader_rt, writer_rt, compute_rt = {}, {}, {}
+    reader_rt: dict[ttnn.CoreCoord, list[int]] = {}
+    writer_rt: dict[ttnn.CoreCoord, list[int]] = {}
+    compute_rt: dict[ttnn.CoreCoord, list[int]] = {}
     for i, core in enumerate(cores):
         user, t = i // 2, 2 * (i % 2)
         ring = rings[min(user // rows_per_lane, len(rings) - 1)]
@@ -354,7 +380,7 @@ def indexer_heads(
 
 
 def indexer_compress(
-    place,
+    place: Placement,
     rows: int,
     gamma: ttnn.Tensor,
     rope: tuple[ttnn.Tensor, ttnn.Tensor],
@@ -427,7 +453,9 @@ def indexer_compress(
         pack_keys(cores[0], out, pos, table, cache, rows)
 
 
-def write_rows(mesh, src: ttnn.Tensor, rows: list[int], cache: ttnn.Tensor):
+def write_rows(
+    mesh: ttnn.MeshDevice, src: ttnn.Tensor, rows: list[int], cache: ttnn.Tensor
+):
     """Row i of src [N, KEY_DIM] (bf16 TILE) to row `rows[i]` of the indexer cache (`cache_row`) or of
     a ring (-1 skips it), on up to ROW_CORES cores (see qsa_rows.cpp)."""
 
@@ -446,14 +474,31 @@ def write_rows(mesh, src: ttnn.Tensor, rows: list[int], cache: ttnn.Tensor):
     target.deallocate(True)
 
 
-def pack_keys(core, src, pos, table, cache, rows: int):
+def pack_keys(
+    core: ttnn.CoreCoord,
+    src: ttnn.Tensor,
+    pos: ttnn.Tensor,
+    table: ttnn.Tensor,
+    cache: ttnn.Tensor,
+    rows: int,
+):
     """The decode keys of `indexer_compress(staged=...)`, row u of src [32, KEY_DIM], into the
     indexer cache: the key of the group that pos[u] completes, if any (see qsa_rows.cpp)."""
     pos_bytes, table_bytes = pos.shape[-1] * 4, table.shape[-1] * 4
     _pack_rows([core], 1, src, pos, pos_bytes, cache, table, table_bytes, rows)
 
 
-def _pack_rows(cores, mode, src, map_, map_bytes, cache, table, table_bytes, n):
+def _pack_rows(
+    cores: list[ttnn.CoreCoord],
+    mode: int,
+    src: ttnn.Tensor,
+    map_: ttnn.Tensor,
+    map_bytes: int,
+    cache: ttnn.Tensor,
+    table: ttnn.Tensor,
+    table_bytes: int,
+    n: int,
+):
 
     assert src.shape[-1] == KEY_DIM
     assert cache.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
@@ -487,7 +532,7 @@ ATTEND_SK = 8  # key tiles per chunk of `attend`
 
 
 def attend(
-    cores,
+    cores: list[ttnn.CoreCoord],
     q: ttnn.Tensor,
     k_cache: ttnn.Tensor,
     v_cache: ttnn.Tensor,
@@ -529,8 +574,13 @@ def attend(
     # the key tiles of a full table: the programs do not depend on the pass's context
     cap = -(-table.shape[-1] * 2 // 32) * 32
 
-    up = lambda b: -(-b // 32) * 32  # noqa: E731
-    plan_bytes = 32 * up(seg * 4) + cap // 8 + up(2 * cap) + 32 + up(table_bytes)
+    plan_bytes = (
+        32 * _align32(seg * 4)
+        + cap // 8
+        + _align32(2 * cap)
+        + 32
+        + _align32(table_bytes)
+    )
     cbs = [
         cb(0, hs * dt, bf16, where),
         cb(1, 2 * sk * dt, k_cache.dtype, where),
@@ -550,7 +600,7 @@ def attend(
         cb(15, 2, ttnn.int32, where, page_size=16),
         cb(16, 4, ttnn.uint32, where, page_size=32),
         cb(17, 1, ttnn.uint32, where, page_size=plan_bytes),
-        cb(18, 1, ttnn.uint32, where, page_size=up(table_bytes)),
+        cb(18, 1, ttnn.uint32, where, page_size=_align32(table_bytes)),
     ]
     scale_bits = f32_bits(scale)
     plan_ct = [sk, seg, cap, v_page, table_bytes] + accessor_args(sel, v_cache, table)
@@ -605,7 +655,7 @@ def attend(
 
 
 def prefill_scores(
-    cores,
+    cores: list[ttnn.CoreCoord],
     iq: ttnn.Tensor,
     cache: ttnn.Tensor,
     table: ttnn.Tensor,
@@ -678,7 +728,7 @@ SELECT_GROUPS = 8192
 
 
 def prefill_select(
-    cores,
+    cores: list[ttnn.CoreCoord],
     scores: ttnn.Tensor,
     sel: ttnn.Tensor,
     first: int,
@@ -703,7 +753,7 @@ def prefill_select(
     ct = [topk, seg] + accessor_args(scores, sel)
     addr = [scores.buffer_address(), sel.buffer_address()]
 
-    def args(i):
+    def args(i: int):
         r0, r1 = spans[i]
         return addr + [G // TILE, first, count, sel_first, r0, r1 - r0, G]
 

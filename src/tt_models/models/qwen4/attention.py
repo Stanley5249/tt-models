@@ -24,7 +24,10 @@ selects groups like the decode steps, then attends sparsely: each tile row of 32
 the key tiles that its rows selected (`_sparse_prefill`, `qsa.attend`).
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import ttnn
@@ -32,15 +35,25 @@ import ttnn
 from tt_models.common.device import HIFI2, HIFI3, TILE, WeightLoader, all_reduce
 from tt_models.common.ops.dram_linear import DramLinear, linear_blocks
 from tt_models.common.ops.heads import concat_heads, qkv_heads
-from tt_models.common.ops.placement import Placement
-from tt_models.common.ops.prefetch import Prefetcher
+from tt_models.common.ops.prefetch import fetched
 from tt_models.common.ops.program import grid_cores, tile_rows
 from tt_models.common.ops.rope import apply_rope
-from tt_models.models.qwen4.checkpoint import Weights
-from tt_models.models.qwen4.linear_attention import fetched
 from tt_models.models.qwen4.ops import qsa
 from tt_models.models.qwen4.ops.kv_cache import fill_kv, shift_rows, write_kv
 from tt_models.models.qwen4.ops.pages import PageGather, plain_linear
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+
+    from tt_models.common.ops.placement import Placement
+    from tt_models.common.ops.prefetch import Item, Prefetcher
+    from tt_models.models.qwen4.checkpoint import Weights
+    from tt_models.models.qwen4.model import Step
+
+
+type KVCache = tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]
 
 DENSE_TOKENS = 2051  # the indexer keeps every token up to here
 HIFI4 = ttnn.WormholeComputeKernelConfig(
@@ -80,12 +93,15 @@ def head_order(dim: int, rotary: int) -> list[int]:
 
 
 def rope_rows(
-    cfg, positions: torch.Tensor, dim: int
+    cfg: Qwen4ExpTextConfig, positions: torch.Tensor, dim: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """cos and sin [len(positions), dim] in the device head order of `head_order(dim, rotary)`,
     for text positions (equal temporal, height and width ids, where the interleaved M-RoPE is a
     plain RoPE). The QSA indexer's heads (dim 128) rotate the same dims as the attention heads."""
     rope = cfg.rope_parameters
+    assert rope is not None
+    assert rope["partial_rotary_factor"] is not None
+    assert rope["rope_theta"] is not None
     rotary = int(cfg.head_dim * rope["partial_rotary_factor"])
     half = rotary // 2
     inv_freq = 1.0 / (
@@ -103,7 +119,12 @@ def rope_rows(
 class AttentionOps:
     """The programs of the block, shared by all attention layers."""
 
-    def __init__(self, place: Placement, cfg, dtype=ttnn.bfloat8_b):
+    def __init__(
+        self,
+        place: Placement,
+        cfg: Qwen4ExpTextConfig,
+        dtype: ttnn.DataType = ttnn.bfloat8_b,
+    ):
         self.place = place
         tp = place.mesh.get_num_devices()
         self.n_q = cfg.num_attention_heads // tp
@@ -113,6 +134,9 @@ class AttentionOps:
         self.kv_dtypes = (ttnn.bfloat16, ttnn.bfloat16)  # of the paged k and v caches
         self.idx_dtype = ttnn.bfloat16  # of the paged indexer cache
         H = cfg.hidden_size
+        assert cfg.indexer_n_heads is not None
+        assert cfg.indexer_head_dim is not None
+        assert cfg.indexer_budget is not None
         self.idx_heads = cfg.indexer_n_heads
         self.idx_dim = cfg.indexer_head_dim
         assert self.idx_dim == qsa.KEY_DIM
@@ -130,7 +154,7 @@ class AttentionOps:
         self.queries = {}  # by rows: the indexer queries, see `index_queries`
         self.wo = DramLinear(place, self.n_q * self.dim, H, 3, dtype, exchange=True)
 
-        def plain(op):
+        def plain(op: DramLinear):
             pages = plain_linear(op.k_t * TILE, op.n, op.cols)
             shape = [1, 1, op.k_t * TILE, pages.shape[1] * TILE]
             return PageGather(place.mesh, pages, shape=shape)
@@ -206,7 +230,7 @@ class Attention:
         self,
         loader: WeightLoader,
         weights: Weights,
-        cfg,
+        cfg: Qwen4ExpTextConfig,
         layer: str,
         key: str,
         ops: AttentionOps,
@@ -214,15 +238,18 @@ class Attention:
         self.ops = ops
         self.cfg = cfg
         self.prefetcher: Prefetcher | None = None
-        self.qkv_item = self.wo_item = None
+        self.qkv_item: Item | None = None
+        self.wo_item: Item | None = None
         p = layer + "self_attn."
         chips = loader.tp
         H, dim = cfg.hidden_size, cfg.head_dim
+        assert cfg.rope_parameters is not None
+        assert cfg.rope_parameters["partial_rotary_factor"] is not None
         rotary = int(dim * cfg.rope_parameters["partial_rotary_factor"])
         order = head_order(dim, rotary)
         n_q, n_kv = ops.n_q, ops.n_kv
 
-        def get(name):
+        def get(name: str):
             return weights.tensor(p + name)
 
         idx_order = head_order(ops.idx_dim, rotary)
@@ -252,7 +279,7 @@ class Attention:
             ]
             return linear_blocks(per_chip, ops.wo.cols)
 
-        def put(name, build, op):
+        def put(name: str, build: Callable[[], torch.Tensor], op: DramLinear):
             return loader.put(
                 f"{key}.{name}",
                 build,
@@ -264,7 +291,7 @@ class Attention:
         self.qkv = put("attn_qkvi", qkv, ops.qkv)
         self.wo = put("attn_wo", wo, ops.wo)
 
-        def gamma(name, order=order):
+        def gamma(name: str, order: list[int] = order):
             g = 1.0 + get(name + ".weight").float()[order]
             return ttnn.from_torch(
                 g.reshape(1, 1, 1, -1),
@@ -295,7 +322,13 @@ class Attention:
         self.qkv_item = self.ops.qkv.prefetch(self.qkv, prefetcher)
         self.wo_item = self.ops.wo.prefetch(self.wo, prefetcher)
 
-    def decode(self, x, step, kv, rings: list[ttnn.Tensor]) -> ttnn.Tensor:
+    def decode(
+        self,
+        x: ttnn.Tensor,
+        step: Step,
+        kv: KVCache,
+        rings: list[ttnn.Tensor],
+    ) -> ttnn.Tensor:
         """x: the mixed block input as `row_tiles` of B rows -> the block output as `row_tiles`.
 
         step: the step's inputs (`model.Step`): the RoPE rows, the int32 positions `cur_pos` (-1 for
@@ -308,7 +341,7 @@ class Attention:
         k_cache, v_cache, idx_cache = kv
         rows = tile_rows(x)
         cur_pos, page_table = step.cur_pos, step.page_table
-        xqkv = ops.qkv(x, self.qkv, **fetched(self.prefetcher, self.qkv_item))
+        xqkv = ops.qkv(x, self.qkv, fetch=fetched(self.prefetcher, self.qkv_item))
         q, k, v = qkv_heads(
             place,
             xqkv,
@@ -381,12 +414,19 @@ class Attention:
         q.deallocate(True)
         gated = concat_heads(place, attn, ops.n_q, rows, xqkv, ops.gate_first)
         attn.deallocate(True)
-        xqkv.deallocate(True)  # pyrefly: ignore [missing-attribute] - one tensor without a tail
-        out = ops.wo(gated, self.wo, **fetched(self.prefetcher, self.wo_item))
+        xqkv.deallocate(True)
+        out = ops.wo(gated, self.wo, fetch=fetched(self.prefetcher, self.wo_item))
         gated.deallocate(True)
         return out
 
-    def _sparse(self, q, iq, kv, step, rows: int) -> ttnn.Tensor:
+    def _sparse(
+        self,
+        q: ttnn.Tensor,
+        iq: ttnn.Tensor,
+        kv: KVCache,
+        step: Step,
+        rows: int,
+    ) -> ttnn.Tensor:
         """The attention of the decode rows to the tokens the indexer selects (`qsa`): the scores of
         every lane's groups, the top groups of every row, their K and V in compact caches."""
         ops = self.ops
@@ -398,7 +438,11 @@ class Attention:
         dram = ttnn.DRAM_MEMORY_CONFIG
         cores = place.cores(place.grid.x * place.grid.y)
 
-        def alloc(shape, dtype, layout=ttnn.TILE_LAYOUT):
+        def alloc(
+            shape: Sequence[int],
+            dtype: ttnn.DataType,
+            layout: ttnn.Layout = ttnn.TILE_LAYOUT,
+        ):
             return ttnn.allocate_tensor_on_device(
                 ttnn.Shape(shape), dtype, layout, mesh, dram
             )
@@ -488,7 +532,7 @@ class Attention:
         )
         qkv.deallocate(True)
 
-        def norm_rope(t, gamma):
+        def norm_rope(t: ttnn.Tensor, gamma: ttnn.Tensor):
             normed = ttnn.multiply(ttnn.rms_norm(t, epsilon=ops.eps), gamma)
             return apply_rope(normed, rows.cos, rows.sin)
 
@@ -510,7 +554,7 @@ class Attention:
         )
         start, stop = first // group, end // group  # the groups the pass completes
 
-        def put(t):
+        def put(t: ttnn.Tensor):
             return ttnn.from_torch(
                 t,
                 dtype=ttnn.bfloat16,
@@ -596,7 +640,13 @@ class Attention:
             t.deallocate(True)
         return out
 
-    def _sparse_prefill(self, q, iq, kv, rows: PrefillRows) -> ttnn.Tensor:
+    def _sparse_prefill(
+        self,
+        q: ttnn.Tensor,
+        iq: ttnn.Tensor,
+        kv: KVCache,
+        rows: PrefillRows,
+    ) -> ttnn.Tensor:
         """The attention of the pass's rows q [1, n_q, T, dim] to the tokens the indexer selects
         -> [1, 1, T, n_q * dim]. In chunks of rows: their scores of every group
         (`qsa.prefill_scores`) and their top groups (`select`); then `qsa.attend`, which reads
@@ -622,7 +672,11 @@ class Attention:
         risc = 2 * len(cores)
         R = fit // risc * risc if fit >= risc else max(TILE, fit // TILE * TILE)
 
-        def alloc(shape, dtype, layout=ttnn.TILE_LAYOUT):
+        def alloc(
+            shape: Sequence[int],
+            dtype: ttnn.DataType,
+            layout: ttnn.Layout = ttnn.TILE_LAYOUT,
+        ):
             return ttnn.allocate_tensor_on_device(
                 ttnn.Shape(shape), dtype, layout, mesh, dram
             )
@@ -649,7 +703,13 @@ class Attention:
         sel.deallocate(True)
         return out
 
-    def fill(self, x, kv, rows: PrefillRows, ring: ttnn.Tensor):
+    def fill(
+        self,
+        x: ttnn.Tensor,
+        kv: KVCache,
+        rows: PrefillRows,
+        ring: ttnn.Tensor,
+    ):
         """Only write the K and V of the rows of x [1, 1, T, H] to the caches."""
         k_cache, v_cache, idx_cache = kv
         q, k, v, gate, idx = self.project(x, rows)
@@ -660,7 +720,13 @@ class Attention:
         self._index_fill(idx, idx_cache, ring, rows)
         idx.deallocate(True)
 
-    def prefill(self, x, kv, rows: PrefillRows, ring: ttnn.Tensor) -> ttnn.Tensor:
+    def prefill(
+        self,
+        x: ttnn.Tensor,
+        kv: KVCache,
+        rows: PrefillRows,
+        ring: ttnn.Tensor,
+    ) -> ttnn.Tensor:
         """x: the mixed block input [1, 1, T, H] -> the block output, on both chips. Writes the K
         and V of the rows to the caches; ring: the lane's raw-key ring."""
         k_cache, v_cache, idx_cache = kv
@@ -711,7 +777,7 @@ class Attention:
         return all_reduce(ops.place, out)
 
 
-def _fill(cache, t: ttnn.Tensor, rows: PrefillRows):
+def _fill(cache: ttnn.Tensor, t: ttnn.Tensor, rows: PrefillRows):
     """Write the [1, 1, T, dim] K or V rows of a pass to their positions in the cache; t is freed."""
     mesh = t.device()
     if t.memory_config().buffer_type != ttnn.BufferType.DRAM:
@@ -723,7 +789,12 @@ def _fill(cache, t: ttnn.Tensor, rows: PrefillRows):
 
 
 def _shift(
-    cores, t: ttnn.Tensor, rows: int, src0: int, dst0: int, count: int
+    cores: list[ttnn.CoreCoord],
+    t: ttnn.Tensor,
+    rows: int,
+    src0: int,
+    dst0: int,
+    count: int,
 ) -> ttnn.Tensor:
     """`shift_rows` of a [1, heads, R, dim] TILE tensor, which is freed, to `rows` rows (TILE)."""
     rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)

@@ -11,7 +11,10 @@ vLLM owns the paged K/V of every layer (`kv_cache.py`): each layer reads and wri
 the blocks that its KV-cache group's page table names, at absolute positions.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import torch
 import ttnn
@@ -29,11 +32,21 @@ from tt_models.common.device import (
 )
 from tt_models.common.ops.dram_linear import DramLinear, linear_blocks
 from tt_models.common.ops.heads import concat_heads, qkv_heads
-from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.prefetch import fetched
 from tt_models.common.ops.program import tile_rows
 from tt_models.common.ops.rope import apply_rope
 from tt_models.models.gemma4.checkpoint import attention_dims
-from tt_models.models.gemma4.kv_cache import LayerKv
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    from tt_models.common.ops.placement import Placement
+    from tt_models.common.ops.prefetch import Prefetcher
+    from tt_models.common.ops.tail import Tail
+    from tt_models.models.gemma4.checkpoint import WeightSource
+    from tt_models.models.gemma4.kv_cache import LayerKv
 
 
 @dataclass(frozen=True)
@@ -45,7 +58,8 @@ class AttnShape:
     window: int | None
 
 
-def attn_shape(cfg, layer_idx: int, tp: int) -> AttnShape:
+def attn_shape(cfg: Gemma4TextConfig, layer_idx: int, tp: int) -> AttnShape:
+    assert cfg.layer_types is not None
     kind = cfg.layer_types[layer_idx]
     head_dim, n_kv = attention_dims(cfg)[kind]
     sliding = kind == "sliding_attention"
@@ -63,16 +77,21 @@ class PrefillGroup:
     """Where the pieces of one prefill pass lie in one KV-cache group."""
 
     # (first row, rows, block ids): the rows whose K and V go to those blocks
-    fills: list = field(default_factory=list)
+    fills: list[tuple[int, int, ttnn.Tensor]] = field(default_factory=list)
     # (first row, rows, page table, chunk start) of every piece
-    reads: list = field(default_factory=list)
+    reads: list[tuple[int, int, ttnn.Tensor, ttnn.Tensor]] = field(default_factory=list)
 
     def deallocate(self):
         for t in [f[2] for f in self.fills] + [t for r in self.reads for t in r[2:]]:
             t.deallocate(True)
 
 
-def head_norm(x: ttnn.Tensor, weight, eps: float, memory_config=DRAM) -> ttnn.Tensor:
+def head_norm(
+    x: ttnn.Tensor,
+    weight: ttnn.Tensor,
+    eps: float,
+    memory_config: ttnn.MemoryConfig = DRAM,
+) -> ttnn.Tensor:
     """RMSNorm over head_dim of a [1, H, S, D] or [1, B, H, D] tensor."""
     shape = list(x.shape)
     flat = ttnn.reshape(x, (1, 1, shape[0] * shape[1] * shape[2], shape[3]))
@@ -89,7 +108,13 @@ def head_norm(x: ttnn.Tensor, weight, eps: float, memory_config=DRAM) -> ttnn.Te
 class AttentionOps:
     """The decode projections of one layer kind, shared by its layers."""
 
-    def __init__(self, place: Placement, cfg, layer_idx: int, dtype=ttnn.bfloat8_b):
+    def __init__(
+        self,
+        place: Placement,
+        cfg: Gemma4TextConfig,
+        layer_idx: int,
+        dtype: ttnn.DataType = ttnn.bfloat8_b,
+    ):
         self.place = place
         s = attn_shape(cfg, layer_idx, place.mesh.get_num_devices())
         H = cfg.hidden_size
@@ -104,11 +129,11 @@ class Attention:
     def __init__(
         self,
         loader: WeightLoader,
-        ckpt,
-        cfg,
+        ckpt: WeightSource,
+        cfg: Gemma4TextConfig,
         layer_idx: int,
         ops: AttentionOps,
-        dtype=ttnn.bfloat8_b,
+        dtype: ttnn.DataType = ttnn.bfloat8_b,
     ):
         tp = loader.tp
         self.cfg = cfg
@@ -153,7 +178,7 @@ class Attention:
         )
 
         # decode copies of the projections, laid out for streaming
-        def stream(name, op, build):
+        def stream(name: str, op: DramLinear, build: Callable[[], list[torch.Tensor]]):
             return loader.put(
                 f"L{layer_idx}.{name}_c{op.cols}",
                 lambda: linear_blocks(build(), op.cols),
@@ -178,7 +203,7 @@ class Attention:
             for name in ("q_norm", "k_norm")
         )
 
-    def plan(self, prefetcher):
+    def plan(self, prefetcher: Prefetcher):
         """Add the weights of the decode projections to the plan, in the order of their use."""
         self.prefetcher = prefetcher
         self.qkv_item = self.ops.qkv.prefetch(self.qkv_stream, prefetcher)
@@ -187,7 +212,11 @@ class Attention:
     # -- prefill -----------------------------------------------------------
 
     def prefill(
-        self, h: ttnn.Tensor, rope, kv: LayerKv, group: PrefillGroup
+        self,
+        h: ttnn.Tensor,
+        rope: tuple[ttnn.Tensor, ttnn.Tensor],
+        kv: LayerKv,
+        group: PrefillGroup,
     ) -> ttnn.Tensor:
         """h: normed rows [1, 1, T, H], replicated. Returns the all-reduced attention output, of the same
         shape. The K and V of the rows go to the cache, and every piece attends to what its page table
@@ -235,7 +264,9 @@ class Attention:
         out.deallocate(True)
         return all_reduce(self.ops.place, out2)
 
-    def _attend(self, q, kv: LayerKv, page_table, start):
+    def _attend(
+        self, q: ttnn.Tensor, kv: LayerKv, page_table: ttnn.Tensor, start: ttnn.Tensor
+    ):
         s = self.shape
         # Chunks of other sizes round differently. Q chunks of one tile row are the only ones that
         # every piece can have, and use the cores best.
@@ -259,7 +290,7 @@ class Attention:
             **kv.sdpa_args(),
         )
 
-    def _project(self, h, rope):
+    def _project(self, h: ttnn.Tensor, rope: tuple[ttnn.Tensor, ttnn.Tensor]):
         """Normalized and rotated Q, K and V heads of the rows h [1, 1, T, H]."""
         s = self.shape
         xqkv = ttnn.linear(
@@ -281,7 +312,9 @@ class Attention:
         k = self._norm_rope(k, self.k_norm, rope)
         return q, k, head_norm(v, None, self.eps)
 
-    def _norm_rope(self, x, weight, rope):
+    def _norm_rope(
+        self, x: ttnn.Tensor, weight: ttnn.Tensor, rope: tuple[ttnn.Tensor, ttnn.Tensor]
+    ):
         normed = head_norm(x, weight, self.eps)
         x.deallocate(True)
         out = apply_rope(normed, *rope)
@@ -291,8 +324,14 @@ class Attention:
     # -- decode ------------------------------------------------------------
 
     def decode(
-        self, x: ttnn.Tensor, rope, kv: LayerKv, page_table, cur_pos, tail
-    ) -> list:
+        self,
+        x: ttnn.Tensor,
+        rope: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor],
+        kv: LayerKv,
+        page_table: ttnn.Tensor,
+        cur_pos: ttnn.Tensor,
+        tail: Tail,
+    ) -> list[ttnn.Tensor]:
         """x: normed input as a `row_tiles` tensor of B rows. Returns the outputs of the tail.
 
         rope: (cos table, sin table, table rows of the users), see `qkv_heads`.
@@ -302,9 +341,7 @@ class Attention:
         s = self.shape
         batch = tile_rows(x)
         pre = self.prefetcher
-        xqkv = self.ops.qkv(
-            x, self.qkv_stream, item=pre.active(self.qkv_item), prefetcher=pre
-        )
+        xqkv = self.ops.qkv(x, self.qkv_stream, fetch=fetched(pre, self.qkv_item))
         q, k, v = qkv_heads(
             self.ops.place,
             xqkv,
@@ -316,7 +353,7 @@ class Attention:
             rope,
             self.eps,
         )
-        xqkv.deallocate(True)  # pyrefly: ignore [missing-attribute] - one tensor without a tail
+        xqkv.deallocate(True)
 
         # The fused update has no geometry override for views of another layer's
         # buffer (the global layers'), and needs k and v on cores of their own.
@@ -368,8 +405,6 @@ class Attention:
         q.deallocate(True)
         out = concat_heads(self.ops.place, attn, s.n_q, batch)
         attn.deallocate(True)
-        outs = self.ops.wo(
-            out, self.wo_stream, tail, pre.active(self.wo_item), prefetcher=pre
-        )
+        outs = self.ops.wo(out, self.wo_stream, tail, fetch=fetched(pre, self.wo_item))
         out.deallocate(True)
         return outs

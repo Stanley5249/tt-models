@@ -19,7 +19,13 @@ pytestmark = pytest.mark.device
 BLOCKS, WIDTH, DIM = 12, 8, 256
 
 
-def put(mesh, t, dtype, layout=ttnn.TILE_LAYOUT, memory=ttnn.DRAM_MEMORY_CONFIG):
+def put(
+    mesh: ttnn.MeshDevice,
+    t: torch.Tensor,
+    dtype: ttnn.DataType,
+    layout: ttnn.Layout = ttnn.TILE_LAYOUT,
+    memory: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG,
+):
     return ttnn.from_torch(
         t,
         dtype=dtype,
@@ -30,7 +36,7 @@ def put(mesh, t, dtype, layout=ttnn.TILE_LAYOUT, memory=ttnn.DRAM_MEMORY_CONFIG)
     )
 
 
-def back(t):
+def back(t: ttnn.Tensor):
     return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()
 
 
@@ -43,7 +49,9 @@ def back(t):
     ],
 )
 @pytest.mark.parametrize("rows", [1, 4])
-def test_write_kv(mesh, k_type, v_type, rows: int):
+def test_write_kv(
+    mesh: ttnn.MeshDevice, k_type: ttnn.DataType, v_type: ttnn.DataType, rows: int
+):
     place = Placement(mesh)
     lanes = 2
     g = torch.Generator().manual_seed(rows)
@@ -100,7 +108,9 @@ def test_write_kv(mesh, k_type, v_type, rows: int):
 @pytest.mark.parametrize(
     ("size", "first", "n"), [(128, 0, 128), (128, 70, 57), (256, 1000, 200)]
 )
-def test_fill_kv(mesh, dtype, size: int, first: int, n: int):
+def test_fill_kv(
+    mesh: ttnn.MeshDevice, dtype: ttnn.DataType, size: int, first: int, n: int
+):
     """Rows 0 .. n of a pass land at positions first .. through the table; the cached rows around
     them keep their values."""
     g = torch.Generator().manual_seed(first)
@@ -130,7 +140,7 @@ def test_fill_kv(mesh, dtype, size: int, first: int, n: int):
 @pytest.mark.parametrize(
     ("src0", "dst0", "count"), [(0, 40, 128), (40, 0, 128), (37, 0, 9)]
 )
-def test_shift_rows(mesh, src0: int, dst0: int, count: int):
+def test_shift_rows(mesh: ttnn.MeshDevice, src0: int, dst0: int, count: int):
     g = torch.Generator().manual_seed(src0 + dst0)
     src = torch.randn(1, 3, 192, DIM, generator=g)
     rows = 192 if count == 128 else 64

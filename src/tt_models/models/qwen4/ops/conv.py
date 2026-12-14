@@ -40,7 +40,13 @@ def tap_tiles(taps: torch.Tensor) -> torch.Tensor:
     return taps.repeat_interleave(TILE, dim=-2)
 
 
-def causal_conv(x, hist, taps, shifts, channels: int):
+def causal_conv(
+    x: ttnn.Tensor,
+    hist: ttnn.Tensor,
+    taps: ttnn.Tensor,
+    shifts: ttnn.Tensor,
+    channels: int,
+):
     """x [1, 1, T, N] bf16 TILE, channels in its first `channels` columns; hist [1, 1, 32, C], rows
     0..2 the three inputs before row 0; taps from `tap_tiles`; shifts from `shift_tiles`.
 

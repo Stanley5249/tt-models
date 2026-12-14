@@ -1,12 +1,18 @@
+from __future__ import annotations
+
 import json
+from typing import TYPE_CHECKING
 
 import torch
 from safetensors.torch import save_file
 
 from tt_models.models.qwen4.ple import HostPLE
 
+if TYPE_CHECKING:
+    from pathlib import Path
 
-def _snapshot(root):
+
+def _snapshot(root: Path):
     config = {
         "ple_layer_ids": [2],
         "heads_per_ngram": 2,
@@ -42,7 +48,7 @@ def _snapshot(root):
     return table
 
 
-def test_ple_lookup_chunks_and_rollback(tmp_path):
+def test_ple_lookup_chunks_and_rollback(tmp_path: Path):
     table = _snapshot(tmp_path)
     ple = HostPLE(tmp_path)
     tokens = torch.tensor([[1, 3, 29, 5, 4, 17, 20], [29, 2, 9, 11, 4, 29, 29]])

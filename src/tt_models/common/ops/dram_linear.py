@@ -6,12 +6,15 @@ worker b % stride next to that bank. A hub core multicasts the input to the whol
 grid while the workers already stream their first blocks.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, overload
+
 import torch
 import ttnn
 
 from tt_models.common.ops.exchange import Exchange
 from tt_models.common.ops.norm import f32_bits
-from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.prefetch import SLOT
 from tt_models.common.ops.program import (
     TILE_BYTES,
@@ -25,6 +28,12 @@ from tt_models.common.ops.program import (
     tile_bytes,
     tile_rows,
 )
+
+if TYPE_CHECKING:
+    from tt_models.common.ops.placement import Placement, Workers
+    from tt_models.common.ops.prefetch import Fetch, Prefetcher
+    from tt_models.common.ops.tail import Tail
+
 
 TILE = 32
 
@@ -51,9 +60,9 @@ class DramLinear:
         k: int,
         n: int,
         cols: int,
-        dtype,
-        fidelity=ttnn.MathFidelity.HiFi2,
-        out_dtype=ttnn.bfloat16,
+        dtype: ttnn.DataType,
+        fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2,
+        out_dtype: ttnn.DataType = ttnn.bfloat16,
         exchange: bool = False,
     ):
         """exchange: the output is a partial sum, and the program adds the other chip's partial."""
@@ -74,26 +83,45 @@ class DramLinear:
     def memory_config(self):
         return self.place.shard_memory_config(self.block_tiles)
 
-    def prefetch(self, weight, prefetcher):
+    def prefetch(self, weight: ttnn.Tensor, prefetcher: Prefetcher):
         """Plan the weight for a prefetched call."""
         assert SLOT % self.cols == 0
         # A worker's blocks start on slots of their own, so it may stream more than one.
         assert not self.exchange or self.blocks <= self.place.stride
         return prefetcher.add(weight, self.block_tiles, self.blocks)
 
+    @overload
     def __call__(
         self,
-        x,
-        weight,
-        tail=None,
-        item=None,
-        prefetcher=None,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        x: ttnn.Tensor,
+        weight: ttnn.Tensor,
+        tail: None = None,
+        fetch: Fetch | None = None,
+        memory_config: ttnn.MemoryConfig = ...,
+    ) -> ttnn.Tensor: ...
+
+    @overload
+    def __call__(
+        self,
+        x: ttnn.Tensor,
+        weight: ttnn.Tensor,
+        tail: Tail,
+        fetch: Fetch | None = None,
+        memory_config: ttnn.MemoryConfig = ...,
+    ) -> list[ttnn.Tensor]: ...
+
+    def __call__(
+        self,
+        x: ttnn.Tensor,
+        weight: ttnn.Tensor,
+        tail: Tail | None = None,
+        fetch: Fetch | None = None,
+        memory_config: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
     ):
         """x: `row_tiles` tensor of K / 32 columns -> `row_tiles` tensor of N / 32 columns.
 
         With a tail (needs `exchange`), the list of its outputs; without one, an `exchange` output is
-        the sum of both chips' partials. With an `item` the weights come from
+        the sum of both chips' partials. With `fetch` the weights come from
         the prefetcher.
         """
         mesh, rows = self.place.mesh, tile_rows(x)
@@ -103,19 +131,26 @@ class DramLinear:
         else:
             outs = [row_tiles(mesh, self.n_t, rows, self.out_dtype, memory_config)]
         io = [x, weight] + (tail.io() if tail else []) + outs
-        if item is not None:
-            assert prefetcher is not None
-            io.insert(2, prefetcher.ring)
+        if fetch:
+            io.insert(2, fetch[1].ring)
         self.place.run(
             io,
             lambda chip, w, hub: self._program(
-                x, weight, tail, item, prefetcher, outs, chip, w, hub
+                x, weight, tail, fetch, outs, chip, w, hub
             ),
         )
         return outs if tail else outs[0]
 
     def _program(
-        self, x, weight, tail, item, prefetcher, outs, chip, workers, hub_core
+        self,
+        x: ttnn.Tensor,
+        weight: ttnn.Tensor,
+        tail: Tail | None,
+        fetch: Fetch | None,
+        outs: list[ttnn.Tensor],
+        chip: int,
+        workers: Workers,
+        hub_core: ttnn.CoreCoord,
     ):
         place, out = self.place, outs[0]
         hub = place.noc(hub_core)
@@ -128,13 +163,13 @@ class DramLinear:
         w_tiles -= w_tiles % self.block_tiles
         cbs = [
             cb(self.CB_X, self.k_t, ttnn.bfloat16, everywhere, rows=rows),
-            prefetcher.buffer(self.CB_W)
-            if item
+            fetch[1].buffer(self.CB_W)
+            if fetch
             else cb(self.CB_W, w_tiles, self.dtype, everywhere),
             cb(self.CB_OUT, 4 * self.cols, self.out_dtype, everywhere, rows=rows),
         ]
         sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, everywhere, 0)]
-        fp32_cbs = []
+        fp32_cbs: list[int] = []
         gate = [0, 0]
         ex = None
         if self.exchange:
@@ -153,9 +188,10 @@ class DramLinear:
             ]
             + on_hub(x)
         )
-        if item:
+        if fetch:
             defines.append(("PREFETCHED", "1"))
-        tail_ct, tail_rt = [], []
+        tail_ct: list[int] = []
+        tail_rt: list[int] = []
         if tail is not None:
             cbs = tail.buffers(place, self.blocks, self.cols, rows) + cbs
             sems += tail.semaphores(place)
@@ -166,7 +202,7 @@ class DramLinear:
             self.k_t,
             self.n_t,
             self.cols,
-            SLOT // self.cols if item else self.chunk,
+            SLOT // self.cols if fetch else self.chunk,
             place.banks,
             place.stride,
             TILE_BYTES[self.dtype],
@@ -174,12 +210,15 @@ class DramLinear:
             int(self.exchange),
             *gate,
         ]
-        reader_rt, writer_rt, compute_rt = {}, {}, {}
+        reader_rt: dict[ttnn.CoreCoord, list[int]] = {}
+        writer_rt: dict[ttnn.CoreCoord, list[int]] = {}
+        compute_rt: dict[ttnn.CoreCoord, list[int]] = {}
         for q, (bank, _, core) in enumerate(active):
             count = len(range(q, self.blocks, place.stride))
             reader_rt[core] = [weight.buffer_address(), bank, q, count]
             first_tile = 0
-            if item:
+            if fetch:
+                item, prefetcher = fetch
                 reader_rt[core] = [item.slots[q]]
                 reader_rt[core] += prefetcher.reader_args(item, chip, q)
                 first_tile = item.first[q] % prefetcher.slots * SLOT
@@ -192,7 +231,7 @@ class DramLinear:
         hub_ct = common + place.mcast_args() + accessor_args(x)
         kernels = place.stream_kernels(
             active,
-            "ring_reader.cpp" if item else "linear_reader.cpp",
+            "ring_reader.cpp" if fetch else "linear_reader.cpp",
             "linear_writer.cpp",
             common,
             common + accessor_args(out) + [hub.x, hub.y] + tail_ct,

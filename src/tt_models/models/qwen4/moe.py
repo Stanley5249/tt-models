@@ -6,6 +6,10 @@ half of the intermediate columns of every expert (TP=2), and the experts program
 chip's partial output, so the output is the whole block output on both chips.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 import ttnn
 
@@ -15,12 +19,19 @@ from tt_models.common.ops.feed_forward import (
     down_blocks,
     gate_up_units,
 )
-from tt_models.common.ops.placement import Placement
-from tt_models.common.ops.prefetch import Prefetcher
 from tt_models.common.ops.routed_experts import routed_experts
 from tt_models.common.ops.router import PARTS, DecodeRouter, route, router_shards
-from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.ops.pages import PageGather, plain_router
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+
+    from tt_models.common.ops.placement import Placement
+    from tt_models.common.ops.prefetch import Prefetcher
+    from tt_models.models.qwen4.checkpoint import Weights
+
 
 ROUTER_COLS = 288  # router columns: the routed experts, the shared gate, zeros
 LIST_AT = 272  # the routing rows list the selected experts from this column (see `DecodeRouter`)
@@ -35,14 +46,14 @@ class MoeOps:
     def __init__(
         self,
         place: Placement,
-        cfg,
-        dtype=ttnn.bfloat4_b,
-        fidelity=ttnn.MathFidelity.LoFi,
+        cfg: Qwen4ExpTextConfig,
+        dtype: ttnn.DataType = ttnn.bfloat4_b,
+        fidelity: ttnn.MathFidelity = ttnn.MathFidelity.LoFi,
     ):
         self.place = place
         self.routed = cfg.num_experts
         self.top_k = cfg.num_experts_per_tok
-        self._staging = None
+        self._staging: ttnn.Tensor | None = None
         assert cfg.norm_topk_prob
         assert cfg.shared_expert_intermediate_size == cfg.moe_intermediate_size
         assert self.routed < ROUTER_COLS
@@ -95,7 +106,7 @@ class Moe:
         self,
         loader: WeightLoader,
         weights: Weights,
-        cfg,
+        cfg: Qwen4ExpTextConfig,
         layer: str,
         key: str,
         ops: MoeOps,
@@ -107,7 +118,7 @@ class Moe:
         op = ops.experts
         place = ops.place
 
-        def get(name):
+        def get(name: str):
             return weights.tensor(p + name)
 
         def gate_up():
@@ -133,7 +144,12 @@ class Moe:
             w[:, ops.routed] = get("shared_expert_gate.weight").float()[0]
             return router_shards(w, tp)
 
-        def put(name, build, dtype, tiles):
+        def put(
+            name: str,
+            build: Callable[[], torch.Tensor],
+            dtype: ttnn.DataType,
+            tiles: int,
+        ):
             return loader.put(
                 f"{key}.{name}",
                 build,
@@ -155,8 +171,16 @@ class Moe:
         """The experts read their weights themselves: a running prefetcher leaves them the banks."""
         self.prefetcher = prefetcher
 
-    def router(self, x: ttnn.Tensor, cur_pos: ttnn.Tensor, **where) -> DecodeRouter:
-        """The routing of the mixed block input `row_tiles` x; `where`: see `DecodeRouter`."""
+    def router(
+        self,
+        x: ttnn.Tensor,
+        cur_pos: ttnn.Tensor,
+        *,
+        cores: list[list[ttnn.CoreCoord]] | None = None,
+        after: int | None = None,
+        pushed: bool = False,
+    ) -> DecodeRouter:
+        """The routing of the mixed block input `row_tiles` x."""
         ops = self.ops
         return DecodeRouter(
             x,
@@ -168,7 +192,9 @@ class Moe:
             gate=True,
             lists=True,
             listed=LIST_AT,
-            **where,
+            cores=cores,
+            after=after,
+            pushed=pushed,
         )
 
     def route(self, x: ttnn.Tensor, cur_pos: ttnn.Tensor) -> DecodeRouter:

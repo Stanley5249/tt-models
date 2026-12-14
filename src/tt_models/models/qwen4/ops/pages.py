@@ -7,6 +7,10 @@ instead of keeping a second copy of every weight. Every layout here is a permuta
 one index table serves all the layers.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 import ttnn
 
@@ -19,6 +23,12 @@ from tt_models.common.ops.program import (
 )
 from tt_models.models.qwen4.ops import kernel
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from tt_models.common.ops.program import KernelConfig
+
+
 TILE = 32
 BATCH = 4  # pages per read barrier
 
@@ -30,7 +40,11 @@ class PageGather:
     """
 
     def __init__(
-        self, mesh, src: torch.Tensor, dst: torch.Tensor | None = None, shape=None
+        self,
+        mesh: ttnn.MeshDevice,
+        src: torch.Tensor,
+        dst: torch.Tensor | None = None,
+        shape: Sequence[int] | None = None,
     ):
         self.mesh = mesh
         self.count = src.numel()
@@ -69,7 +83,7 @@ class PageGather:
         ranges = [(i * per, min(per, self.count - i * per)) for i in range(len(cores))]
         ct = [page, BATCH]
 
-        def gather(tensor, config, define):
+        def gather(tensor: ttnn.Tensor, config: KernelConfig, define: tuple[str, str]):
             addr = [tensor.buffer_address(), self.index.buffer_address(), index_bytes]
             return kernel(
                 "gather_pages.cpp",

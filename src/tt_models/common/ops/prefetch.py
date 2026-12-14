@@ -10,7 +10,10 @@ consecutive slots, the last slot of a shard possibly only in part. Slot n of the
 slot n % slots; steps of 32 rows, which need more L1 themselves, have fewer slots.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import ttnn
 
@@ -21,6 +24,10 @@ from tt_models.common.ops.program import (
     reader_config,
     writer_config,
 )
+
+if TYPE_CHECKING:
+    from tt_models.common.ops.placement import Placement
+
 
 SLOT = 24  # tiles; every block that a kernel takes from the ring divides it
 RING_SLOTS = 20
@@ -40,8 +47,18 @@ class Item:
     slots: list[int]  # by worker
 
 
+type Fetch = tuple[Item, Prefetcher]
+
+
+def fetched(prefetcher: Prefetcher | None, item: Item | None) -> Fetch | None:
+    """Pair the planned weights with their prefetcher only while its ring is active."""
+    if item is None or prefetcher is None or prefetcher.ring is None:
+        return None
+    return item, prefetcher
+
+
 class Prefetcher:
-    def __init__(self, place):
+    def __init__(self, place: Placement):
         self.place = place
         self.items: list[Item] = []
         self.totals = [0] * place.stride
@@ -52,10 +69,10 @@ class Prefetcher:
         ]
         # Workers of the bank that read weights themselves; the prefetcher leaves the bank to them.
         self.busy = ttnn.create_global_semaphore(place.mesh, place.spare, 0)
-        self.ring = None
+        self.ring: ttnn.Tensor | None = None
         self.slots = RING_SLOTS  # of the ring of the step that runs
 
-    def add(self, weight, shard_tiles: int, shards: int) -> Item:
+    def add(self, weight: ttnn.Tensor, shard_tiles: int, shards: int) -> Item:
         """Append a tensor to the plan."""
         place = self.place
         per_shard = -(-shard_tiles // SLOT)
@@ -66,10 +83,6 @@ class Prefetcher:
         self.totals = [a + b for a, b in zip(self.totals, slots)]
         self.items.append(item)
         return item
-
-    def active(self, item: Item) -> Item | None:
-        """The item if the step that runs is prefetched."""
-        return item if self.ring is not None else None
 
     def start(self, slots: int = RING_SLOTS):
         """Allocate rings of `slots` slots and start the program. `stop` frees the rings after the step."""
@@ -101,7 +114,7 @@ class Prefetcher:
             self.ring.deallocate(True)
             self.ring = None
 
-    def _program(self, chip):
+    def _program(self, chip: int):
         place = self.place
         workers = place.chips[chip][0]
         cores = place.prefetch_cores[chip]
@@ -125,7 +138,8 @@ class Prefetcher:
             )
         ]
         assert self.ring is not None
-        reader_rt, writer_rt = {}, {}
+        reader_rt: dict[ttnn.CoreCoord, list[int]] = {}
+        writer_rt: dict[ttnn.CoreCoord, list[int]] = {}
         for bank, core in enumerate(cores):
             to = [
                 place.noc(workers[bank + w * place.banks][2])

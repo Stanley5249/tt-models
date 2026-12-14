@@ -89,28 +89,12 @@ preset = "default"
 project-includes = ["src", "scripts", "tests"]
 # ttnn registers its ops at import time, so static analysis sees few of its
 # attributes; treat it as untyped rather than report every op.
-replace-imports-with-any = ["ttnn", "ttnn.*"]
+replace-imports-with-any = ["ttnn"]
 # Resolve local helpers the same way scripts and pytest do.
 search-path = ["src", "scripts", "scripts/serve", "tests"]
 sub-config = [
-  { matches = "src/tt_models/common/ops/feed_forward.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/heads.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/lm_head.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/norm.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/routed_experts.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/router.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/routes.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/sampling.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/tail.py", preset = "strict" },
-  { matches = "src/tt_models/common/checkpoint.py", preset = "strict" },
-  { matches = "src/tt_models/common/device.py", preset = "strict" },
-  { matches = "src/tt_models/common/mesh.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/exchange.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/pair_reduce.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/placement.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/program.py", preset = "strict" },
-  { matches = "src/tt_models/common/ops/start.py", preset = "strict" },
-  { matches = "src/tt_models/models/qwen4/reference.py", preset = "strict" },
+  { matches = "src/**/*.py", preset = "strict" },
+  { matches = "tests/test_qwen4*.py", preset = "strict" },
   { matches = "tests/test_device.py", preset = "strict" },
   { matches = "tests/test_host.py", preset = "strict" },
   { matches = "tests/test_pair_reduce.py", preset = "strict" },

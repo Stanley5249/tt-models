@@ -8,33 +8,43 @@ Prefill runs TTNN ops on [1, 1, T, *] rows and ttnn's chunked gated delta rule, 
 the decode program's cache (`GdnCache`) through page gathers.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 import ttnn
 
 from tt_models.common.device import HIFI2, HIFI3, TILE, WeightLoader, all_reduce
 from tt_models.common.ops.dram_linear import DramLinear, linear_blocks
-from tt_models.common.ops.placement import Placement
-from tt_models.common.ops.prefetch import Item, Prefetcher
-from tt_models.models.qwen4.checkpoint import Weights
+from tt_models.common.ops.prefetch import fetched
 from tt_models.models.qwen4.ops.conv import causal_conv, shift_tiles, tap_tiles
 from tt_models.models.qwen4.ops.gdn import CH, DIM, S_T, GatedDeltaNet, GdnCache
 from tt_models.models.qwen4.ops.mix_prefill import mix_norm, selector
 from tt_models.models.qwen4.ops.pages import PageGather, plain_linear
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+
+    from tt_models.common.ops.placement import Placement
+    from tt_models.common.ops.prefetch import Item, Prefetcher
+    from tt_models.models.qwen4.checkpoint import Weights
+
+
 STEP_ROWS = (1, 2, 4, 8)  # step sizes with convolution weights on the device
-
-
-def fetched(prefetcher: Prefetcher | None, item: Item | None) -> dict:
-    """The arguments of a `DramLinear` call whose weights the running prefetcher streams, if any."""
-    if prefetcher is None or item is None or prefetcher.active(item) is None:
-        return {}
-    return {"item": item, "prefetcher": prefetcher}
 
 
 class LinearAttentionOps:
     """The programs of the block, shared by all GDN layers."""
 
-    def __init__(self, place: Placement, cfg, dtype=ttnn.bfloat8_b):
+    def __init__(
+        self,
+        place: Placement,
+        cfg: Qwen4ExpTextConfig,
+        dtype: ttnn.DataType = ttnn.bfloat8_b,
+    ):
         self.place = place
         self.gdn = GatedDeltaNet(
             place,
@@ -55,9 +65,13 @@ class GdnPrefill:
     """The page gathers of prefill: plain projections, and the cache's conv history and states."""
 
     def __init__(
-        self, mesh, gdn: GatedDeltaNet, in_proj: DramLinear, out_proj: DramLinear
+        self,
+        mesh: ttnn.MeshDevice,
+        gdn: GatedDeltaNet,
+        in_proj: DramLinear,
+        out_proj: DramLinear,
     ):
-        def linear(op):
+        def linear(op: DramLinear):
             pages = plain_linear(op.k_t * TILE, op.n, op.cols)
             return PageGather(
                 mesh, pages, shape=[1, 1, op.k_t * TILE, pages.shape[1] * TILE]
@@ -101,7 +115,7 @@ class GdnPrefill:
         self.row_sum = selector(mesh)  # mix_norm's row-sum tile
 
 
-def chunk_constants(mesh, chunk: int = 32) -> dict[str, ttnn.Tensor]:
+def chunk_constants(mesh: ttnn.MeshDevice, chunk: int = 32) -> dict[str, ttnn.Tensor]:
     """The constant tiles of `chunk_gated_delta_rule`, which otherwise uploads them on every call,
     and an upload cannot be part of a trace: eye, lower triangle and ones of the chunk, and the
     three 16x16 quadrant masks of a tile (top-left, bottom-right, bottom-left)."""
@@ -140,12 +154,13 @@ class LinearAttention:
     ):
         self.ops = ops
         self.prefetcher: Prefetcher | None = None
-        self.in_item = self.out_item = None
+        self.in_item: Item | None = None
+        self.out_item: Item | None = None
         gdn = ops.gdn
         p = layer + "linear_attn."
         chips = loader.tp
 
-        def get(name):
+        def get(name: str):
             return weights.tensor(p + name)
 
         def in_proj():
@@ -177,7 +192,7 @@ class LinearAttention:
             ]
             return linear_blocks(per_chip, ops.out_proj.cols)
 
-        def put(name, build, op):
+        def put(name: str, build: Callable[[], torch.Tensor], op: DramLinear):
             return loader.put(
                 f"{key}.{name}",
                 build,
@@ -198,24 +213,26 @@ class LinearAttention:
 
         # Prefill: the conv taps of the plain channels (`tap_tiles`), the gate constants of the
         # chip's heads in the columns of a (dt_bias, -exp(A_log)), and the norm weight.
-        def per_chip(build):
+        def per_chip(build: Callable[[int], torch.Tensor]):
             return torch.stack([build(c) for c in range(chips)])[:, None]
 
-        def taps(c):
+        def taps(c: int):
             w = get("conv1d.weight")[:, 0, :].float()  # [channels, taps]
             key_dim = gdn.kh * chips * DIM
             q = slice(c * gdn.kh * DIM, (c + 1) * gdn.kh * DIM)
             v = slice(c * gdn.hv * DIM, (c + 1) * gdn.hv * DIM)
             return tap_tiles(torch.cat([w[q], w[key_dim:][q], w[2 * key_dim :][v]]).T)
 
-        def gates(c):
+        def gates(c: int):
             heads = slice(c * gdn.hv, (c + 1) * gdn.hv)
             rows = torch.zeros(2, TILE)
             rows[0, : gdn.hv] = get("dt_bias")[heads].float()
             rows[1, : gdn.hv] = -get("A_log")[heads].float().exp()
             return rows
 
-        def put_rows(name, build, dtype):
+        def put_rows(
+            name: str, build: Callable[[int], torch.Tensor], dtype: ttnn.DataType
+        ):
             return loader.put(
                 f"{key}.{name}", lambda: per_chip(build), dtype, shard_dim=0
             )
@@ -254,11 +271,13 @@ class LinearAttention:
         """x: the mixed block input as `row_tiles` of the step's lanes, caches their states ->
         the block output as `row_tiles`, on both chips."""
         ops = self.ops
-        proj = ops.in_proj(x, self.in_proj, **fetched(self.prefetcher, self.in_item))
+        proj = ops.in_proj(
+            x, self.in_proj, fetch=fetched(self.prefetcher, self.in_item)
+        )
         heads = ops.gdn(proj, self.core, caches, meta)
-        proj.deallocate(True)  # pyrefly: ignore [missing-attribute] - one tensor without a tail
+        proj.deallocate(True)
         out = ops.out_proj(
-            heads, self.out_proj, **fetched(self.prefetcher, self.out_item)
+            heads, self.out_proj, fetch=fetched(self.prefetcher, self.out_item)
         )
         heads.deallocate(True)
         return out
@@ -280,7 +299,7 @@ class LinearAttention:
         proj = ttnn.linear(x, w, compute_kernel_config=HIFI2)
         w.deallocate(True)
 
-        def cols(t, first: int, end: int):
+        def cols(t: ttnn.Tensor, first: int, end: int):
             return ttnn.slice(t, [0, 0, 0, first], [1, 1, T, end])
 
         z = cols(proj, gdn.z0 * TILE, (gdn.z0 + gdn.out_tiles) * TILE)

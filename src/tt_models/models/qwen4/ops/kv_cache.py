@@ -5,6 +5,10 @@ for both. This program writes each lane's rows into its K cache on the lane's K 
 cache on its V core, each in the type of its own cache.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import ttnn
 
 from tt_models.common.ops.program import (
@@ -15,6 +19,10 @@ from tt_models.common.ops.program import (
 )
 from tt_models.models.qwen4.ops import kernel
 
+if TYPE_CHECKING:
+    from tt_models.common.ops.placement import Placement
+
+
 # a cache type's (bytes of a face row's values, bytes of shared exponents, BFP mantissa bits)
 FORMATS = {
     ttnn.bfloat16: (32, 0, 0),
@@ -24,7 +32,7 @@ FORMATS = {
 
 
 def write_kv(
-    place,
+    place: Placement,
     k: ttnn.Tensor,
     v: ttnn.Tensor,
     k_cache: ttnn.Tensor,
@@ -79,7 +87,12 @@ def write_kv(
 
 
 def fill_kv(
-    cores, t: ttnn.Tensor, cache: ttnn.Tensor, table: ttnn.Tensor, first: int, n: int
+    cores: list[ttnn.CoreCoord],
+    t: ttnn.Tensor,
+    cache: ttnn.Tensor,
+    table: ttnn.Tensor,
+    first: int,
+    n: int,
 ):
     """Write rows 0 .. n of a prefill pass t [1, 1, T, 256] (bf16 TILE in DRAM) to positions
     first .. first + n of a lane's paged cache [blocks, 1, 64, 256] through its `table` (int32
@@ -129,7 +142,12 @@ def fill_kv(
 
 
 def shift_rows(
-    cores, src: ttnn.Tensor, rows: int, src0: int, dst0: int, count: int
+    cores: list[ttnn.CoreCoord],
+    src: ttnn.Tensor,
+    rows: int,
+    src0: int,
+    dst0: int,
+    count: int,
 ) -> ttnn.Tensor:
     """Rows src0 .. src0 + count of each batch of src [..., RS, W] (bf16 row-major in DRAM) at rows
     dst0 .. of a new [..., rows, W], zeros elsewhere (see row_shift.cpp). Unlike slice, pad and

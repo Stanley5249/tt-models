@@ -13,6 +13,10 @@ cancel the unselected (token, expert) pairs. In prefill, every expert only compu
 the tokens that selected it (`routed_experts`).
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 import ttnn
 
@@ -33,10 +37,18 @@ from tt_models.common.ops.feed_forward import (
     gate_up_units,
 )
 from tt_models.common.ops.norm import gamma_tile_row
-from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.routed_experts import routed_experts
 from tt_models.common.ops.router import PARTS, DecodeRouter, route, router_shards
 from tt_models.common.ops.tail import EXPERTS, MLP, Tail
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    from tt_models.common.ops.placement import Placement
+    from tt_models.common.ops.prefetch import Prefetcher
+    from tt_models.models.gemma4.checkpoint import WeightSource
 
 
 class FeedForwardOps:
@@ -45,14 +57,15 @@ class FeedForwardOps:
     def __init__(
         self,
         place: Placement,
-        cfg,
-        mlp_dtype=ttnn.bfloat8_b,
-        expert_dtype=ttnn.bfloat4_b,
-        expert_fidelity="LoFi",
+        cfg: Gemma4TextConfig,
+        mlp_dtype: ttnn.DataType = ttnn.bfloat8_b,
+        expert_dtype: ttnn.DataType = ttnn.bfloat4_b,
+        expert_fidelity: str = "LoFi",
     ):
         self.place = place
         tp = place.mesh.get_num_devices()
         H = cfg.hidden_size
+        assert cfg.num_experts is not None
         self.experts = FeedForwardOp(
             place,
             H,
@@ -75,11 +88,18 @@ class FeedForwardOps:
 
 class FeedForward:
     def __init__(
-        self, loader: WeightLoader, ckpt, cfg, layer_idx: int, ops: FeedForwardOps
+        self,
+        loader: WeightLoader,
+        ckpt: WeightSource,
+        cfg: Gemma4TextConfig,
+        layer_idx: int,
+        ops: FeedForwardOps,
     ):
         tp = loader.tp
         self.ops = ops
         self.hidden = H = cfg.hidden_size
+        assert cfg.num_experts is not None
+        assert cfg.top_k_experts is not None
         self.n_experts = E = cfg.num_experts
         self.top_k = cfg.top_k_experts
         self.eps = cfg.rms_norm_eps
@@ -87,7 +107,7 @@ class FeedForward:
         put = loader.put
         rm = ttnn.ROW_MAJOR_LAYOUT
 
-        def norm(name):
+        def norm(name: str):
             return put(
                 f"L{layer_idx}.{name}",
                 lambda: norm_weight(ckpt.get(p + name + ".weight")),
@@ -100,10 +120,12 @@ class FeedForward:
         self.post_ff2 = norm("post_feedforward_layernorm_2")
         self.post_ff = norm("post_feedforward_layernorm")
 
-        def mlp(name):
+        def mlp(name: str):
             return ckpt.get(p + f"mlp.{name}_proj.weight")[None]
 
-        def units(name, op, build, tiles):
+        def units(
+            name: str, op: FeedForwardOp, build: Callable[[], torch.Tensor], tiles: int
+        ):
             return put(
                 f"L{layer_idx}.{name}",
                 build,
@@ -172,7 +194,7 @@ class FeedForward:
             layout=rm,
         )
 
-        def gamma(name):
+        def gamma(name: str):
             return put(
                 f"L{layer_idx}.{name}_tiles",
                 lambda: gamma_tile_row(ckpt.get(p + name + ".weight")),
@@ -184,7 +206,7 @@ class FeedForward:
         self.g_post_ff2 = gamma("post_feedforward_layernorm_2")
         self.g_post_ff = gamma("post_feedforward_layernorm")
 
-    def plan(self, prefetcher):
+    def plan(self, prefetcher: Prefetcher):
         """Add the MLP weights of a decode step to the plan."""
         ops = self.ops.mlp
         self.fetch = (
@@ -193,7 +215,7 @@ class FeedForward:
             prefetcher.add(self.mlp_d, ops.d_tiles, ops.down_workers),
         )
 
-    def _rms(self, x, w):
+    def _rms(self, x: ttnn.Tensor, w: ttnn.Tensor):
         return ttnn.rms_norm(
             x,
             weight=w,
@@ -224,7 +246,7 @@ class FeedForward:
     def _mlp(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """MLP output of many rows [1, 1, T, H]."""
 
-        def linear(a, w):
+        def linear(a: ttnn.Tensor, w: ttnn.Tensor):
             return ttnn.linear(
                 a,
                 w,
@@ -270,7 +292,16 @@ class FeedForward:
         s.deallocate(True)
         return out
 
-    def decode(self, residual, mlp_in, exp_in, router_in, g_next, scalar, cur_pos):
+    def decode(
+        self,
+        residual: ttnn.Tensor,
+        mlp_in: ttnn.Tensor,
+        exp_in: ttnn.Tensor,
+        router_in: ttnn.Tensor,
+        g_next: ttnn.Tensor,
+        scalar: float,
+        cur_pos: ttnn.Tensor,
+    ):
         """Decode block; its programs include the exchange between the chips and the norms.
 
         residual and the three normed inputs: `row_tiles` tensors in L1; the inputs are freed.

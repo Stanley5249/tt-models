@@ -10,7 +10,7 @@ from tt_models.models.qwen4.ops.hyper import from_row_tiles, to_row_tiles
 
 
 @pytest.mark.device
-def test_concat_gates_each_token_and_head(mesh):
+def test_concat_gates_each_token_and_head(mesh: ttnn.MeshDevice):
     heads, dim, offset = 7, 256, 3
     rng = torch.Generator().manual_seed(17)
     place = Placement(mesh)

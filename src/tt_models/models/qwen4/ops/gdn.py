@@ -10,13 +10,15 @@ of the next step says how many of those tokens were accepted, and the step folds
 a rejected draft costs nothing to undo.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import ttnn
 
 from tt_models.common.ops.norm import f32_bits
-from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.program import (
     accessor_args,
     cb,
@@ -26,6 +28,12 @@ from tt_models.common.ops.program import (
     writer_config,
 )
 from tt_models.models.qwen4.ops import kernel
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from tt_models.common.ops.placement import Placement
+
 
 TILE = 32
 DIM = 128
@@ -141,7 +149,9 @@ class GatedDeltaNet:
             chips.append(torch.stack(heads)[None])
         return torch.cat(chips)[:, None]
 
-    def pack_weights(self, a_log, dt_bias, norm) -> torch.Tensor:
+    def pack_weights(
+        self, a_log: torch.Tensor, dt_bias: torch.Tensor, norm: torch.Tensor
+    ) -> torch.Tensor:
         """a_log [HVg], dt_bias [HVg], norm [128] -> per chip stacked host tensors."""
         consts = []
         chips = self.mesh.get_num_devices()
@@ -154,11 +164,18 @@ class GatedDeltaNet:
             consts.append(tiles_wide(c[:, None, :].expand(-1, TILE, -1)))
         return torch.cat(consts)
 
-    def upload(self, conv, a_log, dt_bias, norm, rows=(1,)) -> GdnWeights:
+    def upload(
+        self,
+        conv: torch.Tensor,
+        a_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        norm: torch.Tensor,
+        rows: Sequence[int] = (1,),
+    ) -> GdnWeights:
         """`rows`: the step sizes T the weights serve."""
         assert self.head_tiles(1) == self.hv, "one page per head, in head order"
 
-        def put(t, dtype, layout):
+        def put(t: torch.Tensor, dtype: ttnn.DataType, layout: ttnn.Layout):
             return ttnn.from_torch(
                 t,
                 dtype=dtype,
@@ -187,7 +204,7 @@ class GatedDeltaNet:
     def cache(self) -> GdnCache:
         chips = self.mesh.get_num_devices()
 
-        def zeros(tiles, dtype):
+        def zeros(tiles: int, dtype: ttnn.DataType):
             return ttnn.from_torch(
                 torch.zeros(chips, 1, TILE, tiles * TILE),
                 dtype=dtype,
@@ -233,7 +250,16 @@ class GatedDeltaNet:
         )
         return out
 
-    def _program(self, chip, rows, proj, weights, caches, meta, out):
+    def _program(
+        self,
+        chip: int,
+        rows: int,
+        proj: ttnn.Tensor,
+        weights: GdnWeights,
+        caches: list[GdnCache],
+        meta: ttnn.Tensor,
+        out: ttnn.Tensor,
+    ):
         """rows: T, the rows of a lane."""
         lanes = len(caches)
         groups = min(lanes, self.max_groups)
@@ -242,13 +268,13 @@ class GatedDeltaNet:
         where = core_set(cores)
         bf16, f32 = ttnn.bfloat16, ttnn.float32
 
-        def short(name, pages, fmt):
+        def short(name: str, pages: int, fmt: ttnn.DataType):
             return cb(CB[name], pages, fmt, where, rows=rows)
 
-        def full(name, pages, fmt):
+        def full(name: str, pages: int, fmt: ttnn.DataType):
             return cb(CB[name], pages, fmt, where)
 
-        def raw(name, pages, size):
+        def raw(name: str, pages: int, size: int):
             return cb(CB[name], pages, bf16, where, page_size=size)
 
         la = 2 * factors(rows) + 2  # LA_TILES
@@ -311,7 +337,7 @@ class GatedDeltaNet:
             meta,
         )
         writes = (c0.state, c0.kt, c0.d, c0.g, out, meta)
-        lane_args = []
+        lane_args: list[int] = []
         for c in caches:
             lane_args += [t.buffer_address() for t in (c.hist, c.state, c.kt, c.d, c.g)]
         reader_ct = common + accessor_args(*reads)
@@ -330,7 +356,7 @@ class GatedDeltaNet:
             c: [h, f32_bits(self.eps), g, groups] for c, (h, g) in head_of.items()
         }
         # half of the cores read over NoC 0 and write over NoC 1, the others the other way round
-        kernels = []
+        kernels: list[ttnn.KernelDescriptor] = []
         for noc in (0, 1):
             group = [c for i, c in enumerate(cores) if i % 2 == noc]
             if not group:

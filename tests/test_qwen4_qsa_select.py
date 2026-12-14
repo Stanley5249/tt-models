@@ -14,7 +14,12 @@ from tt_models.models.qwen4.ops import qsa
 pytestmark = pytest.mark.device
 
 
-def put(mesh, t, dtype, layout=ttnn.TILE_LAYOUT):
+def put(
+    mesh: ttnn.MeshDevice,
+    t: torch.Tensor,
+    dtype: ttnn.DataType,
+    layout: ttnn.Layout = ttnn.TILE_LAYOUT,
+):
     return ttnn.from_torch(
         t,
         dtype=dtype,
@@ -43,7 +48,7 @@ def expected(scores: torch.Tensor, row: int, blocks: int, pos: int) -> list[int]
         (16, [i * 9000 + 3 for i in range(16)], 3),
     ],
 )
-def test_select(mesh, rows, positions, levels):
+def test_select(mesh: ttnn.MeshDevice, rows: int, positions: list[int], levels: int):
     """`levels` > 0 rounds the scores to that many values, for ties at the threshold."""
     g = torch.Generator().manual_seed(rows + levels)
     blocks = -(-max(positions) // 64) + 1
@@ -94,7 +99,7 @@ def test_select(mesh, rows, positions, levels):
         (1500, 0.0, 0),
     ],
 )
-def test_prefill_select(mesh, first, zeros, levels):
+def test_prefill_select(mesh: ttnn.MeshDevice, first: int, zeros: float, levels: int):
     """The rows of a chunk at positions first + row; past `count` they are padding."""
     from tt_models.common.ops.program import grid_cores
 

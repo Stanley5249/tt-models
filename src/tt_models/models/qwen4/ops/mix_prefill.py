@@ -27,7 +27,7 @@ CH = 8  # tiles per chunk of mix_norm
 CJ = 8  # column tiles per unit of mix_gate
 
 
-def selector(mesh) -> ttnn.Tensor:
+def selector(mesh: ttnn.MeshDevice) -> ttnn.Tensor:
     """One tile with ones in column 0: a matmul with it sums the rows of a tile."""
     sel = torch.zeros(1, 1, TILE, TILE)
     sel[..., 0] = 1.0
@@ -41,7 +41,9 @@ def selector(mesh) -> ttnn.Tensor:
     )
 
 
-def _split(units: int, cores: list) -> list[tuple]:
+def _split(
+    units: int, cores: list[ttnn.CoreCoord]
+) -> list[tuple[ttnn.CoreCoord, int, int]]:
     """Contiguous runs of units: [(core, first, count)] over at most all the cores."""
     per = -(-units // len(cores))
     return [
@@ -51,7 +53,16 @@ def _split(units: int, cores: list) -> list[tuple]:
     ]
 
 
-def mix_norm(x, gamma, sel, eps: float, y=None, w=None, *, ch: int = CH):
+def mix_norm(
+    x: ttnn.Tensor,
+    gamma: ttnn.Tensor,
+    sel: ttnn.Tensor,
+    eps: float,
+    y: ttnn.Tensor | None = None,
+    w: ttnn.Tensor | None = None,
+    *,
+    ch: int = CH,
+):
     """x [1, S, T, H] bf16 TILE; gamma [1, S, 1, H] TILE (gamma / S); y [1, 1, T, H] and
     w [1, S, T, 1] for the injection; ch: tiles per chunk, which divides H / 32. Returns (xn [1, 1, T, S * H], the residual: x2 or x)."""
     mesh = x.device()
@@ -122,7 +133,7 @@ def mix_norm(x, gamma, sel, eps: float, y=None, w=None, *, ch: int = CH):
     return xn, x2
 
 
-def mix_gate(u, xn, streams: int):
+def mix_gate(u: ttnn.Tensor, xn: ttnn.Tensor, streams: int):
     """u and xn [1, 1, T, S * H] bf16 TILE -> sum_s sigmoid(u_s) * xn_s as [1, 1, T, H]."""
     mesh = u.device()
     T, width = u.shape[2], u.shape[3]

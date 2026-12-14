@@ -381,7 +381,7 @@ class Qwen4:
 
     def _run(
         self, step: dict[int, Entry], depth: int = 0, host: frozenset[int] = frozenset()
-    ) -> dict:
+    ) -> dict[int, tuple[list[int], list[int]]]:
         """`Qwen4TT.run`, then mark the lanes that crossed a block boundary (see `marks`)."""
         m = self.model
         before = {b: m.lanes[b].position for b in step}
@@ -487,7 +487,7 @@ class Qwen4:
     def _steps(
         self,
         entries: dict[int, Entry],
-        prompts: dict,
+        prompts: dict[int, tuple[int, list[int], int, bool]],
         depth: int,
         host: frozenset[int] = frozenset(),
     ):
@@ -544,7 +544,8 @@ class Qwen4:
         # each step's logits buffer serves only that step: read the sampled lanes' rows after the
         # step that commits their last token
         while prompts:
-            step, ends = {}, []
+            step: dict[int, Entry] = {}
+            ends: list[int] = []
             width = max(m.widths(max(prompts)))
             for lane, (_, tokens, stop, _) in list(prompts.items()):
                 s = m.lanes[lane]

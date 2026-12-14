@@ -1,14 +1,21 @@
 """Host-side Qwen4 bigram/trigram embedding lookup from the original BF16 snapshot."""
 
+from __future__ import annotations
+
 import json
 import os
-from pathlib import Path
+from typing import TYPE_CHECKING
 from weakref import finalize
 
 import numpy as np
 import torch
 
 from tt_models.models.qwen4.checkpoint import Weights
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from numpy.typing import NDArray
 
 
 class HostPLE:
@@ -21,7 +28,7 @@ class HostPLE:
         self.eos = int(config["eos_token_id"])
         weights = Weights(snapshot)
 
-        def metadata(name: str):
+        def metadata(name: str) -> NDArray[np.int64]:
             return weights.tensor(prefix + name).long().numpy().reshape(-1)
 
         self.multipliers = metadata("layer_multipliers")
@@ -36,7 +43,7 @@ class HostPLE:
         ):
             raise ValueError("Expected Qwen4 bigram/trigram embedding metadata")
         self.width = config["ple_embed_dim"] // self.moduli.size
-        self.parts: list[np.ndarray] = []
+        self.parts: list[NDArray[np.uint16]] = []
         # The BF16 rows do not fit in memory. A row from the disk takes a read of its own, so the
         # rows of a lookup are announced first, and the disk reads them in parallel.
         files: dict[Path, int] = {}
@@ -69,7 +76,7 @@ class HostPLE:
 
     def row_ids(
         self, input_ids: torch.Tensor, history: torch.Tensor | None = None
-    ) -> np.ndarray:
+    ) -> NDArray[np.int64]:
         """Hash real tokens in each batch row. History holds its two prior token IDs."""
         if (
             input_ids.ndim != 2
@@ -110,7 +117,7 @@ class HostPLE:
         """Gather a [batch, sequence, embedding width] BF16 tensor. Does not advance history."""
         return self.gather(self.row_ids(input_ids, history)).flatten(-2)
 
-    def gather(self, ids: torch.Tensor | np.ndarray) -> torch.Tensor:
+    def gather(self, ids: torch.Tensor | NDArray[np.int64]) -> torch.Tensor:
         """Return BF16 rows for previously hashed indices, preserving their shape."""
         if isinstance(ids, torch.Tensor):
             ids = ids.numpy()

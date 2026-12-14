@@ -9,8 +9,11 @@ The model holds no per-request state: every K/V row lives in vLLM's paged cache
 moved, preempted, resumed and share cached prefixes without telling the model.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 import ttnn
@@ -45,6 +48,14 @@ from tt_models.models.gemma4.kv_cache import KvCache
 from tt_models.models.gemma4.moe import FeedForward, FeedForwardOps
 from tt_models.models.gemma4.reference import embed_scale
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    from tt_models.models.gemma4.kv_cache import LayerKv
+
+
 DECODE_BATCHES = (1, 2, 4, 8, 16, 32)  # row heights of a tile
 PREFETCH_BATCH = 32  # rows of the largest step whose weights are prefetched
 GREEDY, SAMPLE, LOGITS = "greedy", "sample", "logits"  # kinds of decode steps
@@ -62,10 +73,20 @@ def padded_length(seq_len: int, alone: bool = True) -> int:
 
 
 class DecoderLayer:
-    def __init__(self, loader, ckpt, cfg, idx, precision: Precision, ff_ops, attn_ops):
+    def __init__(
+        self,
+        loader: WeightLoader,
+        ckpt: WeightSource,
+        cfg: Gemma4TextConfig,
+        idx: int,
+        precision: Precision,
+        ff_ops: FeedForwardOps,
+        attn_ops: dict[str, AttentionOps],
+    ):
         p = f"layers.{idx}."
         rm = ttnn.ROW_MAJOR_LAYOUT
         self.idx = idx
+        assert cfg.layer_types is not None
         self.sliding = cfg.layer_types[idx] == SLIDING
         self.eps = cfg.rms_norm_eps
         self.attn = Attention(
@@ -90,9 +111,11 @@ class DecoderLayer:
             for name in ("input_layernorm", "post_attention_layernorm")
         )
         self.scalar = float(ckpt.get(p + "layer_scalar").float().item())
-        self.g_next = None  # the next layer's input norm, set by the model
+        self.g_next: ttnn.Tensor | None = (
+            None  # the next layer's input norm, set by the model
+        )
 
-    def _rms(self, x, w):
+    def _rms(self, x: ttnn.Tensor, w: ttnn.Tensor):
         return ttnn.rms_norm(
             x,
             weight=w,
@@ -101,7 +124,13 @@ class DecoderLayer:
             compute_kernel_config=HIFI3,
         )
 
-    def prefill(self, x, rope, kv, group: PrefillGroup):
+    def prefill(
+        self,
+        x: ttnn.Tensor,
+        rope: tuple[ttnn.Tensor, ttnn.Tensor],
+        kv: LayerKv,
+        group: PrefillGroup,
+    ):
         """x [1, 1, T, H], which is freed -> the same for the next layer."""
         h = self._rms(x, self.input_ln)
         attn_out = self.attn.prefill(h, rope, kv, group)
@@ -121,7 +150,15 @@ class DecoderLayer:
             x3 = x4
         return x3
 
-    def decode(self, x, h, rope, kv, page_table, cur_pos):
+    def decode(
+        self,
+        x: ttnn.Tensor,
+        h: ttnn.Tensor,
+        rope: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor],
+        kv: LayerKv,
+        page_table: ttnn.Tensor,
+        cur_pos: ttnn.Tensor,
+    ):
         """x: residual stream, h: its input norm, as `row_tiles`. Returns both for the next layer.
 
         Every intermediate stays in L1, so a decode trace owns no DRAM scratch that a program
@@ -284,7 +321,10 @@ class Gemma4TT:
         return out
 
     def _to_device(
-        self, t: torch.Tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+        self,
+        t: torch.Tensor,
+        dtype: ttnn.DataType = ttnn.bfloat16,
+        layout: ttnn.Layout = ttnn.TILE_LAYOUT,
     ) -> ttnn.Tensor:
         return ttnn.from_torch(
             t,
@@ -416,11 +456,12 @@ class Gemma4TT:
                     f"{grid}-token block grid and end by {self.max_seq_len}"
                 )
             jobs.append(Piece(tokens, tables, start, end))
-        out: list = [None] * len(jobs)
+        out: dict[int, torch.Tensor] = {}
         self.place.split_grid(False)
         pending = list(range(len(jobs)))
         while pending:
-            parts, room = [], PASS_TOKENS
+            parts: list[tuple[int, int]] = []
+            room = PASS_TOKENS
             for j in pending:
                 job = jobs[j]
                 n = job.end - job.pos
@@ -439,13 +480,13 @@ class Gemma4TT:
                     )
                     rows = self._logits(part)
                     part.deallocate(True)
-                    out[j] = rows if out[j] is None else torch.cat([out[j], rows])
+                    out[j] = rows if j not in out else torch.cat([out[j], rows])
                 elif job.pos + n == job.end:
                     out[j] = self._last_logits(x, first + n - 1)
                 job.pos += n
             x.deallocate(True)
             pending = [j for j in pending if jobs[j].pos < jobs[j].end]
-        return out
+        return [out[j] for j in range(len(jobs))]
 
     def _prefill_pass(self, parts: list[tuple[Piece, int]]):
         """Prefill n positions of every (piece, n).
@@ -458,7 +499,9 @@ class Gemma4TT:
         total = sum(sizes)
         firsts = [sum(sizes[:i]) for i in range(len(sizes))]
         ids = torch.zeros(total, dtype=torch.long)
-        cos_sin = {kind: ([], []) for kind in self.rope}
+        cos_sin: dict[str, tuple[list[torch.Tensor], list[torch.Tensor]]] = {
+            kind: ([], []) for kind in self.rope
+        }
         groups = [PrefillGroup() for _ in range(kv.groups)]
         rm = ttnn.ROW_MAJOR_LAYOUT
 
@@ -516,7 +559,7 @@ class Gemma4TT:
             start.deallocate(True)
         return x, firsts
 
-    def _last_logits(self, x, row: int) -> torch.Tensor:
+    def _last_logits(self, x: ttnn.Tensor, row: int) -> torch.Tensor:
         h = norm_row(self.place, x, row, self.g_final, self.cfg.rms_norm_eps)
         buffer = self.logits_buffer(1)
         self.lm_head(h, self.lm_head_stream, buffer).deallocate(True)
@@ -525,7 +568,7 @@ class Gemma4TT:
 
     # -- decode --------------------------------------------------------------
 
-    def decoder(self, batch: int) -> "Decoder":
+    def decoder(self, batch: int) -> Decoder:
         """The decoder of the smallest of DECODE_BATCHES that holds `batch` rows."""
         size = next((b for b in DECODE_BATCHES if b >= batch), None)
         if size is None or size > self.max_batch:
@@ -635,7 +678,7 @@ class Decoder:
         )
         ttnn.copy_host_to_device_tensor(host, self.inputs[name])
 
-    def load(self, tokens, positions, tables):
+    def load(self, tokens: torch.Tensor, positions: torch.Tensor, tables: torch.Tensor):
         """Reload every input from the host; rows beyond the given ones stay inactive.
 
         tables: int32 [groups, rows, width'] page tables.
@@ -649,7 +692,7 @@ class Decoder:
         self._write("rope_ids", pos.clamp(min=0)[None])
         self.load_page_tables(tables)
 
-    def load_page_tables(self, tables):
+    def load_page_tables(self, tables: torch.Tensor):
         """Copy the page tables of the groups whose tables changed."""
         width = self.model.table_width
         rows = min(tables.shape[1], self.batch)
@@ -663,7 +706,13 @@ class Decoder:
             self._write(f"pt{g}", full)
             self._tables[g] = full
 
-    def load_sampling(self, temperature, top_k, top_p, seed):
+    def load_sampling(
+        self,
+        temperature: Sequence[float],
+        top_k: Sequence[int],
+        top_p: Sequence[float],
+        seed: Sequence[int | None],
+    ):
         """Parameters of the SAMPLE steps, one value per row, see `sampling_params`."""
         self._write(
             "sampling", sampling_params(self.batch, temperature, top_k, top_p, seed)
@@ -739,7 +788,7 @@ class Decoder:
             device = self.logits
         return device.cpu(blocking=blocking)
 
-    def tokens_from(self, host) -> torch.Tensor:
+    def tokens_from(self, host: ttnn.Tensor) -> torch.Tensor:
         return ttnn.to_torch(host).reshape(-1).to(torch.int32)
 
     def read_logits(self) -> torch.Tensor:

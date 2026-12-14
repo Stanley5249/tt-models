@@ -5,17 +5,17 @@ no chip exchange is needed. Worker q owns column tiles q * NCOL .. q * NCOL + NC
 stream and streams its own block of the down and up projections from DRAM.
 """
 
-from collections.abc import Callable
+from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 import ttnn
 
 from tt_models.common.device import HIFI3
 from tt_models.common.ops.norm import f32_bits
-from tt_models.common.ops.placement import Placement
-from tt_models.common.ops.prefetch import SLOT, Item, Prefetcher
+from tt_models.common.ops.prefetch import SLOT, Fetch, Item, Prefetcher
 from tt_models.common.ops.program import (
     TILE_BYTES,
     accessor_args,
@@ -30,6 +30,12 @@ from tt_models.common.ops.router import SEM_X, DecodeRouter
 from tt_models.models.qwen4.ops import kernel
 from tt_models.models.qwen4.ops.mix_prefill import mix_gate, mix_norm, selector
 from tt_models.models.qwen4.ops.pages import PageGather
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from tt_models.common.ops.placement import Placement, Workers
+
 
 TILE = 32
 WORKERS = 32
@@ -86,7 +92,8 @@ def pack_hyper(
         return m.reshape(r, TILE, c, TILE).permute(0, 2, 1, 3)
 
     wd_t, wu_t = tiles(wd), tiles(wu)
-    blocks, gammas = [], []
+    blocks: list[torch.Tensor] = []
+    gammas: list[torch.Tensor] = []
     g_t = (gamma / streams).reshape(-1, TILE)  # [S*H_T, 32]
     k_t = streams * ncol
     assert low_t == ROW
@@ -130,7 +137,8 @@ def hyper_pages(
         q, j = divmod(h, ncol)
         return q * block, s * ncol + j
 
-    down, up = [], []
+    down: list[int] = []
+    up: list[int] = []
     for s in range(streams):
         for h in range(h_t):
             base, k = owner(s, h)
@@ -197,7 +205,7 @@ class HyperMix:
         streams: int,
         low: int,
         eps: float,
-        dtype=ttnn.bfloat8_b,
+        dtype: ttnn.DataType = ttnn.bfloat8_b,
         workers: int = WORKERS,
     ):
         self.place = place
@@ -211,7 +219,9 @@ class HyperMix:
         self.k_t = streams * self.ncol
         # Workers first next to the banks that hold their blocks, the reducer on a spare core.
         # The cores left over run a router after the mix (see `__call__`).
-        self.cores, self._reducer, self.spare = [], [], []
+        self.cores: list[list[ttnn.CoreCoord]] = []
+        self._reducer: list[ttnn.CoreCoord] = []
+        self.spare: list[list[ttnn.CoreCoord]] = []
         for chip, (bank_workers, _hub) in enumerate(place.chips):
             pool = [c for _, _, c in bank_workers]
             pool += place.idle[chip] + [place.gateways[chip]]
@@ -255,7 +265,14 @@ class HyperMix:
         theirs from the DRAM."""
         return prefetcher.add(weights.blocks, self.block_tiles(), self.place.stride)
 
-    def upload(self, mesh, norm, down, up, inject) -> HyperWeights:
+    def upload(
+        self,
+        mesh: ttnn.MeshDevice,
+        norm: torch.Tensor,
+        down: torch.Tensor,
+        up: torch.Tensor,
+        inject: torch.Tensor | None,
+    ) -> HyperWeights:
         combine = inject is not None
         block, gamma = pack_hyper(norm, down, up, inject, self.streams, self.workers)
         replicate = ttnn.ReplicateTensorToMesh(mesh)
@@ -290,20 +307,19 @@ class HyperMix:
 
     def __call__(
         self,
-        x,
+        x: ttnn.Tensor,
         weights: HyperWeights,
-        y=None,
-        w_in=None,
-        item: Item | None = None,
-        prefetcher: Prefetcher | None = None,
+        y: ttnn.Tensor | None = None,
+        w_in: ttnn.Tensor | None = None,
+        fetch: Fetch | None = None,
     ):
         """x: residual `row_tiles` [S * H_T]; with y [H_T] and w_in [S] (an earlier mix's injection
-        weights) first adds y * w_s to every stream. With an `item` (see `prefetch`) the workers next
+        weights) first adds y * w_s to every stream. With `fetch` (see `prefetch`) the workers next
         to the banks take their weights from the prefetcher.
 
         Returns (mixed [H_T] on the hub, residual after injection or x, injection weights [S] or None).
         """
-        out, _ = self._mix(x, weights, y, w_in, item, prefetcher, None)
+        out, _ = self._mix(x, weights, y, w_in, fetch, None)
         return out
 
     def can_route(self, rows: int) -> bool:
@@ -312,21 +328,28 @@ class HyperMix:
     def route(
         self,
         router: Callable[..., DecodeRouter],
-        x,
+        x: ttnn.Tensor,
         weights: HyperWeights,
-        y=None,
-        w_in=None,
-        item: Item | None = None,
-        prefetcher: Prefetcher | None = None,
+        y: ttnn.Tensor | None = None,
+        w_in: ttnn.Tensor | None = None,
+        fetch: Fetch | None = None,
     ):
         """`__call__`, and the routing of the mixed rows in the same program: router(mixed, cores=,
         after=) builds a `DecodeRouter` that runs on the cores the mix leaves spare, whose matmul cores
         read their weights during the mix. Returns the outputs of `__call__` and the router."""
-        out, r = self._mix(x, weights, y, w_in, item, prefetcher, router)
+        out, r = self._mix(x, weights, y, w_in, fetch, router)
         assert r is not None
         return *out, r
 
-    def _mix(self, x, weights, y, w_in, item, prefetcher, router):
+    def _mix(
+        self,
+        x: ttnn.Tensor,
+        weights: HyperWeights,
+        y: ttnn.Tensor | None,
+        w_in: ttnn.Tensor | None,
+        fetch: Fetch | None,
+        router: Callable[..., DecodeRouter] | None,
+    ):
         mesh = self.place.mesh
         rows = x.shape[3] // TILE
         assert rows < TILE, rows
@@ -343,11 +366,8 @@ class HyperMix:
             r = router(mixed, cores=self.spare, after=self.workers, pushed=True)
             ins += r.io()[1:]
             outs.append(r.out)
-        if item is not None:
-            assert prefetcher is not None
-            assert prefetcher.ring is not None
-            ins.append(prefetcher.ring)
-        fetch = (item, prefetcher) if item is not None else None
+        if fetch:
+            ins.append(fetch[1].ring)
         self.place.run(
             ins + outs,
             lambda chip, _w, _h: self._program(
@@ -362,7 +382,13 @@ class HyperMix:
         down, up = self.gathers[weights.combine]
         return down(weights.blocks), up(weights.blocks)
 
-    def prefill(self, x, weights: HyperWeights, y=None, w=None):
+    def prefill(
+        self,
+        x: ttnn.Tensor,
+        weights: HyperWeights,
+        y: ttnn.Tensor | None = None,
+        w: ttnn.Tensor | None = None,
+    ):
         """The mix of T rows: x [1, S, T, H]; with y [1, 1, T, H] and w [1, S, T, 1] it first adds
         y * w_s to every stream, and frees x.
 
@@ -398,7 +424,18 @@ class HyperMix:
         return mixed, residual, w_out
 
     def _program(
-        self, chip, rows, x, weights, y, w_in, x_out, mixed, w_out, fetch, router
+        self,
+        chip: int,
+        rows: int,
+        x: ttnn.Tensor,
+        weights: HyperWeights,
+        y: ttnn.Tensor | None,
+        w_in: ttnn.Tensor | None,
+        x_out: ttnn.Tensor | None,
+        mixed: ttnn.Tensor,
+        w_out: ttnn.Tensor | None,
+        fetch: Fetch | None,
+        router: DecodeRouter | None,
     ):
         place, cbi = self.place, self.CB
         everywhere = place.everywhere
@@ -415,7 +452,7 @@ class HyperMix:
         ringed = workers[: self.place.stride] if fetch else []
         direct = workers[len(ringed) :]
 
-        def rt(index, pages, fmt):
+        def rt(index: int, pages: int, fmt: ttnn.DataType):
             return cb(index, pages, fmt, everywhere, rows=rows)
 
         cbs = [
@@ -461,19 +498,22 @@ class HyperMix:
         defines = [("TILE_H", str(rows))]
         y_t = y if inject else x
         wi_t = w_in if inject else x
-        xo_t = x_out if inject else x
-        wo_t = w_out if combine else x
+        assert wi_t is not None
+        xo_t = x_out if x_out is not None else x
+        wo_t = w_out if w_out is not None else x
         reader_ct = common + accessor_args(x, y_t, wi_t, gamma, self.sel) + [self.h_t]
         writer_ct = common + accessor_args(xo_t, mixed) + [self.h_t]
         red_xy = list(_xy(place.noc(red)))
-        signal = []
+        signal: list[int] = []
         if router is not None:
             targets = router.signal_cores(place, chip)
             signal = [len(targets)] + [v for c in targets for v in _xy(place.noc(c))]
         writer_defines = defines
         if router is not None:
             writer_defines += [("SIGNAL", str(SEM_X)), ("ROUTER_X", str(ROUTER_X))]
-        reader_rt, writer_rt, ring_rt = {}, {}, {}
+        reader_rt: dict[ttnn.CoreCoord, list[int]] = {}
+        writer_rt: dict[ttnn.CoreCoord, list[int]] = {}
+        ring_rt: dict[ttnn.CoreCoord, list[int]] = {}
         for q, core in enumerate(workers):
             bank = q % place.banks
             offset = (q // place.banks) * block * TILE_BYTES[self.dtype]
@@ -489,6 +529,7 @@ class HyperMix:
                 q,
             ]
             if q < len(ringed):
+                assert fetch is not None
                 item, prefetcher = fetch
                 reader_rt[core] += prefetcher.reader_args(item, chip, q)
                 ring_rt[core] = [item.first[q] % prefetcher.slots * SLOT]
@@ -563,7 +604,7 @@ class HyperMix:
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
 
-def _xy(c) -> tuple[int, int]:
+def _xy(c: ttnn.CoreCoord) -> tuple[int, int]:
     return c.x, c.y
 
 
@@ -594,7 +635,7 @@ def copy_pages(place: Placement, src: ttnn.Tensor, dst: ttnn.Tensor):
     ct = accessor_args(src, dst)
     stage = min(pages, 8) * page
 
-    def build(_chip, _workers, hub):
+    def build(_chip: int, _workers: Workers, hub: ttnn.CoreCoord):
         where = core_set([hub])
         rt = {hub: [src.buffer_address(), dst.buffer_address(), pages, page]}
         return ttnn.ProgramDescriptor(
@@ -627,7 +668,7 @@ def pick_rows(
         dst = row_tiles(place.mesh, pages, lanes)
     ct = [rows, lanes] + accessor_args(src, dst, index)
 
-    def build(_chip, _workers, hub):
+    def build(_chip: int, _workers: Workers, hub: ttnn.CoreCoord):
         where = core_set([hub])
         rt = {
             hub: [
