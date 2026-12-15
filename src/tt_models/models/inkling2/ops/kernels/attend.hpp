@@ -1,6 +1,6 @@
 // Relative attention of a prefill pass: layout shared by the kernels.
 //
-// A unit is one key/value head and one tile row of 32 queries, for the HEADS query heads that share
+// A unit is one key/value head and the queries of one tile row of a sequence, for the HEADS query heads that share
 // it. Its scores are one matmul. The inner dimension holds three parts:
 //
 //   queries   [ q (DT tiles) | r on the diagonal (RT tiles) | identity ]
@@ -22,6 +22,7 @@ constexpr uint32_t CB_SINK = 5;   // [HEADS] the sink of each query in every col
 constexpr uint32_t CB_R = 6;      // scratch of the reader
 constexpr uint32_t CB_W = 7;      // [CHUNK] exp(scores)
 constexpr uint32_t CB_ACC = 8;    // [HEADS][DT + 1] running sums
+constexpr uint32_t CB_PARTS = 9;  // the records of rows.hpp
 constexpr uint32_t CB_OUT = 16;   // [DT] one head of the result
 
 constexpr uint32_t HEADS = get_compile_time_arg_val(0);

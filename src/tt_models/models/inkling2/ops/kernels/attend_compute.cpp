@@ -1,6 +1,6 @@
 // Prefill attention: scores, their exponentials, and the weighted sums of the values (see attend.hpp).
-// compile-time args: attend.hpp's
-// runtime args: [position tile, rows, first unit, units]
+// compile-time args: attend.hpp's, then [PARTS]
+// runtime args: [first unit, units]
 #include <cstdint>
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
@@ -13,7 +13,9 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "attend.hpp"
+#include "rows.hpp"
 
+constexpr uint32_t PARTS = get_compile_time_arg_val(6);
 constexpr MathFidelity FIDELITY = MM_FIDELITY;
 
 // CB_W = exp(scores) of query head h for the `n` key tiles of a chunk; `column`: their place in the table.
@@ -98,15 +100,17 @@ void finish(uint32_t h) {
 }
 
 void kernel_main() {
-    const uint32_t position = get_arg_val<uint32_t>(0);
-    const uint32_t rows = get_arg_val<uint32_t>(1);
-    const uint32_t first = get_arg_val<uint32_t>(2);
-    const uint32_t units = get_arg_val<uint32_t>(3);
+    const uint32_t first = get_arg_val<uint32_t>(0);
+    const uint32_t units = get_arg_val<uint32_t>(1);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_Q, CB_K, CB_W);
     cb_wait_front(CB_TABLE, NEAR_IN * WINDOW);
+    cb_wait_front(CB_PARTS, 1);
     for (uint32_t u = first; u < first + units; ++u) {
-        const uint32_t row = position + u % rows;
-        const Keys keys = keys_of(row);
+        const uint32_t part = u % PARTS * sizeof(Part) / 4;
+        if (read_tile_value(CB_PARTS, 0, part + 5) == 0) {  // count
+            continue;
+        }
+        const Keys keys = keys_of(read_tile_value(CB_PARTS, 0, part + 1));
         cb_wait_front(CB_Q, HEADS * DT);
         cb_wait_front(CB_X, HEADS * NEAR_IN);
         cb_wait_front(CB_SINK, HEADS);

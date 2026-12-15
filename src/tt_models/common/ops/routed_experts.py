@@ -139,8 +139,7 @@ def _jobs_program(
             compute_config(op.fidelity, full_sync=True),
             common,
             None,
-            [("MM_FIDELITY", f"MathFidelity::{op.fidelity.name}")]
-            + op.activation(),
+            [("MM_FIDELITY", f"MathFidelity::{op.fidelity.name}")] + op.activation(),
         ),
     ]
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)

@@ -1,10 +1,21 @@
 """Device check of Inkling's relative attention against the definition."""
 
+from itertools import pairwise
+
 import pytest
 import torch
 import ttnn
 
-from tt_models.models.inkling2.ops.attend import KV, Ring, attend, distance_table, store
+from tt_models.models.inkling2.ops.attend import (
+    KV,
+    Ring,
+    attend,
+    distance_table,
+    parts_page,
+    span,
+    step,
+    store,
+)
 
 pytestmark = pytest.mark.device
 HEADS, SHARED, DIM, D_REL = 2, 3, 128, 16
@@ -56,22 +67,43 @@ def test_attend(mesh: ttnn.MeshDevice, local: bool):
     ones = put(torch.ones(1, 1, 32, 32), KV)
     size = 1024 + 32 + PASS if local else tokens
     ring = Ring.allocate(mesh, 2, HEADS, size, DIM, local=local)
+    # passes of whole and of partial tiles, then single tokens
+    ends = [PASS, 2 * PASS, 3 * PASS - 45, 4 * PASS - 50, 1200, 1440, tokens - 40]
+    passes = [(a, b, span(1, a, b)) for a, b in pairwise([0, *ends])]
+    passes += [(p, p + 1, step([-1, p])) for p in range(ends[-1], tokens)]
     got = []
-    for at in range(0, tokens, PASS):
-        rows = slice(at, at + PASS)
-        pad = torch.zeros(1, HEADS * SHARED, PASS, 32 - D_REL)
-        store(ring, put(k[None, :, rows], KV), put(v[None, :, rows], KV), 1, at)
+    for start, end, parts in passes:
+        one = end - start == 1
+        base = start - 1 if one else start // 32 * 32
+        size = 32 if one else -(-end // 32) * 32 - base
+
+        def rows(x: torch.Tensor, base: int = base, size: int = size) -> torch.Tensor:
+            """The rows of the pass, with noise where no token is."""
+            out = torch.randn(1, x.shape[0], size, x.shape[2], generator=g) * 9
+            part = x[:, max(base, 0) : base + size]
+            out[0, :, : part.shape[1]] = part
+            return out
+
+        pad = torch.zeros(HEADS * SHARED, tokens, 32 - D_REL)
+        page = ttnn.from_torch(
+            parts_page(parts),
+            dtype=ttnn.uint32,
+            device=mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        store(ring, put(rows(k), KV), put(rows(v), KV), page)
         out = attend(
-            put(q[None, :, rows]),
-            put(torch.cat([r[None, :, rows], pad], -1)),
-            put(sink[None, :, rows, None]),
+            put(rows(q)),
+            put(rows(torch.cat([r, pad], -1))),
+            put(rows(sink[..., None])),
             ring,
             table,
             ones,
-            1,
-            at,
+            page,
         )
-        got.append(ttnn.to_torch(ttnn.get_device_tensors(out)[1]).float()[0])
+        host = ttnn.to_torch(ttnn.get_device_tensors(out)[1]).float()[0]
+        got.append(host[:, start - base : end - base])
     error = (torch.cat(got, 1) - want).norm(dim=-1) / want.norm(dim=-1)
+    # Rounding to the formats alone gives 0.0075 and 0.093.
     assert error.median() < 0.01
-    assert error.max() < 0.05
+    assert error.max() < 0.12
