@@ -89,6 +89,7 @@ def test_hybrid_inkling_prefill_decode_logits(
     paged = []
     pages_seen = []
     updated = []
+    written_slots = []
     projected_rows = []
     matmul = ttnn.matmul
     sdpa = ttnn.transformer.scaled_dot_product_attention
@@ -102,9 +103,16 @@ def test_hybrid_inkling_prefill_decode_logits(
         pages_seen.append(k.shape[0])
         return decode(q, k, v, **kwargs)
 
-    def track_update(cache: ttnn.Tensor, row: ttnn.Tensor, **kwargs: object) -> None:
+    def track_update(
+        cache: ttnn.Tensor,
+        row: ttnn.Tensor,
+        *,
+        update_idxs_tensor: ttnn.Tensor,
+        **kwargs: object,
+    ) -> None:
         updated.append(cache.buffer_address())
-        update(cache, row, **kwargs)
+        written_slots.append(int(ttnn.to_torch(update_idxs_tensor).item()))
+        update(cache, row, update_idxs_tensor=update_idxs_tensor, **kwargs)
 
     def track_attention(
         q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, **kwargs: object
@@ -143,7 +151,7 @@ def test_hybrid_inkling_prefill_decode_logits(
                 ref = reference(input_ids=token, cache=ref.cache, use_cache=True)
                 got = decoder(token, got.cache)
                 check_logits(got.logits, ref.logits, f"decode {col - prefill + 1}")
-            with pytest.raises(ValueError, match="resident global cache is full"):
+            with pytest.raises(ValueError, match="resident KV cache is full"):
                 decoder(inputs[:, :1], got.cache)
         logger.info(
             "%d TT visits; cached tokens %d",
@@ -151,12 +159,23 @@ def test_hybrid_inkling_prefill_decode_logits(
             got.cache.get_seq_length(),
         )
         assert decoder.expert_visits == 60  # 10 visits per forward, six forwards
-        assert len(paged) == 20
-        assert len(set(paged)) == 5
-        assert paged[:5] * 4 == paged
-        assert updated == [address for pair in paged[5:] for address in pair]
-        assert attended == [(4, 2)] * 40
-        assert pages_seen == [(prefill + 4 + 32) // 32] * 20
+        assert len(paged) == 40
+        assert len(set(paged)) == 10
+        assert paged[:10] * 4 == paged
+        assert updated == [address for pair in paged[10:] for address in pair]
+        assert attended == [(4, 2)] * 20  # Only the two prefills use unpaged SDPA.
+        window = cfg.sliding_window_size
+        assert (
+            sorted(pages_seen[:10])
+            == [(window + 32) // 32] * 5 + [(prefill + 4 + 32) // 32] * 5
+        )
+        for decode_step, total in enumerate(range(prefill + 2, prefill + 5)):
+            start = decode_step * 20
+            sliding_slot = (total - 1) % window + 1
+            assert (
+                sorted(written_slots[start : start + 20])
+                == [sliding_slot] * 10 + [total] * 10
+            )
         assert projected_rows == [prefill, 1, 1, 1, 1, 1]
         assert len(got.cache.layers) == len(ref.cache.layers) == 10
         assert (
