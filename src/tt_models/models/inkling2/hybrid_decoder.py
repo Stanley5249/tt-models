@@ -1,7 +1,7 @@
-"""Text-only Inkling decoder with TT routed experts and reference CPU state.
+"""Text-only Inkling decoder with TT experts and output projection.
 
-This is a backend bring-up path, not a vLLM model. The current implementation
-keeps attention, the loop controllers, caches, and the output head in Transformers.
+This is a backend bring-up path, not a vLLM model. Transformers runs attention,
+the loop controllers, the caches, and the final logit softcap on CPU.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import torch
 import ttnn
 from torch import nn
 
+from tt_models.common.device import HIFI3
 from tt_models.common.ops.feed_forward import FeedForwardOp, down_blocks, gate_up_units
 from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.routed_experts import routed_experts
@@ -116,8 +117,43 @@ class RoutedExperts(nn.Module):
         return result.to(hidden_states.dtype)
 
 
+class OutputProjection(nn.Module):
+    """Project hidden states to the unpadded vocabulary on one chip."""
+
+    def __init__(self, source: nn.Linear, mesh: ttnn.MeshDevice) -> None:
+        super().__init__()
+        if source.bias is not None:
+            raise ValueError("Inkling's output projection must not have a bias")
+        self.mesh = mesh
+        self.vocab = source.out_features
+        self.weight = self._upload(source.weight.detach().T)
+
+    def _upload(self, x: torch.Tensor) -> ttnn.Tensor:
+        return ttnn.from_torch(
+            x.bfloat16().contiguous(),
+            device=self.mesh,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    @override
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        x = self._upload(hidden.reshape(-1, hidden.shape[-1]))
+        try:
+            logits = ttnn.matmul(
+                x, self.weight, dtype=ttnn.float32, compute_kernel_config=HIFI3
+            )
+            try:
+                return ttnn.to_torch(logits).reshape(*hidden.shape[:-1], self.vocab)
+            finally:
+                logits.deallocate(True)
+        finally:
+            x.deallocate(True)
+
+
 class HybridDecoder(nn.Module):
-    """Run a CPU text decoder whose experts execute the TT prefill kernel.
+    """Run TT experts and output projection inside the reference text decoder.
 
     The supplied model is modified in place. Keep the mesh open until the decoder
     is no longer needed. This bridge owns no persistent KV buffers on TTNN.
@@ -135,6 +171,7 @@ class HybridDecoder(nn.Module):
             layer.mlp.experts = bridge
             experts.append(bridge)
         self.experts = experts
+        model.lm_head = OutputProjection(model.lm_head, mesh)
 
     @property
     def expert_visits(self) -> int:
@@ -142,7 +179,16 @@ class HybridDecoder(nn.Module):
 
     @override
     def forward(
-        self, input_ids: torch.Tensor, cache: Cache | None = None
+        self,
+        input_ids: torch.Tensor,
+        cache: Cache | None = None,
+        *,
+        logits_to_keep: int = 0,
     ) -> Inkling2LoopCausalLMOutputWithPast:
-        """Return reference-model logits and CPU cache for the next call."""
-        return self.model(input_ids=input_ids, cache=cache, use_cache=True)
+        """Return logits and CPU cache. Pass 1 to project only the last token."""
+        return self.model(
+            input_ids=input_ids,
+            cache=cache,
+            use_cache=True,
+            logits_to_keep=logits_to_keep,
+        )
