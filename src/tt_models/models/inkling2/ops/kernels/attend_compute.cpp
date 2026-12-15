@@ -15,8 +15,17 @@
 #include "attend.hpp"
 #include "rows.hpp"
 
-constexpr uint32_t PARTS = get_compile_time_arg_val(6);
+constexpr uint32_t PARTS = get_compile_time_arg_val(7);
 constexpr MathFidelity FIDELITY = MM_FIDELITY;
+
+// exp of the rows in use. Two iterations cover the first four rows of a face.
+void exp_rows(uint32_t tile) {
+    if constexpr (SINGLE) {
+        exp_tile<false, false, InputClamping::ClampToNegative, 2>(tile, VectorMode::R);
+    } else {
+        exp_tile(tile);
+    }
+}
 
 // CB_W = exp(scores) of query head h for the `n` key tiles of a chunk; `column`: their place in the table.
 void score(uint32_t h, uint32_t n, bool near, uint32_t column) {
@@ -35,7 +44,7 @@ void score(uint32_t h, uint32_t n, bool near, uint32_t column) {
     }
     exp_tile_init();
     for (uint32_t t = 0; t < n; ++t) {
-        exp_tile(t);
+        exp_rows(t);
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -81,7 +90,7 @@ void finish(uint32_t h) {
         copy_tile(CB_ACC, h * VT + t, t);
     }
     exp_tile_init();
-    exp_tile(VT);
+    exp_rows(VT);
     add_binary_tile_init();
     add_binary_tile(VT, DT, DT);
     recip_tile_init();
@@ -103,7 +112,6 @@ void kernel_main() {
     const uint32_t first = get_arg_val<uint32_t>(0);
     const uint32_t units = get_arg_val<uint32_t>(1);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_Q, CB_K, CB_W);
-    cb_wait_front(CB_TABLE, NEAR_IN * WINDOW);
     cb_wait_front(CB_PARTS, 1);
     for (uint32_t u = first; u < first + units; ++u) {
         const uint32_t part = u % PARTS * sizeof(Part) / 4;
@@ -111,6 +119,7 @@ void kernel_main() {
             continue;
         }
         const Keys keys = keys_of(read_tile_value(CB_PARTS, 0, part + 1));
+        cb_wait_front(CB_TABLE, NEAR_IN * WINDOW);
         cb_wait_front(CB_Q, HEADS * DT);
         cb_wait_front(CB_X, HEADS * NEAR_IN);
         cb_wait_front(CB_SINK, HEADS);
@@ -138,5 +147,8 @@ void kernel_main() {
         cb_pop_front(CB_Q, HEADS * DT);
         cb_pop_front(CB_X, HEADS * NEAR_IN);
         cb_pop_front(CB_SINK, HEADS);
+        if (SINGLE) {
+            cb_pop_front(CB_TABLE, NEAR_IN * WINDOW);
+        }
     }
 }

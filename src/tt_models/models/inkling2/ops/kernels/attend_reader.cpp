@@ -7,11 +7,11 @@
 #include "attend.hpp"
 #include "rows.hpp"
 
-constexpr uint32_t RING = get_compile_time_arg_val(6);  // key tiles of a head's cache
-constexpr uint32_t KB = get_compile_time_arg_val(7);
-constexpr uint32_t PARTS = get_compile_time_arg_val(8);
-constexpr uint32_t KV_HEADS = get_compile_time_arg_val(9);
-constexpr auto q_args = TensorAccessorArgs<10>();
+constexpr uint32_t RING = get_compile_time_arg_val(7);  // key tiles of a head's cache
+constexpr uint32_t KB = get_compile_time_arg_val(8);
+constexpr uint32_t PARTS = get_compile_time_arg_val(9);
+constexpr uint32_t KV_HEADS = get_compile_time_arg_val(10);
+constexpr auto q_args = TensorAccessorArgs<11>();
 constexpr auto r_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
 constexpr auto s_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
 constexpr auto k_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
@@ -19,6 +19,7 @@ constexpr auto t_args = TensorAccessorArgs<k_args.next_compile_time_args_offset(
 constexpr auto part_args = TensorAccessorArgs<t_args.next_compile_time_args_offset()>();
 constexpr uint32_t BF16 = 2048;
 constexpr uint32_t FACE = 512;
+constexpr uint32_t TABLE_ROWS = 16;  // tiles of r in the stored table, before the mask
 
 using Words = volatile tt_l1_ptr uint32_t*;
 
@@ -60,14 +61,21 @@ void kernel_main() {
     cb_reserve_back(CB_PARTS, 1);
     const uint32_t parts_at = get_write_ptr(CB_PARTS);
     noc_async_read(s_parts.get_noc_addr(0), parts_at, PARTS * sizeof(Part));
-    cb_reserve_back(CB_TABLE, NEAR_IN * WINDOW);
-    uint32_t at = get_write_ptr(CB_TABLE);
-    for (uint32_t t = 0; t < NEAR_IN * WINDOW; ++t, at += KB) {
-        noc_async_read(s_t.get_noc_addr(t), at, KB);
+    const auto read_table = [&](uint32_t from_row, uint32_t to_row, uint32_t count) {
+        uint32_t at = get_write_ptr(CB_TABLE) + to_row * WINDOW * KB;
+        for (uint32_t t = from_row * WINDOW; t < (from_row + count) * WINDOW; ++t, at += KB) {
+            noc_async_read(s_t.get_noc_addr(t), at, KB);
+        }
+    };
+    if (!SINGLE) {
+        cb_reserve_back(CB_TABLE, NEAR_IN * WINDOW);
+        read_table(0, 0, NEAR_IN);
     }
     prepare_diagonal(get_write_ptr(CB_X));
     noc_async_read_barrier();
-    cb_push_back(CB_TABLE, NEAR_IN * WINDOW);
+    if (!SINGLE) {
+        cb_push_back(CB_TABLE, NEAR_IN * WINDOW);
+    }
     cb_push_back(CB_PARTS, 1);
     volatile tt_l1_ptr Part* parts = reinterpret_cast<volatile tt_l1_ptr Part*>(parts_at);
 
@@ -79,7 +87,12 @@ void kernel_main() {
         if (n == 0) {
             continue;
         }
-        const bool whole = from == to;  // the rows keep their place in the tile
+        if (SINGLE) {
+            cb_reserve_back(CB_TABLE, NEAR_IN * WINDOW);
+            read_table(to / 2, 0, 1);
+            read_table(TABLE_ROWS, 1, 1);
+        }
+        const bool whole = !SINGLE && from == to;  // the rows keep their place in the tile
         cb_reserve_back(CB_Q, HEADS * DT);
         cb_reserve_back(CB_X, HEADS * NEAR_IN);
         cb_reserve_back(CB_SINK, HEADS);
@@ -93,10 +106,13 @@ void kernel_main() {
             noc_async_read(s_s.get_noc_addr(head_row), scratch + (HEADS + h) * BF16, BF16);
         }
         noc_async_read_barrier();
+        if (SINGLE) {
+            cb_push_back(CB_TABLE, NEAR_IN * WINDOW);
+        }
         for (uint32_t h = 0; h < HEADS; ++h) {
             const uint32_t r = scratch + h * BF16, sink = scratch + (HEADS + h) * BF16;
             for (uint32_t j = 0; j < n; ++j) {
-                const uint32_t source = row16(from + j), i = to + j;
+                const uint32_t source = row16(from + j), i = SINGLE ? 0 : to + j;
                 if (!whole) {
                     for (uint32_t d = 0; d < 2 * DT; ++d) {
                         const uint32_t at = (h * DT + d / 2) * BF16 + (d & 1) * FACE;
@@ -106,9 +122,21 @@ void kernel_main() {
                 // r fills the left faces, one face row of 32 bytes per query
                 const uint32_t below = i >> 4, line = (i & 15) * 32;
                 Words from_r = words(r + source);
-                Words to_r = words(x + (h * NEAR_IN + i / 2) * BF16 + (2 * below + (i & 1)) * FACE + line);
-                for (uint32_t w = 0; w < 8; ++w) {
-                    to_r[w] = from_r[w];
+                if (SINGLE) {
+                    // Row 0 alone stands for row `to` of the sequence's tile: its r and a 1 in its column.
+                    const uint32_t tile = x + h * NEAR_IN * BF16;
+                    Words mine = words(tile + (to & 1) * FACE), other = words(tile + (~to & 1) * FACE);
+                    Words left = words(tile + BF16), right = words(tile + BF16 + FACE);
+                    for (uint32_t w = 0; w < 8; ++w) {
+                        mine[w] = from_r[w];
+                        other[w] = left[w] = right[w] = 0;
+                    }
+                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(to < 16 ? left : right)[to & 15] = 0x3F80;
+                } else {
+                    Words to_r = words(x + (h * NEAR_IN + i / 2) * BF16 + (2 * below + (i & 1)) * FACE + line);
+                    for (uint32_t w = 0; w < 8; ++w) {
+                        to_r[w] = from_r[w];
+                    }
                 }
                 const uint32_t one = *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sink + source);
                 Words left = words(s + h * BF16 + 2 * below * FACE + line);

@@ -7,7 +7,8 @@
 //   keys      [ k            | distance table               | mask     ]^T
 //
 // Row i of the second part holds the query's r in columns 16 i to 16 i + 15 and zeros elsewhere, so
-// the table can give every row its own distances. The score exponents are bounded, because the model
+// the table can give every row its own distances. A unit of a decode step has one live row, so it takes only that
+// row's tile of r and of the table. The row moves to row 0, so the SFPU can skip the rest. The score exponents are bounded, because the model
 // clips q, k and r, so exp(score) fits fp32 and the softmax needs no maximum. Sums over the key
 // chunks then simply add up.
 #pragma once
@@ -31,6 +32,7 @@ constexpr uint32_t RT = get_compile_time_arg_val(2);
 constexpr uint32_t WINDOW = get_compile_time_arg_val(3);  // key tiles that the table covers
 constexpr uint32_t CHUNK = get_compile_time_arg_val(4);
 constexpr uint32_t LOCAL = get_compile_time_arg_val(5);  // only the window is attended
+constexpr uint32_t SINGLE = get_compile_time_arg_val(6);  // decode: one row per unit, with RT = 1
 constexpr uint32_t NEAR_IN = RT + 1;
 constexpr uint32_t VT = DT + 1;
 

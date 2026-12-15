@@ -100,6 +100,7 @@ def test_attend(mesh: ttnn.MeshDevice, local: bool):
             table,
             ones,
             page,
+            single=one,
         )
         host = ttnn.to_torch(ttnn.get_device_tensors(out)[1]).float()[0]
         got.append(host[:, start - base : end - base])

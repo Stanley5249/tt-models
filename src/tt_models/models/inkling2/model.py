@@ -266,12 +266,12 @@ class Layer:
             )
             return torch.cat([q, get(a + "gate_attn.weight"), r, sink]).T[None, None]
 
-        self.w_q = put("w_q", from_q)
+        self.w_q = put("w_q", from_q, KV)
         self.w_k, self.w_v = (
-            put(f"w_{s}", lambda s=s: get(f"{p}attn.w{s}_dv.weight").T[None, None])
+            put(f"w_{s}", lambda s=s: get(f"{p}attn.w{s}_dv.weight").T[None, None], KV)
             for s in "kv"
         )
-        self.w_o = put("w_o", lambda: get(p + "attn.wo_ud.weight").T[None, None])
+        self.w_o = put("w_o", lambda: get(p + "attn.wo_ud.weight").T[None, None], KV)
         self.table = put(
             "distance_table",
             lambda: distance_table(
@@ -675,7 +675,16 @@ class Inkling2:
         v = ttnn.slice(kv, [0, kv_heads, 0, 0], [1, 2 * kv_heads, at.rows, dim])
         k, v = clip(k, cfg.qk_l2_clip_threshold), rms(v)
         store(state.ring, ttnn.typecast(k, KV), ttnn.typecast(v, KV), at.parts)
-        out = attend(q, r, sink, state.ring, layer.table, self.ones, at.parts)
+        out = attend(
+            q,
+            r,
+            sink,
+            state.ring,
+            layer.table,
+            self.ones,
+            at.parts,
+            single=at.users is not None,
+        )
         out = ttnn.experimental.nlp_concat_heads(out, memory_config=DRAM)
         return linear(ttnn.multiply(out, ttnn.sigmoid(gate)), layer.w_o)
 

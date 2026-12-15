@@ -5,11 +5,11 @@
 #include "attend.hpp"
 #include "rows.hpp"
 
-constexpr uint32_t RING = get_compile_time_arg_val(6);
-constexpr uint32_t VB = get_compile_time_arg_val(7);
-constexpr uint32_t PARTS = get_compile_time_arg_val(8);
-constexpr uint32_t KV_HEADS = get_compile_time_arg_val(9);
-constexpr auto v_args = TensorAccessorArgs<10>();
+constexpr uint32_t RING = get_compile_time_arg_val(7);
+constexpr uint32_t VB = get_compile_time_arg_val(8);
+constexpr uint32_t PARTS = get_compile_time_arg_val(9);
+constexpr uint32_t KV_HEADS = get_compile_time_arg_val(10);
+constexpr auto v_args = TensorAccessorArgs<11>();
 constexpr auto one_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
 constexpr auto o_args = TensorAccessorArgs<one_args.next_compile_time_args_offset()>();
 constexpr uint32_t BF16 = 2048;
@@ -67,7 +67,7 @@ void kernel_main() {
                 for (uint32_t r = 0; r < n; ++r) {
                     for (uint32_t side = 0; side < 2; ++side) {
                         noc_async_write(
-                            out + d * BF16 + row16(part.to + r) + side * FACE16,
+                            out + d * BF16 + row16((SINGLE ? 0 : part.to) + r) + side * FACE16,
                             to + row16(part.from + r) + side * FACE16,
                             32);
                     }

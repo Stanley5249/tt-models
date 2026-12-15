@@ -174,12 +174,14 @@ def attend(
     table: ttnn.Tensor,
     ones: ttnn.Tensor,
     parts: ttnn.Tensor,
+    *,
+    single: bool = False,
 ) -> ttnn.Tensor:
     """Attend from the rows of a pass, whose keys and values are in the ring already.
 
     q [1, heads, T, dim] holds the queries times dim^-0.5, r [1, heads, T, 32] their 16 coefficients
     of the distance bias, and sink [1, heads, T, 32] the sink in its first column. ones: a tile of
-    ones in the format of the ring. parts: a `parts_page`. Returns [1, heads, T, dim], whose rows
+    ones in the format of the ring. parts: a `parts_page`. single: no part has more than one row. Returns [1, heads, T, dim], whose rows
     outside the parts are undefined.
     """
     mesh = q.device()
@@ -188,7 +190,7 @@ def attend(
     kv_heads = ring.k.shape[1]
     shared = heads // kv_heads
     count = parts.shape[3] // RECORD
-    rt_tiles = table.shape[2] // TILE - 1
+    rt_tiles = 1 if single else table.shape[2] // TILE - 1
     near_in, vt = rt_tiles + 1, dt + 1
     out = ttnn.allocate_tensor_on_device(
         q.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, DRAM
@@ -209,7 +211,7 @@ def attend(
         cb(9, 1, ttnn.uint32, where, 4 * RECORD * count),
         cb(16, 2 * dt, bf16, where),
     ]
-    common = [shared, dt, rt_tiles, WINDOW, CHUNK, int(ring.local)]
+    common = [shared, dt, rt_tiles, WINDOW, CHUNK, int(ring.local), int(single)]
     cache = [ring.tiles, TILE_BYTES[KV], count, kv_heads]
     read = [t.buffer_address() for t in (q, r, sink, ring.k, table, parts)]
     write = [t.buffer_address() for t in (ring.v, ones, out)]
