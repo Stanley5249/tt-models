@@ -2,10 +2,9 @@
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
-#include "api/compute/eltwise_binary_sfpu.h"
-#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
+#include "inkling_swiglu.hpp"
 
 void kernel_main() {
     const uint32_t n = get_arg_val<uint32_t>(0);
@@ -21,30 +20,7 @@ void kernel_main() {
             copy_tile(1, t, 2 + t);
             copy_tile(0, t, 4 + t);
         }
-        binop_with_scalar_tile_init();
-        for (uint32_t t = 0; t < count; ++t) {
-            mul_unary_tile(t, 0x3e800000);      // 1 / 4
-            mul_unary_tile(2 + t, 0x3d23d70a);  // 1 / 25
-        }
-        tanh_tile_init();
-        for (uint32_t t = 0; t < count; ++t) {
-            tanh_tile(t);
-            tanh_tile(2 + t);
-        }
-        binop_with_scalar_tile_init();
-        for (uint32_t t = 0; t < count; ++t) {
-            mul_unary_tile(t, 0x40800000);      // 4
-            mul_unary_tile(2 + t, 0x41c80000);  // 25
-        }
-        sigmoid_tile_init();
-        for (uint32_t t = 0; t < count; ++t) {
-            sigmoid_tile(4 + t);
-        }
-        mul_binary_tile_init();
-        for (uint32_t t = 0; t < count; ++t) {
-            mul_binary_tile(t, 4 + t, t);
-            mul_binary_tile(t, 2 + t, t);
-        }
+        inkling_activate<1, 2, 4>(count);
         tile_regs_commit();
         cb_reserve_back(16, count);
         tile_regs_wait();

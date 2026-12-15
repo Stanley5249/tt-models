@@ -12,6 +12,9 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "routed_common.hpp"
+#ifdef INKLING_SWIGLU
+#include "inkling_swiglu.hpp"
+#endif
 
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_X, CB_GU, CB_H);
@@ -52,7 +55,15 @@ void kernel_main() {
             for (uint32_t r = 0; r < rows; ++r) {
                 copy_tile(CB_RW, r, 2 * rows + r);
             }
-#ifdef USE_SILU
+#ifdef INKLING_SWIGLU
+            // Up to two tile rows: 0..3 hold gate/up, 4..5 the routing
+            // weights, and 6..7 copies of the raw gates for sigmoid.
+            inkling_copy_init();
+            for (uint32_t r = 0; r < rows; ++r) {
+                inkling_copy_gate(2 * r, 6 + r);
+            }
+            inkling_activate<2, 1, 6>(rows);
+#elif defined(USE_SILU)
             silu_tile_init();
             for (uint32_t r = 0; r < rows; ++r) {
                 silu_tile(2 * r);
@@ -65,7 +76,9 @@ void kernel_main() {
 #endif
             mul_binary_tile_init();
             for (uint32_t r = 0; r < rows; ++r) {
+#ifndef INKLING_SWIGLU
                 mul_binary_tile(2 * r, 2 * r + 1, 2 * r);
+#endif
                 mul_binary_tile(2 * r, 2 * rows + r, 2 * r);
             }
             tile_regs_commit();

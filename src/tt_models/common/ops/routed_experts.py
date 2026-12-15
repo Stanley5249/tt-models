@@ -33,6 +33,8 @@ def routed_experts(
     down: ttnn.Tensor,
     top_k: int,
     staging: ttnn.Tensor | None = None,
+    *,
+    inkling_swiglu: bool = False,
 ):
     """x [1, 1, T, H] bf16 TILE (T a multiple of 32), routes from `route` of the
     same tokens. staging: a row-major bf16 buffer of at least top_k * T rows
@@ -58,7 +60,9 @@ def routed_experts(
         staging = rows(top_k * tokens)
     assert staging.shape[2] >= top_k * tokens
     total = rows(tokens)
-    program = _jobs_program(op, x_rm, routes, gate_up, down, staging, top_k)
+    program = _jobs_program(
+        op, x_rm, routes, gate_up, down, staging, top_k, inkling_swiglu
+    )
     ttnn.generic_op([x_rm, routes, gate_up, down, staging], program)
     x_rm.deallocate(True)
     ttnn.generic_op([staging, total], _sum_program(staging, total, top_k))
@@ -77,6 +81,7 @@ def _jobs_program(
     down: ttnn.Tensor,
     staging: ttnn.Tensor,
     top_k: int,
+    inkling_swiglu: bool,
 ):
     mesh, tokens = op.place.mesh, x.shape[2]
     cores = grid_cores(mesh)
@@ -132,6 +137,7 @@ def _jobs_program(
                 {c: [x.buffer_address(), staging.buffer_address()] for c in some},
             ),
         ]
+    activation = "INKLING_SWIGLU" if inkling_swiglu else "USE_SILU" if op.silu else None
     kernels += [
         kernel(
             "routed_compute.cpp",
@@ -140,7 +146,7 @@ def _jobs_program(
             common,
             None,
             [("MM_FIDELITY", f"MathFidelity::{op.fidelity.name}")]
-            + ([("USE_SILU", "1")] if op.silu else []),
+            + ([(activation, "1")] if activation else []),
         ),
     ]
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)

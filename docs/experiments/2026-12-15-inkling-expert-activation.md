@@ -26,4 +26,10 @@ The two-chip comparison used expert 0 in layers 6 and 20 of [Inkling 2 Mini at 5
 
 Against nine separate pointwise calls materializing BF16 tensors in DRAM, one fused call changes the activation-only tile traffic from 20 reads and writes to three. That is 40 KiB to 6 KiB per 32 × 32 result tile. This is a data-movement count for the separate-op baseline. It does not count expert weights or show a model speedup.
 
-The remaining step is to use the same activation at the gate/up matmul's destination inside the routed experts. That would remove the separate operation's activation traffic as well. Measure the integrated expert kernels on N300d before judging the decode or live Pi target. The simulator tests do not validate the original checkpoint's quantization quality or the full model.
+## Compacted prefill experts
+
+The compacted prefill program can now apply the same activation directly to the gate and up matmul results. It multiplies by the routing weights and packs into the circular buffer for the down matmul. It adds no separate activation launch or activation DRAM transfer between those matmuls. GELU and SiLU remain unchanged for existing callers.
+
+The [routed expert test](../../tests/test_inkling2_routed.py) runs 96 tokens of width 128, four experts with intermediate width 64, and two experts per token. Each expert processes 48 tokens across two tiles. On single-chip TTSim, the observed relative L2 error was 0.00278 with BFP4 and with BFP8. A second fixture used one 2,304 → 576 → 2,304 expert partition on 32 tokens. Its relative L2 error was 0.00191 in each format. Both fixtures use weights exactly representable in both formats. Run the test with the same simulator command as above, replacing the test path with `tests/test_inkling2_routed.py`.
+
+This path is prefill only. The existing decode program uses the two-chip exchange and is not covered by these tests. Measure the integrated kernels on N300d before judging the decode or live Pi target. These tests do not validate full-checkpoint quantization quality.
