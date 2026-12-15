@@ -25,6 +25,7 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
 )
 
 from tt_models.common.ops.placement import Placement
+from tt_models.models.inkling2.attention import enable_attention
 from tt_models.models.inkling2.checkpoint import Weights
 from tt_models.models.inkling2.hybrid_decoder import RoutedExperts
 
@@ -303,7 +304,12 @@ class SimExperts(nn.Module):
     ) -> torch.Tensor:
         # Each selected expert owns one row. Read both partial outputs and sum
         # on CPU instead of using the unavailable dual-chip simulator exchange.
-        local = (ids[0, :, None] == torch.tensor(EXPERTS)).int().argmax(dim=1)
+        is_loaded = ids[0, :, None] == torch.tensor(EXPERTS)
+        if not is_loaded.any(dim=1).all():
+            raise ValueError(
+                f"Router selected an expert outside the loaded slice: {ids}"
+            )
+        local = is_loaded.int().argmax(dim=1)
         result = torch.zeros_like(x, dtype=torch.float32)
         for part in self.parts:
             out = part(x.expand(len(EXPERTS), -1), local[:, None], weights[0, :, None])
@@ -313,7 +319,7 @@ class SimExperts(nn.Module):
 
 
 @torch.inference_mode()
-def run(slices: Slices, dtype: str) -> None:
+def run(slices: Slices, dtype: str, *, tt_attention: bool) -> None:
     slices.dense()
     cfg = cast(
         "Inkling2LoopTextConfig",
@@ -337,12 +343,13 @@ def run(slices: Slices, dtype: str) -> None:
     x = norm(slices.tensor("model.llm.embed.weight", TOKEN_ID).float()).unsqueeze(0)
     blocks = x.new_zeros(1, 1, 0, cfg.hidden_size)
 
-    def forward() -> torch.Tensor:
+    def forward(mesh: ttnn.MeshDevice | None = None) -> torch.Tensor:
         return layer(
             x,
             blocks,
             relative_distance=get_relative_distance(x, None, True),
             position_ids=torch.arange(x.shape[1])[None],
+            inkling_tt_mesh=mesh,
         )
 
     forward()
@@ -356,7 +363,9 @@ def run(slices: Slices, dtype: str) -> None:
     try:
         bridge = SimExperts(Placement(mesh), cfg, ref, getattr(ttnn, dtype))
         layer.mlp.add_module("experts", bridge)
-        actual = forward()
+        if tt_attention:
+            enable_attention(cfg)
+        actual = forward(mesh)
         expert_err = (bridge.last - ref.last).norm() / ref.last.norm()
         block_err = (actual - expected).norm() / expected.norm()
         print(
@@ -377,10 +386,13 @@ def main() -> None:
     parser.add_argument(
         "--weight-dtype", choices=("bfloat4_b", "bfloat8_b"), default="bfloat8_b"
     )
+    parser.add_argument(
+        "--tt-attention", action="store_true", help="run token SDPA on TT"
+    )
     args = parser.parse_args()
     if not os.environ.get("TT_METAL_SIMULATOR"):
         parser.error("set TT_METAL_SIMULATOR to the single-chip Wormhole library")
-    run(Slices(args.scratch), args.weight_dtype)
+    run(Slices(args.scratch), args.weight_dtype, tt_attention=args.tt_attention)
 
 
 if __name__ == "__main__":

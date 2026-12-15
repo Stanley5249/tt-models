@@ -73,13 +73,28 @@ def check_logits(actual: torch.Tensor, reference: torch.Tensor, stage: str) -> N
 
 
 @pytest.mark.device
-def test_hybrid_inkling_prefill_decode_logits(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("prefill", [6, 34])
+def test_hybrid_inkling_prefill_decode_logits(
+    monkeypatch: pytest.MonkeyPatch, prefill: int
+) -> None:
     torch.manual_seed(31)
     cfg = tiny_config()
     reference = Inkling2LoopForCausalLM(cfg).eval()
     inputs = torch.tensor([[16, 7, 83, 8, 19, 64, 100, 42, 65, 30]])
+    if prefill > 6:
+        inputs = torch.randint(
+            0, 127, (1, prefill + 4), generator=torch.Generator().manual_seed(97)
+        )
+    attended = []
     projected_rows = []
     matmul = ttnn.matmul
+    sdpa = ttnn.transformer.scaled_dot_product_attention
+
+    def track_attention(
+        q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, **kwargs: object
+    ) -> ttnn.Tensor:
+        attended.append((q.shape[1], k.shape[1], q.shape[2], k.shape[2]))
+        return sdpa(q, k, v, **kwargs)
 
     def track_projection(
         x: ttnn.Tensor, weight: ttnn.Tensor, **kwargs: object
@@ -88,28 +103,35 @@ def test_hybrid_inkling_prefill_decode_logits(monkeypatch: pytest.MonkeyPatch) -
         return matmul(x, weight, **kwargs)
 
     monkeypatch.setattr(ttnn, "matmul", track_projection)
+    monkeypatch.setattr(
+        ttnn.transformer, "scaled_dot_product_attention", track_attention
+    )
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
     try:
         decoder = HybridDecoder(deepcopy(reference), mesh).eval()
         with torch.inference_mode():
-            ref = reference(input_ids=inputs[:, :6], use_cache=True)
-            got = decoder(inputs[:, :6])
-            assert got.logits.shape == (1, 6, 127)
+            ref = reference(input_ids=inputs[:, :prefill], use_cache=True)
+            got = decoder(inputs[:, :prefill])
+            assert got.logits.shape == (1, prefill, 127)
             check_logits(got.logits, ref.logits, "prefill")
-            last = decoder(inputs[:, :6], logits_to_keep=1)
+            last = decoder(inputs[:, :prefill], logits_to_keep=1)
             check_logits(last.logits, ref.logits[:, -1:], "last prefill logit")
-            for col in range(6, 10):
+            for col in range(prefill, inputs.shape[1]):
                 token = inputs[:, col : col + 1]
                 ref = reference(input_ids=token, cache=ref.cache, use_cache=True)
                 got = decoder(token, got.cache)
-                check_logits(got.logits, ref.logits, f"decode {col - 5}")
+                check_logits(got.logits, ref.logits, f"decode {col - prefill + 1}")
         logger.info(
             "%d TT visits; cached tokens %d",
             decoder.expert_visits,
             got.cache.get_seq_length(),
         )
         assert decoder.expert_visits == 60  # 10 visits per forward, six forwards
-        assert projected_rows == [6, 1, 1, 1, 1, 1]
+        assert len(attended) == 60
+        assert all((qh, kh) == (4, 2) for qh, kh, _, _ in attended)
+        if prefill > 32:
+            assert any(q == 32 and k > 32 for _, _, q, k in attended[20:])
+        assert projected_rows == [prefill, 1, 1, 1, 1, 1]
         assert len(got.cache.layers) == len(ref.cache.layers) == 10
         assert (
             got.cache.get_seq_length() == ref.cache.get_seq_length() == inputs.shape[1]

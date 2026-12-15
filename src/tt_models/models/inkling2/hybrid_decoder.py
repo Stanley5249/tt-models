@@ -1,7 +1,7 @@
-"""Text-only Inkling decoder with TT experts and output projection.
+"""Text-only Inkling decoder with TT token attention, experts, and logits.
 
-This is a backend bring-up path, not a vLLM model. Transformers runs attention,
-the loop controllers, the caches, and the final logit softcap on CPU.
+This is a bring-up path, not a vLLM model. Transformers runs the attention
+projections, loop controllers, caches, and final logit softcap on CPU.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from tt_models.common.device import HIFI3
 from tt_models.common.ops.feed_forward import FeedForwardOp, down_blocks, gate_up_units
 from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.routed_experts import routed_experts
+from tt_models.models.inkling2.attention import enable_attention
 
 if TYPE_CHECKING:
     from transformers.cache_utils import Cache
@@ -153,7 +154,7 @@ class OutputProjection(nn.Module):
 
 
 class HybridDecoder(nn.Module):
-    """Run TT experts and output projection inside the reference text decoder.
+    """Run TT operations inside the reference text decoder.
 
     The supplied model is modified in place. Keep the mesh open until the decoder
     is no longer needed. This bridge owns no persistent KV buffers on TTNN.
@@ -164,6 +165,8 @@ class HybridDecoder(nn.Module):
         if mesh.get_num_devices() != 1:
             raise ValueError("the reference bridge needs a one-chip mesh")
         self.model = model
+        self.mesh = mesh
+        enable_attention(model.config)
         place = Placement(mesh)
         experts = []
         for layer in model.model.layers:
@@ -191,4 +194,5 @@ class HybridDecoder(nn.Module):
             cache=cache,
             use_cache=True,
             logits_to_keep=logits_to_keep,
+            inkling_tt_mesh=self.mesh,
         )
