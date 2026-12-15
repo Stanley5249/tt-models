@@ -610,30 +610,47 @@ def compare(results: Results, base: Results, tier: str) -> list[str]:
 
 def same_logits(
     out: Path, base: Path, results: Results, base_results: Results
-) -> dict[str, float | bool]:
-    """KL(baseline device logits || this run's) per Qwen4 text, 0 for bit-identical logits; for
-    Gemma, whether every row's KL and every decoded token repeat."""
+) -> tuple[dict[str, float | bool], dict[str, str]]:
+    """Compare saved logits and report why any existing output was skipped."""
     found: dict[str, float | bool] = {}
+    skipped: dict[str, str] = {}
     for key in ("kl_rows", "decode_tokens"):
         if key in results and key in base_results:
             found[key] = results[key] == base_results[key]
     for path in sorted(out.glob("logits-*.pt")):
+        text = path.stem.removeprefix("logits-")
         other = base / path.name
         if not other.exists():
+            skipped[text] = f"missing baseline {path.name}"
             continue
-        text = path.stem.removeprefix("logits-")
         # qwen4_kl.py saves the logits of the first width it runs
         mine = list(results.get("kl", {}).get(text, {}))[:1]
         theirs = list(base_results.get("kl", {}).get(text, {}))[:1]
         if mine != theirs:
+            skipped[text] = "saved widths differ"
             continue
         a, b = torch.load(other), torch.load(path)
-        if any(not torch.equal(x["ids"], y["ids"]) for x, y in zip(a, b, strict=True)):
+        if len(a) != len(b) or any(
+            not torch.equal(x["ids"], y["ids"]) for x, y in zip(a, b, strict=True)
+        ):
+            skipped[text] = "saved token IDs differ"
             continue
         p = torch.cat([x["logits"] for x in a])
         q = torch.cat([y["logits"] for y in b])
         found[text] = row_kl(p, q).max().item()
-    return found
+    return found, skipped
+
+
+def kl_regressed(
+    logits: dict[str, float | bool], skipped: dict[str, str], *, require_short: bool
+) -> bool:
+    if require_short and "short" not in logits:
+        reason = skipped.get("short", "missing output logits-short.pt")
+        print(f"short logits not compared: {reason}", file=sys.stderr)
+        return True
+    return any(
+        v is False or (not isinstance(v, bool) and v != 0) for v in logits.values()
+    )
 
 
 def server_steps(suite: Suite, url: str, model: str, *, full: bool) -> None:
@@ -773,12 +790,10 @@ def _main(args: argparse.Namespace) -> None:
     if args.baseline:
         base = RESULTS.validate_json((args.baseline / "results.json").read_bytes())
         worse = compare(suite.results, base, args.tier)
-        suite.results["same_logits"] = same_logits(
-            args.out, args.baseline, suite.results, base
-        )
-        if args.tier == "kl" and any(
-            v is False or (not isinstance(v, bool) and v != 0)
-            for v in suite.results["same_logits"].values()
+        logits, skipped = same_logits(args.out, args.baseline, suite.results, base)
+        suite.results["same_logits"] = logits
+        if args.tier == "kl" and kl_regressed(
+            logits, skipped, require_short=not gemma and not args.no_kl
         ):
             worse.append("same_logits")
         suite.results["worse"] = worse

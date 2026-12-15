@@ -88,17 +88,25 @@ def test_compare_flags_only_changes_beyond_tolerance():
 
 
 @pytest.mark.parametrize(
-    ("mode", "keep"),
+    ("mode", "keep", "skipped"),
     [
-        ("identical", False),
-        ("keep", True),
-        ("failed", True),
-        ("changed", True),
-        ("shifted", True),
+        ("identical", False, None),
+        ("keep", True, None),
+        ("failed", True, None),
+        ("changed", True, None),
+        ("shifted", True, None),
+        ("missing", False, "missing output logits-short.pt"),
+        ("width", True, "saved widths differ"),
+        ("token", True, "saved token IDs differ"),
     ],
 )
 def test_qwen4_logit_retention(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, keep: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+    keep: bool,
+    skipped: str | None,
 ):
     base = tmp_path / "base"
     out = tmp_path / "candidate"
@@ -107,6 +115,7 @@ def test_qwen4_logit_retention(
         assert texts == {"short": ["4"]}
         self.results.update(run(0.0648, [83.0], 143))
         values = [1.0, 2.0]
+        token = 1
         if self.out == out:
             if mode == "failed":
                 self.failed.append("kl-short")
@@ -114,8 +123,15 @@ def test_qwen4_logit_retention(
                 values = [2.0, 1.0]
             elif mode == "shifted":
                 values = [2.0, 3.0]
+            elif mode == "missing":
+                return
+            elif mode == "width":
+                widths = self.results["kl"]["short"]
+                widths["1"] = widths.pop("4")
+            elif mode == "token":
+                token = 2
         torch.save(
-            [{"ids": torch.tensor([1]), "logits": torch.tensor([values])}],
+            [{"ids": torch.tensor([token]), "logits": torch.tensor([values])}],
             self.out / "logits-short.pt",
         )
 
@@ -127,14 +143,21 @@ def test_qwen4_logit_retention(
     if mode == "keep":
         args.append("--keep-logits")
     monkeypatch.setattr(sys, "argv", args)
-    if mode in {"changed", "failed"}:
+    if skipped or mode in {"changed", "failed"}:
         with pytest.raises(SystemExit, match="1"):
             suite.main()
     else:
         suite.main()
     assert (base / "logits-short.pt").exists()
     assert (out / "logits-short.pt").exists() == keep
-    assert "short" in json.loads((out / "results.json").read_text())["same_logits"]
+    result = json.loads((out / "results.json").read_text())
+    if skipped:
+        assert result["worse"] == ["same_logits"]
+        assert result["failed"] == []
+        assert "short" not in result["same_logits"]
+        assert f"short logits not compared: {skipped}" in capsys.readouterr().err
+    else:
+        assert "short" in result["same_logits"]
 
 
 def test_reject_stale_output_and_incomplete_baseline(
