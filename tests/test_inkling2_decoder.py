@@ -86,14 +86,30 @@ def test_hybrid_inkling_prefill_decode_logits(
             0, 127, (1, prefill + 4), generator=torch.Generator().manual_seed(97)
         )
     attended = []
+    paged = []
+    pages_seen = []
+    updated = []
     projected_rows = []
     matmul = ttnn.matmul
     sdpa = ttnn.transformer.scaled_dot_product_attention
+    decode = ttnn.transformer.paged_scaled_dot_product_attention_decode
+    update = ttnn.experimental.paged_update_cache
+
+    def track_paged(
+        q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, **kwargs: object
+    ) -> ttnn.Tensor:
+        paged.append((k.buffer_address(), v.buffer_address()))
+        pages_seen.append(k.shape[0])
+        return decode(q, k, v, **kwargs)
+
+    def track_update(cache: ttnn.Tensor, row: ttnn.Tensor, **kwargs: object) -> None:
+        updated.append(cache.buffer_address())
+        update(cache, row, **kwargs)
 
     def track_attention(
         q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, **kwargs: object
     ) -> ttnn.Tensor:
-        attended.append((q.shape[1], k.shape[1], q.shape[2], k.shape[2]))
+        attended.append((q.shape[1], k.shape[1]))
         return sdpa(q, k, v, **kwargs)
 
     def track_projection(
@@ -106,12 +122,18 @@ def test_hybrid_inkling_prefill_decode_logits(
     monkeypatch.setattr(
         ttnn.transformer, "scaled_dot_product_attention", track_attention
     )
+    monkeypatch.setattr(
+        ttnn.transformer, "paged_scaled_dot_product_attention_decode", track_paged
+    )
+    monkeypatch.setattr(ttnn.experimental, "paged_update_cache", track_update)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    cache = None
     try:
         decoder = HybridDecoder(deepcopy(reference), mesh).eval()
+        cache = decoder.paged_cache(prefill + 4)
         with torch.inference_mode():
             ref = reference(input_ids=inputs[:, :prefill], use_cache=True)
-            got = decoder(inputs[:, :prefill])
+            got = decoder(inputs[:, :prefill], cache)
             assert got.logits.shape == (1, prefill, 127)
             check_logits(got.logits, ref.logits, "prefill")
             last = decoder(inputs[:, :prefill], logits_to_keep=1)
@@ -121,20 +143,26 @@ def test_hybrid_inkling_prefill_decode_logits(
                 ref = reference(input_ids=token, cache=ref.cache, use_cache=True)
                 got = decoder(token, got.cache)
                 check_logits(got.logits, ref.logits, f"decode {col - prefill + 1}")
+            with pytest.raises(ValueError, match="resident global cache is full"):
+                decoder(inputs[:, :1], got.cache)
         logger.info(
             "%d TT visits; cached tokens %d",
             decoder.expert_visits,
             got.cache.get_seq_length(),
         )
         assert decoder.expert_visits == 60  # 10 visits per forward, six forwards
-        assert len(attended) == 60
-        assert all((qh, kh) == (4, 2) for qh, kh, _, _ in attended)
-        if prefill > 32:
-            assert any(q == 32 and k > 32 for _, _, q, k in attended[20:])
+        assert len(paged) == 20
+        assert len(set(paged)) == 5
+        assert paged[:5] * 4 == paged
+        assert updated == [address for pair in paged[5:] for address in pair]
+        assert attended == [(4, 2)] * 40
+        assert pages_seen == [(prefill + 4 + 32) // 32] * 20
         assert projected_rows == [prefill, 1, 1, 1, 1, 1]
         assert len(got.cache.layers) == len(ref.cache.layers) == 10
         assert (
             got.cache.get_seq_length() == ref.cache.get_seq_length() == inputs.shape[1]
         )
     finally:
+        if cache is not None:
+            cache.close()
         ttnn.close_mesh_device(mesh)

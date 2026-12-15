@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from typing import TYPE_CHECKING
 
 import torch
 import ttnn
@@ -16,6 +17,9 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
 )
 
 from tt_models.common.device import HIFI3
+
+if TYPE_CHECKING:
+    from tt_models.models.inkling2.cache import DecoderCache
 
 BACKEND = "inkling2_tt"
 
@@ -38,6 +42,7 @@ def sequence_attention(
     sinks: torch.Tensor | None = None,
     *,
     inkling_tt_mesh: ttnn.MeshDevice | None = None,
+    inkling_tt_cache: DecoderCache | None = None,
     **kwargs: object,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     if sinks is None:
@@ -62,13 +67,6 @@ def sequence_attention(
     mask = position_bias
     if attention_mask is not None:
         mask = mask + attention_mask
-    # A zero key/value and a per-query mask entry implement the dynamic sink.
-    # All other padded keys stay masked. Give padded queries one valid sink
-    # so their softmax remains finite before the output is cropped.
-    mask = torch.cat((mask, sinks), dim=-1)
-    mask = functional.pad(mask, (0, kt - k - 1, 0, qt - q), value=-torch.inf)
-    mask[..., q:, k] = 0
-
     grid = inkling_tt_mesh.compute_with_storage_grid_size()
     program = ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=(grid.x, grid.y),
@@ -76,6 +74,17 @@ def sequence_attention(
         k_chunk_size=32,
         exp_approx_mode=False,
     )
+    if inkling_tt_cache is not None:
+        got = inkling_tt_cache.decode(query, key, value, mask, sinks, scaling, program)
+        if got is not None:
+            return got, None
+    # A zero key/value and a per-query mask entry implement the dynamic sink.
+    # All other padded keys stay masked. Give padded queries one valid sink
+    # so their softmax remains finite before the output is cropped.
+    mask = torch.cat((mask, sinks), dim=-1)
+    mask = functional.pad(mask, (0, kt - k - 1, 0, qt - q), value=-torch.inf)
+    mask[..., q:, k] = 0
+
     with ExitStack() as release:
 
         def upload(x: torch.Tensor) -> ttnn.Tensor:

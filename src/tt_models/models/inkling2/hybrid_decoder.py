@@ -17,6 +17,7 @@ from tt_models.common.ops.feed_forward import FeedForwardOp, down_blocks, gate_u
 from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.routed_experts import routed_experts
 from tt_models.models.inkling2.attention import enable_attention
+from tt_models.models.inkling2.cache import DecoderCache
 
 if TYPE_CHECKING:
     from transformers.cache_utils import Cache
@@ -157,7 +158,7 @@ class HybridDecoder(nn.Module):
     """Run TT operations inside the reference text decoder.
 
     The supplied model is modified in place. Keep the mesh open until the decoder
-    is no longer needed. This bridge owns no persistent KV buffers on TTNN.
+    and any cache are no longer needed. Close the cache before closing the mesh.
     """
 
     def __init__(self, model: Inkling2LoopForCausalLM, mesh: ttnn.MeshDevice) -> None:
@@ -167,14 +168,17 @@ class HybridDecoder(nn.Module):
         self.model = model
         self.mesh = mesh
         enable_attention(model.config)
-        place = Placement(mesh)
+        self.place = Placement(mesh)
         experts = []
         for layer in model.model.layers:
-            bridge = RoutedExperts(layer.mlp.experts, place)
+            bridge = RoutedExperts(layer.mlp.experts, self.place)
             layer.mlp.experts = bridge
             experts.append(bridge)
         self.experts = experts
         model.lm_head = OutputProjection(model.lm_head, mesh)
+
+    def paged_cache(self, max_tokens: int) -> DecoderCache:
+        return DecoderCache(self.model.config, self.place, max_tokens)
 
     @property
     def expert_visits(self) -> int:
@@ -189,10 +193,16 @@ class HybridDecoder(nn.Module):
         logits_to_keep: int = 0,
     ) -> Inkling2LoopCausalLMOutputWithPast:
         """Return logits and CPU cache. Pass 1 to project only the last token."""
+        resident = cache if isinstance(cache, DecoderCache) else None
+        if resident is not None:
+            if resident.place is not self.place:
+                raise ValueError("the paged cache belongs to another decoder")
+            resident.check_request(input_ids)
         return self.model(
             input_ids=input_ids,
             cache=cache,
             use_cache=True,
             logits_to_keep=logits_to_keep,
             inkling_tt_mesh=self.mesh,
+            inkling_tt_cache=resident,
         )
