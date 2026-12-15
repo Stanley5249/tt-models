@@ -13,6 +13,8 @@ _DTYPES = {
     "F16": torch.float16,
     "F32": torch.float32,
     "I64": torch.int64,
+    "U8": torch.uint8,
+    "F8_E4M3": torch.float8_e4m3fn,
 }
 
 
