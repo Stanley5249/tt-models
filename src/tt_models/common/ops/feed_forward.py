@@ -117,10 +117,12 @@ class FeedForwardOp:
         compact_down: bool = False,
         listed: int | None = None,
         tilt: bool = False,
+        gate_cap: float | None = None,
     ):
         """listed: column of the routing rows from which a token's row lists its selected experts:
         their number, then their ids (see `DecodeRouter`). tilt: in a bank where only one worker
-        reads down blocks, the other reads two gate/up units of three (see ff_common.hpp)."""
+        reads down blocks, the other reads two gate/up units of three (see ff_common.hpp).
+        gate_cap: use the softcapped activation of kernels/softcap.hpp."""
         self.place = place
         self.listed = listed
         self.tilt = tilt
@@ -130,6 +132,7 @@ class FeedForwardOp:
         self.batch = batch
         self.routed = routed
         self.silu = silu
+        self.gate_cap = gate_cap
         self.fidelity = fidelity
         self.dtype = weight_dtype
         self.stride = place.stride
@@ -139,6 +142,12 @@ class FeedForwardOp:
         assert self.down_workers <= self.stride
         self.gu_tiles = 2 * self.h_t
         self.d_tiles = self.i_t * DOWN_COLS
+
+    def activation(self) -> list[tuple[str, str]]:
+        """The defines that select the activation in the compute kernels."""
+        if self.gate_cap is not None:
+            return [("GATE_CAP", hex(f32_bits(self.gate_cap)))]
+        return [("USE_SILU", "1")] if self.silu else []
 
     def _list_bytes(self) -> int:
         """The page of the selected experts: their number, then their ids (two bytes above 256)."""
@@ -269,12 +278,12 @@ class FeedForwardOp:
         defines += [
             (name, "1")
             for enabled, name in (
-                (self.silu, "USE_SILU"),
                 (self.down_stride != self.stride, "COMPACT_DOWN"),
                 (self.tilt, "TILT_UNITS"),
             )
             if enabled
         ]
+        defines += self.activation()
         if self.listed is not None:
             defines.append(("ROUTE_LIST", str(self.listed)))
         if fetch:

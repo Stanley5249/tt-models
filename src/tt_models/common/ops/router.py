@@ -44,9 +44,14 @@ def router_shards(weight: torch.Tensor, chips: int):
 
 
 def _rank_defines(
-    ranked: int | None, gate: bool, listed: int | None = None
+    ranked: int | None,
+    gate: bool,
+    listed: int | None = None,
+    values_at: int | None = None,
 ) -> list[tuple[str, str]]:
     defines = [] if ranked is None else [("RANKED", str(ranked))]
+    if values_at is not None:
+        defines.append(("VALUES_AT", str(values_at)))
     if gate:
         defines.append(("GATE", "1"))
     if listed is not None:
@@ -60,11 +65,13 @@ def route(
     top_k: int,
     ranked: int | None = None,
     gate: bool = False,
+    values_at: int | None = None,
 ):
     """logits [1, 1, T, E] fp32 TILE, scale [1, 1, 1, E] bf16 ROW_MAJOR -> the compact routing
     in DRAM: one bf16 ROW_MAJOR page per 32 tokens, holding for every token the k expert ids in
     ascending order (uint16) and their bf16 weights. ranked, gate: see `DecodeRouter`; with
-    `gate`, the route lists the shared expert last, so it has k + 1 entries per token.
+    `gate`, the route lists the shared expert last, so it has k + 1 entries per token. values_at:
+    the logits only rank the experts, and the softmax is over the columns from this one on.
     """
     device = logits.device()
     experts, tokens = scale.shape[3], logits.shape[2]
@@ -83,7 +90,7 @@ def route(
     n = min(-(-units // 2), len(all_cores))
     cores = all_cores[:n]
     where = core_set(cores)
-    cols = experts // TILE
+    cols = logits.shape[3] // TILE
     out_bytes = TILE * 4 * (top_k + gate)
     cbs: list[ttnn.CBDescriptor] = []
     for i in range(2):
@@ -95,7 +102,7 @@ def route(
         unit * (units // (2 * n) + (1 if i < units % (2 * n) else 0))
         for i in range(2 * n)
     ]
-    defines = _rank_defines(ranked, gate)
+    defines = _rank_defines(ranked, gate, values_at=values_at)
     kernels = []
     for i, config in enumerate(
         (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())

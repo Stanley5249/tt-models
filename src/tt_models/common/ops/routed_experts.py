@@ -140,7 +140,7 @@ def _jobs_program(
             common,
             None,
             [("MM_FIDELITY", f"MathFidelity::{op.fidelity.name}")]
-            + ([("USE_SILU", "1")] if op.silu else []),
+            + op.activation(),
         ),
     ]
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)

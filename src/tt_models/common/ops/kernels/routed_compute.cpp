@@ -12,6 +12,9 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "routed_common.hpp"
+#ifdef GATE_CAP
+#include "softcap.hpp"
+#endif
 
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_X, CB_GU, CB_H);
@@ -52,6 +55,12 @@ void kernel_main() {
             for (uint32_t r = 0; r < rows; ++r) {
                 copy_tile(CB_RW, r, 2 * rows + r);
             }
+#ifdef GATE_CAP
+            for (uint32_t r = 0; r < rows; ++r) {
+                softcap_product(2 * r, 2 * r + 1, 3 * rows + r);
+                mul_binary_tile(2 * r, 2 * rows + r, 2 * r);
+            }
+#else
 #ifdef USE_SILU
             silu_tile_init();
             for (uint32_t r = 0; r < rows; ++r) {
@@ -68,6 +77,7 @@ void kernel_main() {
                 mul_binary_tile(2 * r, 2 * r + 1, 2 * r);
                 mul_binary_tile(2 * r, 2 * rows + r, 2 * r);
             }
+#endif
             tile_regs_commit();
             cb_pop_front(CB_GU, GU_T);
             tile_regs_wait();

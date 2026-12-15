@@ -1,7 +1,8 @@
 // Prefill ranks logits from memory and writes compact lists sorted by expert id.
 // Decode (DECODE_SEM) gets one tile row from the matmul cores and writes dense weights.
 // With CANDIDATES it merges their sorted lists (router_rank.hpp). Negative positions route nowhere.
-// Only the first RANKED logits compete. GATE adds the shared expert at column RANKED last.
+// Only the first RANKED logits compete. With VALUES_AT they only rank: the softmax is over the logits
+// that many columns to the right. GATE adds the shared expert at column RANKED last.
 #include "api/dataflow/dataflow_api.h"
 #include "exp_neg.hpp"
 #include "router_rank.hpp"
@@ -182,9 +183,19 @@ void kernel_main() {
 #endif
         // the softmax of the k largest in fixed point: exp(l_s - l_0) = p_s * 2^-(30 + n_s), with
         // l_0 - l_s from the logits in Q24
+#ifdef VALUES_AT
+        int32_t top = int32_t(0x80000000u);
+        for (uint32_t s = 0; s < K; ++s) {
+            const uint32_t c = VALUES_AT + id[s];
+            bits[s] = lg[((c >> 5) * TB + face_row(row, (c >> 4) & 1, 4)) / 4 + (c & 15)];
+            const int32_t v = signed_q24(bits[s]);
+            top = v > top ? v : top;
+        }
+#else
         const int32_t top = signed_q24(bits[0]);
+#endif
         uint32_t p[K], pn[K];
-        uint64_t sum = 0;  // Q30, at least 1 from s = 0
+        uint64_t sum = 0;  // Q30, at least 1 from the largest
         for (uint32_t s = 0; s < K; ++s) {
             if (!exp_neg_q24(uint32_t(top - signed_q24(bits[s])), p[s], pn[s])) {
                 p[s] = pn[s] = 0;

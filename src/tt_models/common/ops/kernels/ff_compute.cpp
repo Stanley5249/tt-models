@@ -11,6 +11,9 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "exchange_compute.hpp"
+#ifdef GATE_CAP
+#include "softcap.hpp"
+#endif
 #include "ff_common.hpp"
 #include "tail_compute.hpp"
 
@@ -61,6 +64,9 @@ void kernel_main() {
                 copy_init(CB_RW);
                 copy_tile(CB_RW, 0, 2);
             }
+#ifdef GATE_CAP
+            softcap_product(0, 1, 3);
+#else
 #ifdef USE_SILU
             silu_tile_init();
             silu_tile(0);
@@ -70,6 +76,7 @@ void kernel_main() {
 #endif
             mul_binary_tile_init();
             mul_binary_tile(0, 1, 0);
+#endif
             if constexpr (ROUTED) {
                 mul_binary_tile(0, 2, 0);
             }
