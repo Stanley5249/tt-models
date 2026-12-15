@@ -80,14 +80,19 @@ def load(path: Path) -> list[Record]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def replay(client: httpx.Client, url: str, body: dict[str, object]) -> Turn:
+def replay(
+    client: httpx.Client,
+    url: str,
+    body: dict[str, object],
+    headers: dict[str, str] | None = None,
+) -> Turn:
     """Stream one request and return its timing, usage and reply message."""
     t0 = time.perf_counter()
     first = last = None
     usage = None
     content = reasoning = ""
     calls: dict[int, dict[str, str]] = {}
-    with client.stream("POST", url, json=body) as r:
+    with client.stream("POST", url, json=body, headers=headers) as r:
         r.raise_for_status()
         for chunk in chunks(r):
             if chunk.usage:
