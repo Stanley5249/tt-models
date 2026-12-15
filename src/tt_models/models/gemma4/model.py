@@ -40,6 +40,7 @@ from tt_models.common.ops.sampling import (
 )
 from tt_models.common.ops.start import norm_row, start_step
 from tt_models.common.ops.tail import ATTENTION, Tail
+from tt_models.common.timeline import scope
 from tt_models.models.gemma4.attention import Attention, AttentionOps, PrefillGroup
 from tt_models.models.gemma4.checkpoint import Checkpoint, WeightSource
 from tt_models.models.gemma4.config import Precision
@@ -538,9 +539,10 @@ class Gemma4TT:
             for kind, pair in cos_sin.items()
         }
         x = self._to_device(self.embed_host[ids][None, None])
-        for layer, layer_kv in zip(self.layers, kv.layers):
+        for i, (layer, layer_kv) in enumerate(zip(self.layers, kv.layers)):
             kind = SLIDING if layer.sliding else "full_attention"
-            x = layer.prefill(x, ropes[kind], layer_kv, groups[layer_kv.group])
+            with scope(f"layer {i}"):
+                x = layer.prefill(x, ropes[kind], layer_kv, groups[layer_kv.group])
         for t in [t for pair in ropes.values() for t in pair]:
             t.deallocate(True)
         starts = {id(r[3]): r[3] for r in groups[0].reads}
@@ -724,19 +726,21 @@ class Decoder:
             m.cfg.rms_norm_eps,
         )
         ropes = {k: (*pair, i["rope_ids"]) for k, pair in m.rope_tables.items()}
-        for layer, kv in zip(m.layers, m.require_kv().layers):
+        for number, (layer, kv) in enumerate(zip(m.layers, m.require_kv().layers)):
             rope = ropes[SLIDING if layer.sliding else "full_attention"]
             table = i[f"pt{kv.group}"]
-            x, h = layer.decode(x, h, rope, kv, table, i["positions"])
+            with scope(f"layer {number}"):
+                x, h = layer.decode(x, h, rope, kv, table, i["positions"])
         x.deallocate(True)
         m.prefetcher.stop()
-        if kind == LOGITS:
-            best = m.lm_head(h, m.lm_head_stream, self.logits)
-        elif kind == SAMPLE:
-            best = m.sample_head(h, m.lm_head_stream)
-        else:  # GREEDY: the full head without logits
-            best = m.lm_head(h, m.lm_head_stream)
-        h.deallocate(True)
+        with scope("head"):
+            if kind == LOGITS:
+                best = m.lm_head(h, m.lm_head_stream, self.logits)
+            elif kind == SAMPLE:
+                best = m.sample_head(h, m.lm_head_stream)
+            else:  # GREEDY: the full head without logits
+                best = m.lm_head(h, m.lm_head_stream)
+            h.deallocate(True)
         gathered = ttnn.all_gather(
             best,
             dim=2,

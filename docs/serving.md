@@ -131,15 +131,15 @@ Accuracy changes need [three seeds](experiments/README.md#compare-measurements).
 
 Set `LAUNCHER` to wrap either server inside the Pixi environment. For example, `LAUNCHER="/usr/bin/time -v" just serve-gemma4` reports resource use when the server exits. Leave it unset for a normal run.
 
-Run the [profiling workload](../scripts/profile/workload.py) under a Tracy collector that supports TT-Metal device events. For example, use these workload arguments for a batch of four:
+The models name their parts for the [flight recorder](https://github.com/Stanley5249/tt-metal/blob/feat/flight-recorder-fork/fork/maintenance.md#flight-recorder) of our tt-metal fork. The recorder stores every op, replay and host event of a running server at under 1% of its speed. It needs a TTNN build with the recorder, which the pinned wheel does not have yet. Without it the names cost nothing.
 
-    pixi run python scripts/profile/workload.py --batch 4 --decode-steps 2 --trace
+Set `TT_METAL_FLIGHT_RECORDER` to a directory before starting the server or a benchmark. Each process that opens the card writes a bounded ring and its definitions there. [`scope`](../src/tt_models/common/timeline.py) marks the decoder layers and the head. Wrap new model code in a scope when you need its ops under their own name.
 
-The command runs the workload on the card. The collector must record the trace and export the operations report separately. Save the CSV with its phase signposts as `artifacts/runs/$RUN/report/ops_perf_results.csv`, then run:
+Use [`agents.py`](../scripts/serve/agents.py) to load the server as several Pi agents do:
 
-    pixi run python scripts/profile/trace_breakdown.py "artifacts/runs/$RUN" --phase decode1
+    pixi run python scripts/serve/agents.py --model gemma4 --agents 4 --turns 12 --events "$TT_METAL_FLIGHT_RECORDER"
 
-Use [`trace_breakdown.py`](../scripts/profile/trace_breakdown.py) with `--layer-ops` to group operations by decoder layer. The script computes gaps from firmware cycles because the first operation's [reported latency](glossary.md#what-the-profiler-sees) can include the wait before replay.
+`--events` adds each agent's turns and tool waits to the same timeline. Two runs with the same options send the same load, so you can compare their totals. For one decode step without a server, record [`decode.py`](../scripts/bench/decode.py).
 
 For a running server, set `timing` in `--additional-config.tenstorrent` to log host time for prefill and decode submission. The decode timer stops when the host submits the work. Use the device trace for execution time.
 

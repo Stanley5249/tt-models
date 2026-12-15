@@ -41,6 +41,7 @@ from tt_models.common.device import HIFI3, TILE, WeightLoader
 from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.prefetch import RING_SLOTS, Item, Prefetcher, fetched
 from tt_models.common.ops.program import row_tiles, tile_rows
+from tt_models.common.timeline import scope
 from tt_models.models.qwen4 import sampling
 from tt_models.models.qwen4.attention import (
     DENSE_TOKENS,
@@ -1082,10 +1083,11 @@ class Qwen4TT:
         batch = Prefill(n, put(mask), put(tail), put(e), attention)
         self.place.split_grid(False)
         y = w = None
-        for layer, state, kv in zip(
-            self.layers, self.states[lane], self.kv, strict=True
+        for number, (layer, state, kv) in enumerate(
+            zip(self.layers, self.states[lane], self.kv, strict=True)
         ):
-            x, y, w = layer.prefill(x, y, w, batch, state, kv)
+            with scope(f"layer {number}"):
+                x, y, w = layer.prefill(x, y, w, batch, state, kv)
         if after is not None and self.drafter is not None:
             assert len(after) == n
             yw = ttnn.multiply(y, w)
@@ -1094,7 +1096,8 @@ class Qwen4TT:
             yw.deallocate(True)
             embed = put(embeddings(after))
             assert self.draft_kv is not None
-            self.drafter.prefill(x, embed, batch, self.draft_kv, lane)
+            with scope("drafter"):
+                self.drafter.prefill(x, embed, batch, self.draft_kv, lane)
             embed.deallocate(True)
         else:
             _free(x, y, w)
@@ -1151,7 +1154,8 @@ class Qwen4TT:
         lanes = self.states[: step.lanes]
         for i in range(first, end):
             states = [s[i] for s in lanes]
-            x, y, w = self.layers[i].decode(x, y, w, step, states, self.kv[i])
+            with scope(f"layer {i}"):
+                x, y, w = self.layers[i].decode(x, y, w, step, states, self.kv[i])
         return x, y, w
 
     def forward_embed(self, step: Step):
@@ -1189,7 +1193,8 @@ class Qwen4TT:
                 self.mesh, mixed.shape[2], rows, memory_config=ttnn.DRAM_MEMORY_CONFIG
             )
             copy_pages(self.place, mixed, final)
-        return streams, self._head(mixed, rows, logits), final
+        with scope("head"):
+            return streams, self._head(mixed, rows, logits), final
 
     def _head(self, mixed: ttnn.Tensor, rows: int, logits: bool) -> ttnn.Tensor:
         """The lists of every row's largest logits (`Head.candidates`), or with `logits` the
@@ -1239,10 +1244,14 @@ class Qwen4TT:
         the lanes' last drafts."""
         assert self.drafter is not None
         assert self.draft_head is not None
-        mixed = self.drafter.forward(streams, step, self.draft_kv, streams is not None)
+        with scope("drafter"):
+            mixed = self.drafter.forward(
+                streams, step, self.draft_kv, streams is not None
+            )
         assert self.draft_head.top is not None
-        lists = self.draft_head.top(mixed, self.draft_head.weight)
-        mixed.deallocate(True)
+        with scope("draft head"):
+            lists = self.draft_head.top(mixed, self.draft_head.weight)
+            mixed.deallocate(True)
         return lists
 
     # -- traces --------------------------------------------------------------
