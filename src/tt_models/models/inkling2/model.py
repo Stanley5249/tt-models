@@ -10,6 +10,7 @@ Names follow `reference.py`, which explains the architecture.
 """
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from tt_models.common.device import (
 )
 from tt_models.common.ops.feed_forward import FeedForwardOp, down_blocks, gate_up_units
 from tt_models.common.ops.lm_head import LmHead
+from tt_models.common.ops.norm import gamma_tile_row, rms_norm
 from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.routed_experts import routed_experts
@@ -50,6 +52,7 @@ WIDTH = 4  # taps of every convolution: this token and the LAGS before it
 LAGS = WIDTH - 1
 STATE = LAGS * TILE  # rows of a convolution state: row (lag - 1) * 32 + slot
 MAX_SLOTS = 16
+EPSILON = 1e-6
 BLOCK_TILES = 128  # most weight tiles of a matmul block on a core
 BF16, F32, RM = ttnn.bfloat16, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -113,23 +116,49 @@ class Pass:
     users: int | None  # of a decode step
 
 
+class Norm:
+    """Scale rows to a mean square of one, and then by a weight."""
+
+    def __init__(
+        self,
+        put: Callable[..., ttnn.Tensor],
+        name: str,
+        weight: Callable[[], torch.Tensor],
+    ) -> None:
+        """Upload the weight [C] in the layout of each program."""
+        self.sticks = put(name, lambda: norm_weight(weight()), layout=RM)
+        self.tiles = put(f"{name}_tiles", lambda: gamma_tile_row(weight()))
+
+    def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """Normalize [1, 1, T, C]."""
+        if x.shape[2] == TILE:
+            # TTNN's program would run on one core.
+            return rms_norm(x, self.tiles, EPSILON)
+        return rms(x, self.sticks)
+
+
+def rms(x: ttnn.Tensor, weight: ttnn.Tensor | None = None) -> ttnn.Tensor:
+    """`Norm` for any shape."""
+    return ttnn.rms_norm(
+        x,
+        weight=weight,
+        epsilon=EPSILON,
+        memory_config=DRAM,
+        compute_kernel_config=HIFI3,
+    )
+
+
 @dataclass
 class Stream:
     """The residual stream, see `reference.Stream`. Finished blocks are kept normalized."""
 
     partial: ttnn.Tensor
+    unit: Norm  # without a weight
     blocks: list[ttnn.Tensor] = field(default_factory=list)
 
     def sources(self) -> list[ttnn.Tensor]:
         """What a sublayer reads, normalized."""
-        return [*self.blocks, rms(self.partial)]
-
-
-def rms(x: ttnn.Tensor, weight: ttnn.Tensor | None = None) -> ttnn.Tensor:
-    """Scale rows to a mean square of one, and then by a weight."""
-    return ttnn.rms_norm(
-        x, weight=weight, epsilon=1e-6, memory_config=DRAM, compute_kernel_config=HIFI3
-    )
+        return [*self.blocks, self.unit(self.partial)]
 
 
 def linear(
@@ -245,12 +274,9 @@ class Layer:
         self.mlp_query = put("mlp_query", lambda: queries(f"attn_res.mlp_queries.{i}"))
         names = ["attn_norm"] if self.local else [f"{s}_input_norm" for s in "qkv"]
         self.attn_norms = [
-            put(n, lambda n=n: norm_weight(get(f"{p}{n}.weight")), layout=RM)
-            for n in names
+            Norm(put, n, lambda n=n: get(f"{p}{n}.weight")) for n in names
         ] * (3 if self.local else 1)
-        self.mlp_norm = put(
-            "mlp_norm", lambda: norm_weight(get(p + "mlp_norm.weight")), layout=RM
-        )
+        self.mlp_norm = Norm(put, "mlp_norm", lambda: get(p + "mlp_norm.weight"))
 
         # One projection gives the queries, r, the sinks and the gates. Each head's r and sink
         # fill a tile column of their own.
@@ -468,9 +494,8 @@ class Inkling2:
                 * cfg.hidden_size**-0.5
             ),
         )
-        self.norm = load.put(
-            "norm", lambda: norm_weight(ckpt.get("norm.weight")), layout=RM
-        )
+        self.norm = Norm(load.put, "norm", lambda: ckpt.get("norm.weight"))
+        self.unit = Norm(load.put, "unit", lambda: torch.ones(cfg.hidden_size))
         self.embed_weight = ckpt.get("embed.weight")
         self.embed_norm = ckpt.get("embed_norm.weight").float()
         self.lm_head = LmHead(
@@ -571,21 +596,21 @@ class Inkling2:
     def forward(self, x: ttnn.Tensor, at: Pass) -> ttnn.Tensor:
         """Run every visit and return the normalized output."""
         cfg = self.cfg
-        stream = Stream(x)
+        stream = Stream(x, self.unit)
         prelude, bank = stream, None
         for visit, state in zip(self.visits, self.states, strict=True):
             if visit.layer == cfg.core_start:
                 if visit.loop == 0:
-                    prelude = Stream(stream.partial, list(stream.blocks))
+                    prelude = Stream(stream.partial, self.unit, list(stream.blocks))
                 else:
                     bank = stream.sources()[len(prelude.blocks) + 1 :]
-                    stream = Stream(prelude.partial, list(prelude.blocks))
+                    stream = Stream(prelude.partial, self.unit, list(prelude.blocks))
             if visit.layer == cfg.core_end:
                 bank = None
             with scope(f"visit {visit.number}"):
                 self._visit(visit, state, stream, bank, at)
         with scope("output"):
-            return rms(mix(stream.sources(), self.output_query)[0], self.norm)
+            return self.norm(mix(stream.sources(), self.output_query)[0])
 
     def _visit(
         self,
@@ -609,11 +634,11 @@ class Inkling2:
                     self._blend(layer, s, read, message)
                     for s, read, message in zip(names, reads, messages, strict=False)
                 ]
-            inputs = [rms(x, w) for x, w in zip(reads, layer.attn_norms, strict=True)]
+            inputs = [norm(x) for x, norm in zip(reads, layer.attn_norms, strict=True)]
         with scope("attention"):
             attended = state.attn(self.attention(layer, state, inputs, at), at)
         if visit.layer % cfg.n_layers_per_attn_res_block == 0:
-            stream.blocks.append(rms(stream.partial))
+            stream.blocks.append(self.unit(stream.partial))
             stream.partial = attended
         else:
             stream.partial = ttnn.add(stream.partial, attended)
@@ -621,7 +646,7 @@ class Inkling2:
             read = mix(stream.sources(), layer.mlp_query)[0]
             if messages is not None:
                 read = self._blend(layer, "mlp", read, messages[3])
-            read = rms(read, layer.mlp_norm)
+            read = layer.mlp_norm(read)
         with scope("experts"):
             out = state.mlp(self.experts(layer, read, at), at)
         stream.partial = ttnn.add(stream.partial, out)
@@ -631,7 +656,9 @@ class Inkling2:
     ) -> ttnn.Tensor:
         """Blend a loop message into a sublayer input."""
         down, up = layer.controllers[name]
-        both = ttnn.concat([rms(dest), rms(message)], -1, memory_config=DRAM)
+        both = ttnn.concat(
+            [self.unit(dest), self.unit(message)], -1, memory_config=DRAM
+        )
         change = ttnn.tanh(linear(linear(both, down), up))
         hidden = self.cfg.hidden_size
         forget, gain = columns(change, 0, hidden), columns(change, hidden, 2 * hidden)
