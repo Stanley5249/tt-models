@@ -28,7 +28,12 @@ if TYPE_CHECKING:
 class RoutedExperts(nn.Module):
     """Bridge the Transformers router to TTNN's compacted expert kernel."""
 
-    def __init__(self, source: Inkling2LoopExperts, place: Placement) -> None:
+    def __init__(
+        self,
+        source: Inkling2LoopExperts,
+        place: Placement,
+        weight_dtype: ttnn.DataType = ttnn.bfloat16,
+    ) -> None:
         super().__init__()
         self.mesh = place.mesh
         self.calls = 0
@@ -44,17 +49,19 @@ class RoutedExperts(nn.Module):
             self.hidden,
             inter,
             self.experts,
-            ttnn.bfloat16,
+            weight_dtype,
             ttnn.MathFidelity.HiFi3,
             compact_down=True,
         )
         self.gate_up = self._upload(
             gate_up_units(source.gate_up_proj.detach().bfloat16(), 1),
             memory=place.shard_memory_config(self.op.gu_tiles),
+            dtype=weight_dtype,
         )
         self.down = self._upload(
             down_blocks(source.down_proj.detach().bfloat16(), 1, self.op.down_stride),
             memory=place.shard_memory_config(self.op.d_tiles),
+            dtype=weight_dtype,
         )
 
     def _upload(
@@ -62,11 +69,12 @@ class RoutedExperts(nn.Module):
         x: torch.Tensor,
         layout: ttnn.Layout = ttnn.TILE_LAYOUT,
         memory: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG,
+        dtype: ttnn.DataType = ttnn.bfloat16,
     ) -> ttnn.Tensor:
         return ttnn.from_torch(
             x,
             device=self.mesh,
-            dtype=ttnn.bfloat16,
+            dtype=dtype,
             layout=layout,
             memory_config=memory,
         )
