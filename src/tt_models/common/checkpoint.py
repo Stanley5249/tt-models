@@ -13,6 +13,8 @@ _DTYPES = {
     "F16": torch.float16,
     "F32": torch.float32,
     "I64": torch.int64,
+    "U8": torch.uint8,
+    "F8_E4M3": torch.float8_e4m3fn,
 }
 
 
@@ -44,3 +46,18 @@ class TensorIndex:
         if start < 0 or end - start != math.prod(shape) * dtype.itemsize:
             raise ValueError(f"Incorrect tensor size for {name}")
         return path, base + start, end - start, dtype, shape
+
+    def read(self, name: str, rows: slice = slice(None)) -> torch.Tensor:
+        """Read a tensor, or some of its first dimension, with plain reads."""
+        path, offset, size, dtype, shape = self.region(name)
+        if rows != slice(None):
+            first, last, _ = rows.indices(shape[0])
+            stride = size // shape[0]
+            offset, size = offset + first * stride, (last - first) * stride
+            shape = [last - first, *shape[1:]]
+        buffer = bytearray(size)
+        with path.open("rb") as file:
+            file.seek(offset)
+            if file.readinto(buffer) != size:
+                raise EOFError(f"Truncated tensor {name} in {path}")
+        return torch.frombuffer(buffer, dtype=dtype).reshape(shape)
