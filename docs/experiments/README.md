@@ -37,6 +37,10 @@ The [device decoder](2026-12-08-qwen4-consolidation.md) replaced the hybrid mode
 | What fit in memory? | [7. Sparse prefill](2026-12-10-qwen4-round-7.md), [8. Tracing and chunks](2026-12-10-qwen4-round-8.md), [9. Smaller KV entries](2026-12-11-qwen4-round-9.md) |
 | What limited prefill speed? | [10. Sparse attention](2026-12-12-qwen4-round-10.md), [11. Work outside attention](2026-12-12-qwen4-round-11.md) |
 
+## Inkling 2 Mini
+
+The [decode budget](2026-12-15-inkling-decode-budget.md) estimates traffic per chip and defines what to measure on the N300d. The full decoder has not run yet.
+
 ## Compare measurements
 
 **Gemma 4.** Check the reference checkpoint and whether each segment starts with a beginning-of-sequence token (BOS). [Gemma 4 runs before December 5, 2026](2026-11-17-accuracy-noise-floor.md) omitted BOS. Scores varied by 0.04 to 0.07 KL across seeds, and BF16 arithmetic alone cost 0.35. The [corrected protocol](2026-12-05-gemma4-accuracy-protocol.md) measured about 0.02 KL of spread across three seeds.
