@@ -1,0 +1,140 @@
+"""Text-only Inkling decoder with TT routed experts and reference CPU state.
+
+This is a backend bring-up path, not a vLLM model. The current implementation
+keeps attention, the loop controllers, caches, and the output head in Transformers.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, override
+
+import torch
+import ttnn
+from torch import nn
+
+from tt_models.common.ops.feed_forward import FeedForwardOp, down_blocks, gate_up_units
+from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.routed_experts import routed_experts
+
+if TYPE_CHECKING:
+    from transformers.cache_utils import Cache
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import (
+        Inkling2LoopCausalLMOutputWithPast,
+        Inkling2LoopExperts,
+        Inkling2LoopForCausalLM,
+    )
+
+
+class RoutedExperts(nn.Module):
+    """Bridge the Transformers router to TTNN's compacted expert kernel."""
+
+    def __init__(self, source: Inkling2LoopExperts, place: Placement) -> None:
+        super().__init__()
+        self.mesh = place.mesh
+        self.calls = 0
+        self.hidden = source.hidden_dim
+        self.experts = source.num_experts
+        inter = source.intermediate_dim
+        if self.hidden % 128 or inter % 32:
+            raise ValueError(
+                "TT expert weights need hidden/128 and intermediate/32 tiling"
+            )
+        self.op = FeedForwardOp(
+            place,
+            self.hidden,
+            inter,
+            self.experts,
+            ttnn.bfloat16,
+            ttnn.MathFidelity.HiFi3,
+            compact_down=True,
+        )
+        self.gate_up = self._upload(
+            gate_up_units(source.gate_up_proj.detach().bfloat16(), 1),
+            memory=place.shard_memory_config(self.op.gu_tiles),
+        )
+        self.down = self._upload(
+            down_blocks(source.down_proj.detach().bfloat16(), 1, self.op.down_stride),
+            memory=place.shard_memory_config(self.op.d_tiles),
+        )
+
+    def _upload(
+        self,
+        x: torch.Tensor,
+        layout: ttnn.Layout = ttnn.TILE_LAYOUT,
+        memory: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG,
+    ) -> ttnn.Tensor:
+        return ttnn.from_torch(
+            x,
+            device=self.mesh,
+            dtype=ttnn.bfloat16,
+            layout=layout,
+            memory_config=memory,
+        )
+
+    @override
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Use the same routing for prefill and cached decode in this bridge."""
+        tokens = hidden_states.shape[0]
+        padded = (tokens + 31) // 32 * 32
+        k = top_k_index.shape[1]
+        # The compacted prefill kernel accepts tile rows. Pad decode as well;
+        # zero-weight padded tokens keep separate output slots, then get discarded.
+        x = hidden_states.new_zeros(1, 1, padded, self.hidden, dtype=torch.bfloat16)
+        x[0, 0, :tokens] = hidden_states
+        ids = torch.arange(k).expand(padded, -1).to(torch.uint16).clone()
+        weights = torch.zeros(padded, k, dtype=torch.bfloat16)
+        sorted_ids, order = top_k_index.sort(dim=-1)
+        ids[:tokens] = sorted_ids.to(torch.uint16)
+        weights[:tokens] = top_k_weights.gather(1, order)
+        encoded = torch.cat((ids, weights.view(torch.uint16)), dim=-1)
+        routes = encoded.view(torch.bfloat16).reshape(1, 1, padded // 32, 32 * 2 * k)
+
+        tt_x = self._upload(x)
+        tt_routes = self._upload(routes, layout=ttnn.ROW_MAJOR_LAYOUT)
+        out = routed_experts(
+            self.op, tt_x, tt_routes, self.gate_up, self.down, k, inkling_swiglu=True
+        )
+        try:
+            result = ttnn.to_torch(out).reshape(padded, self.hidden)[:tokens]
+        finally:
+            for tensor in (out, tt_routes, tt_x):
+                tensor.deallocate(True)
+        self.calls += 1
+        return result.to(hidden_states.dtype)
+
+
+class HybridDecoder(nn.Module):
+    """Run a CPU text decoder whose experts execute the TT prefill kernel.
+
+    The supplied model is modified in place. Keep the mesh open until the decoder
+    is no longer needed. This bridge owns no persistent KV buffers on TTNN.
+    """
+
+    def __init__(self, model: Inkling2LoopForCausalLM, mesh: ttnn.MeshDevice) -> None:
+        super().__init__()
+        if mesh.get_num_devices() != 1:
+            raise ValueError("the reference bridge needs a one-chip mesh")
+        self.model = model
+        place = Placement(mesh)
+        experts = []
+        for layer in model.model.layers:
+            bridge = RoutedExperts(layer.mlp.experts, place)
+            layer.mlp.experts = bridge
+            experts.append(bridge)
+        self.experts = experts
+
+    @property
+    def expert_visits(self) -> int:
+        return sum(experts.calls for experts in self.experts)
+
+    @override
+    def forward(
+        self, input_ids: torch.Tensor, cache: Cache | None = None
+    ) -> Inkling2LoopCausalLMOutputWithPast:
+        """Return reference-model logits and CPU cache for the next call."""
+        return self.model(input_ids=input_ids, cache=cache, use_cache=True)
