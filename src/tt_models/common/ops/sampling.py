@@ -45,8 +45,11 @@ class SampleHead(VocabProjection):
         vocab_local: int,
         dtype: ttnn.DataType,
         memory: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
+        vocab: int | None = None,
     ):
+        """vocab: the number of tokens on all chips, without the padding ids at the end."""
         super().__init__(place, hidden, vocab_local, dtype)
+        self.vocab = vocab or vocab_local * place.mesh.get_num_devices()
         self.memory = memory
 
     def __call__(self, x: ttnn.Tensor, weight: ttnn.Tensor):
@@ -98,7 +101,7 @@ class SampleHead(VocabProjection):
             name="sample",
             cbs=cbs,
             defines=[("BLOCK_MAX", str(self.CB_MAX))],
-            writer_ct=[rows, MAX_TOP_K] + accessor_args(out),
+            writer_ct=[rows, MAX_TOP_K, self.vocab] + accessor_args(out),
             writer_rt=lambda q, count: [
                 q,
                 count,

@@ -90,7 +90,7 @@ The MTP layer proposes a draft using the target's residual streams and the next 
 The target verifies the last token and its drafts together. The model commits rows up to the first rejected draft. Each row returns the 64 largest logits.
 
 - Greedy decoding accepts a draft if it matches the target's highest-scoring token.
-- For sampling, the draft comes from the drafter's top-64 distribution q. Given target distribution p, the model accepts it with probability `min(1, p/q)`. On rejection it samples from the normalized residual `max(0, p - q)`. This preserves the target distribution ([sampling code](../src/tt_models/models/qwen4/sampling.py)).
+- For sampling, the draft comes from the drafter's top-64 distribution q. Given target distribution p, the model accepts it with probability `min(1, p/q)`. On rejection it samples from the normalized residual `max(0, p - q)`. This preserves the target distribution ([sampling code](../src/tt_models/common/speculation.py)).
 - For host verification, the target keeps its final mix in DRAM and returns full logits. vLLM verifies the drafts. `finish_speculative` commits the tokens and starts the next drafts with the drafter's argmax.
 
 [Verification widths](experiments/2026-12-08-qwen4-consolidation.md) gave similar accuracy. Different rounding at near-ties can still change greedy text.

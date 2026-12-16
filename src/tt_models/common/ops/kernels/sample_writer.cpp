@@ -10,7 +10,8 @@
 
 constexpr uint32_t BATCH = get_compile_time_arg_val(NEXT_CT);
 constexpr uint32_t TOP = get_compile_time_arg_val(NEXT_CT + 1);
-constexpr auto o_args = TensorAccessorArgs<NEXT_CT + 2>();
+constexpr uint32_t VOCAB = get_compile_time_arg_val(NEXT_CT + 2);  // later ids are padding
+constexpr auto o_args = TensorAccessorArgs<NEXT_CT + 3>();
 constexpr uint32_t CB_SLOTS = 2;
 constexpr uint32_t CB_MAX = 3;
 constexpr uint32_t SEM_DONE = 1;
@@ -59,7 +60,9 @@ void kernel_main() {
         }
     }
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t first = token_base + (q + i * STRIDE) * COLS * 32;
+        const uint32_t at = (q + i * STRIDE) * COLS, first = token_base + at * 32;
+        // the last block may reach beyond the vocabulary
+        const uint32_t columns = N_T - at < COLS ? N_T - at : COLS;
         cb_wait_front(CB_OUT, COLS);
         cb_wait_front(CB_MAX, 1);
         volatile tt_l1_ptr uint32_t* tiles = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(CB_OUT));
@@ -72,10 +75,10 @@ void kernel_main() {
                     if (fkey(maxima[row + j]) < h[0].key) {  // nothing in this column of the block beats the worst kept
                         continue;
                     }
-                    for (uint32_t c = 0; c < COLS; ++c) {
+                    for (uint32_t c = 0; c < columns; ++c) {
                         const int32_t k = fkey(tiles[c * F32_TILE / 4 + row + j]);
                         const uint32_t token = first + c * 32 + f * 16 + j;
-                        if (before(k, token, h[0].key, h[0].token)) {
+                        if (token < VOCAB && before(k, token, h[0].key, h[0].token)) {
                             sift(h, TOP, 0, k, token);
                         }
                     }

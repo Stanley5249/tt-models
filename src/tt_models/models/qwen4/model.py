@@ -37,12 +37,14 @@ import torch
 import ttnn
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
+from tt_models.common import speculation as sampling
 from tt_models.common.device import HIFI3, TILE, WeightLoader
+from tt_models.common.ops.head import Head
 from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.prefetch import RING_SLOTS, Item, Prefetcher, fetched
 from tt_models.common.ops.program import row_tiles, tile_rows
+from tt_models.common.speculation import Sampling
 from tt_models.common.timeline import scope
-from tt_models.models.qwen4 import sampling
 from tt_models.models.qwen4.attention import (
     DENSE_TOKENS,
     GRID,
@@ -53,7 +55,6 @@ from tt_models.models.qwen4.attention import (
     rope_rows,
 )
 from tt_models.models.qwen4.checkpoint import Weights
-from tt_models.models.qwen4.head import Head
 from tt_models.models.qwen4.linear_attention import (
     LinearAttention,
     LinearAttentionOps,
@@ -71,7 +72,6 @@ from tt_models.models.qwen4.ops.hyper import (
 from tt_models.models.qwen4.ops.qsa import GROUP, KEY_DIM
 from tt_models.models.qwen4.ple import HostPLE
 from tt_models.models.qwen4.ple_block import PARKED, PleBlock, from_streams, to_streams
-from tt_models.models.qwen4.sampling import Sampling
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -629,13 +629,18 @@ class Qwen4TT:
 
         table = weights.tensor("lm_head.weight")
         # the target head keeps each row's largest logits, for sampled verification
-        self.head = Head(place, loader, table, lists=True)
+        self.head = Head(place, loader, (table.shape[0], table.shape[1]), lambda: table)
         self.draft_head: Head | None = None
         if mtp:
             vocab = draft_vocab or self.vocab
             name = "lm_head_bfp4" + ("" if vocab == self.vocab else f"_{vocab}")
             self.draft_head = Head(
-                place, loader, table[:vocab], ttnn.bfloat4_b, name, lists=True
+                place,
+                loader,
+                (vocab, table.shape[1]),
+                lambda: table[:vocab],
+                ttnn.bfloat4_b,
+                name,
             )
         # host RAM: a mapped table would fault on the first use of a token
         self.embeddings = weights.tensor(PREFIX + "embed_tokens.weight").clone()
