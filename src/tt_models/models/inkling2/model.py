@@ -70,6 +70,7 @@ from tt_models.models.inkling2.tensors import (
 )
 
 PASS_ROWS = 256  # most rows of a prefill pass
+KEPT_LOGITS = 16  # candidates per row and worker of the head
 IN_COLS, OUT_COLS = 7, 3  # width tiles per block of the projections in a step
 FEATURES = (5, 23, 41)  # visits before which the drafter reads the residual stream
 GATES = (
@@ -512,6 +513,7 @@ class Inkling2:
             unembed,
             name="unembed",
             tokens=cfg.unpadded_vocab_size,
+            keep=KEPT_LOGITS,
         )
         self.drafter = Drafter(place, ckpt, load) if drafter else None
         # Whether each visit reads a window only, and then each layer of the drafter.

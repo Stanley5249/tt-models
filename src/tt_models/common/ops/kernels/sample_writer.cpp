@@ -1,6 +1,6 @@
-// Sampling head worker: keeps every user's TOP largest logits of its columns in a heap, sorts them, and sends
+// Sampling head worker: keeps every user's KEEP largest logits of its columns in a heap, sorts them, and sends
 // user b's list to the worker that merges it, worker b % STRIDE. That worker merges the lists of all workers
-// into the user's TOP pairs, largest first.
+// into the user's TOP pairs, largest first. With KEEP < TOP, a pair is missed if its worker has KEEP better ones.
 //
 // The compute kernel adds the elementwise maximum of a block's column tiles (CB_MAX). Once the heaps are
 // full, few of those beat the worst pair kept, and only then the columns behind it are looked at.
@@ -11,11 +11,12 @@
 constexpr uint32_t BATCH = get_compile_time_arg_val(NEXT_CT);
 constexpr uint32_t TOP = get_compile_time_arg_val(NEXT_CT + 1);
 constexpr uint32_t VOCAB = get_compile_time_arg_val(NEXT_CT + 2);  // later ids are padding
-constexpr auto o_args = TensorAccessorArgs<NEXT_CT + 3>();
+constexpr uint32_t KEEP = get_compile_time_arg_val(NEXT_CT + 3);
+constexpr auto o_args = TensorAccessorArgs<NEXT_CT + 4>();
 constexpr uint32_t CB_SLOTS = 2;
 constexpr uint32_t CB_MAX = 3;
 constexpr uint32_t SEM_DONE = 1;
-constexpr uint32_t LIST = TOP * sizeof(Pair);
+constexpr uint32_t LIST = KEEP * sizeof(Pair), MERGED = TOP * sizeof(Pair);
 
 // min-heap order: the worst pair at the root
 FORCE_INLINE bool worse(int32_t k0, uint32_t t0, int32_t k1, uint32_t t1) { return before(k1, t1, k0, t0); }
@@ -54,7 +55,7 @@ void kernel_main() {
     const uint32_t inbox = heaps + BATCH * LIST;
     for (uint32_t b = 0; b < BATCH; ++b) {
         Pair* h = reinterpret_cast<Pair*>(heaps + b * LIST);
-        for (uint32_t s = 0; s < TOP; ++s) {
+        for (uint32_t s = 0; s < KEEP; ++s) {
             h[s].key = LOWEST;
             h[s].token = 0xFFFFFFFFu;
         }
@@ -79,7 +80,7 @@ void kernel_main() {
                         const int32_t k = fkey(tiles[c * F32_TILE / 4 + row + j]);
                         const uint32_t token = first + c * 32 + f * 16 + j;
                         if (token < VOCAB && before(k, token, h[0].key, h[0].token)) {
-                            sift(h, TOP, 0, k, token);
+                            sift(h, KEEP, 0, k, token);
                         }
                     }
                 }
@@ -91,7 +92,7 @@ void kernel_main() {
     // sort every heap, best first, and send it to its merger
     for (uint32_t b = 0; b < BATCH; ++b) {
         Pair* h = reinterpret_cast<Pair*>(heaps + b * LIST);
-        for (uint32_t n = TOP - 1; n > 0; --n) {
+        for (uint32_t n = KEEP - 1; n > 0; --n) {
             const Pair last = h[n];
             h[n] = h[0];
             sift(h, n, 0, last.key, last.token);
@@ -110,10 +111,10 @@ void kernel_main() {
         return;
     }
     // merge the lists of my users
-    const auto s_o = TensorAccessor(o_args, out_addr, BATCH * LIST);
+    const auto s_o = TensorAccessor(o_args, out_addr, BATCH * MERGED);
     volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_DONE));
     noc_semaphore_wait(done, STRIDE);
-    const uint32_t merged = heaps;  // the heaps were sent
+    const uint32_t merged = inbox + (BATCH + STRIDE - 1) / STRIDE * STRIDE * LIST;
     for (uint32_t j = 0; q + j * STRIDE < BATCH; ++j) {
         const uint32_t b = q + j * STRIDE;
         int32_t key[STRIDE];
@@ -124,7 +125,7 @@ void kernel_main() {
             token[w] = l->token;
             at[w] = 0;
         }
-        volatile tt_l1_ptr Pair* out = reinterpret_cast<volatile tt_l1_ptr Pair*>(merged + j * LIST);
+        volatile tt_l1_ptr Pair* out = reinterpret_cast<volatile tt_l1_ptr Pair*>(merged + j * MERGED);
         for (uint32_t s = 0; s < TOP; ++s) {
             uint32_t best = 0;
             for (uint32_t w = 1; w < STRIDE; ++w) {
@@ -134,7 +135,7 @@ void kernel_main() {
             }
             out[s].key = key[best];
             out[s].token = token[best];
-            if (++at[best] < TOP) {
+            if (++at[best] < KEEP) {
                 volatile tt_l1_ptr Pair* l =
                     reinterpret_cast<volatile tt_l1_ptr Pair*>(inbox + (j * STRIDE + best) * LIST) + at[best];
                 key[best] = l->key;
@@ -144,7 +145,7 @@ void kernel_main() {
                 token[best] = 0xFFFFFFFFu;
             }
         }
-        noc_async_write(merged + j * LIST, s_o.get_noc_addr(0) + b * LIST, LIST);
+        noc_async_write(merged + j * MERGED, s_o.get_noc_addr(0) + b * MERGED, MERGED);
     }
     noc_async_write_barrier();
 }

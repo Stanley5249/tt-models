@@ -46,11 +46,15 @@ class SampleHead(VocabProjection):
         dtype: ttnn.DataType,
         memory: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
         vocab: int | None = None,
+        keep: int = MAX_TOP_K,
     ):
-        """vocab: the number of tokens on all chips, without the padding ids at the end."""
+        """vocab: the number of tokens on all chips, without the padding ids at the end. keep: how many candidates
+        a worker keeps per user. Fewer save time, and a token is missed only if its worker has that many better ones:
+        a worker's ids come in runs of 128 from all over the vocabulary."""
         super().__init__(place, hidden, vocab_local, dtype)
         self.vocab = vocab or vocab_local * place.mesh.get_num_devices()
         self.memory = memory
+        self.keep = keep
 
     def __call__(self, x: ttnn.Tensor, weight: ttnn.Tensor):
         """x: `row_tiles` tensor of B users. Returns [1, 1, 1, B * MAX_TOP_K * 2] uint32: every user's
@@ -80,7 +84,7 @@ class SampleHead(VocabProjection):
     ):
         place, rows = self.place, tile_rows(x)
         everywhere = place.everywhere
-        lists = rows * MAX_TOP_K * PAIR * 4  # bytes of all users' lists
+        kept = self.keep * PAIR * 4  # bytes of a worker's list
         mine = -(-rows // place.stride)  # users a worker merges
         cbs = [
             cb(self.CB_MAX, 2, ttnn.float32, everywhere, rows=rows),
@@ -89,7 +93,7 @@ class SampleHead(VocabProjection):
                 1,
                 ttnn.uint32,
                 everywhere,
-                lists + mine * place.stride * lists // rows,
+                (rows + mine * place.stride) * kept + mine * MAX_TOP_K * PAIR * 4,
             ),
         ]
         coords = [v for _, _, c in workers for v in noc_xy(place, c)]
@@ -101,7 +105,7 @@ class SampleHead(VocabProjection):
             name="sample",
             cbs=cbs,
             defines=[("BLOCK_MAX", str(self.CB_MAX))],
-            writer_ct=[rows, MAX_TOP_K, self.vocab] + accessor_args(out),
+            writer_ct=[rows, MAX_TOP_K, self.vocab, self.keep] + accessor_args(out),
             writer_rt=lambda q, count: [
                 q,
                 count,
