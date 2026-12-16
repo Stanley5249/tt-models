@@ -43,6 +43,7 @@ TOTAL = 19526019168
 TOKEN_ID = 42
 LAYER = "model.llm.layers.0."
 EXPERTS = (24, 26, 19, 99, 93, 63, 124, 69)
+EXPERTS_HASH = "2f72979c2839f643d49076786009724ea8458f7bb801bf15c46257f9e5c2bb2f"
 DTYPES = {
     "BF16": torch.bfloat16,
     "F32": torch.float32,
@@ -204,26 +205,29 @@ class Slices:
             keys, "f0e12dba8df4805eb4f07974bc2f296856db387e4857848e260a2b648e795eaa"
         )
 
-    def experts(self) -> Weights:
+    def experts(self, *groups: tuple[Sequence[int], str]) -> Weights:
+        groups = groups or ((EXPERTS, EXPERTS_HASH),)
+        ids = tuple(expert for group, _ in groups for expert in group)
+        if len(ids) != len(set(ids)):
+            raise ValueError("Duplicate expert in the requested ranges")
         prefix = LAYER + "mlp.experts."
         names = [
             prefix + part + tail
             for part in ("w13_weight", "w2_weight")
             for tail in ("", "_scale")
         ]
-        keys = [(name, expert) for name in names for expert in EXPERTS]
-        keys.append(("model.llm.embed.weight", TOKEN_ID))
-        self.source(
-            keys, "2f72979c2839f643d49076786009724ea8458f7bb801bf15c46257f9e5c2bb2f"
-        )
+        for group, digest in groups:
+            keys = [(name, expert) for name in names for expert in group]
+            keys.append(("model.llm.embed.weight", TOKEN_ID))
+            self.source(keys, digest)
         selected = {
-            name: torch.cat([self.tensor(name, expert) for expert in EXPERTS])
+            name: torch.cat([self.tensor(name, expert) for expert in ids])
             for name in names
         }
         for part in ("w13_weight", "w2_weight"):
             amax = prefix + part + "_amax"
             denominator = prefix + part + "_outer_scale_denominator"
-            selected[amax] = self.tensor(amax)[list(EXPERTS)]
+            selected[amax] = self.tensor(amax)[list(ids)]
             selected[denominator] = self.tensor(denominator)
         target = self.directory / "selected"
         target.mkdir(exist_ok=True)
@@ -247,10 +251,10 @@ class RouteProbe(nn.Module):
 
 
 class ReferenceExperts(nn.Module):
-    def __init__(self, checkpoint: Weights) -> None:
+    def __init__(self, checkpoint: Weights, ids: Sequence[int] = EXPERTS) -> None:
         super().__init__()
         self.weights = {
-            expert: checkpoint.expert(0, slot) for slot, expert in enumerate(EXPERTS)
+            expert: checkpoint.expert(0, slot) for slot, expert in enumerate(ids)
         }
 
     @override
@@ -258,11 +262,15 @@ class ReferenceExperts(nn.Module):
         self, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor
     ) -> torch.Tensor:
         result = torch.zeros_like(x, dtype=torch.float32)
-        for expert, weight in zip(ids[0].tolist(), weights[0], strict=True):
-            gate, up, down = self.weights[expert]
-            g, u = x.float() @ gate.float().T, x.float() @ up.float().T
-            act = 4 * torch.tanh(g / 4) * torch.sigmoid(g) * (25 * torch.tanh(u / 25))
-            result += weight * (act @ down.float().T)
+        for row, (route, scores) in enumerate(zip(ids.tolist(), weights, strict=True)):
+            state = x[row : row + 1].float()
+            for expert, weight in zip(route, scores, strict=True):
+                gate, up, down = self.weights[expert]
+                g, u = state @ gate.float().T, state @ up.float().T
+                act = (
+                    4 * torch.tanh(g / 4) * torch.sigmoid(g) * (25 * torch.tanh(u / 25))
+                )
+                result[row : row + 1] += weight * (act @ down.float().T)
         self.last = result.to(x.dtype)
         return self.last
 
@@ -277,7 +285,8 @@ class SimExperts(nn.Module):
     ) -> None:
         super().__init__()
         cfg = deepcopy(config)
-        cfg.n_routed_experts = len(EXPERTS)
+        self.expert_ids = torch.tensor(tuple(ref.weights))
+        cfg.n_routed_experts = len(ref.weights)
         cfg.moe_intermediate_size = 576
         parts = []
         for start in (0, 576):
@@ -304,22 +313,27 @@ class SimExperts(nn.Module):
     ) -> torch.Tensor:
         # Each selected expert owns one row. Read both partial outputs and sum
         # on CPU instead of using the unavailable dual-chip simulator exchange.
-        is_loaded = ids[0, :, None] == torch.tensor(EXPERTS)
+        self.last_ids = ids.tolist()
+        is_loaded = ids.reshape(-1, 1) == self.expert_ids
         if not is_loaded.any(dim=1).all():
             raise ValueError(
                 f"Router selected an expert outside the loaded slice: {ids}"
             )
         local = is_loaded.int().argmax(dim=1)
+        top = ids.shape[-1]
+        repeated = x.repeat_interleave(top, dim=0)
         result = torch.zeros_like(x, dtype=torch.float32)
         for part in self.parts:
-            out = part(x.expand(len(EXPERTS), -1), local[:, None], weights[0, :, None])
-            result += out.float().sum(dim=0, keepdim=True)
+            out = part(repeated, local[:, None], weights.reshape(-1, 1))
+            result += out.float().reshape(x.shape[0], top, -1).sum(dim=1)
         self.last = result.to(x.dtype)
         return self.last
 
 
 @torch.inference_mode()
-def run(slices: Slices, dtype: str, *, tt_attention: bool) -> None:
+def load_fixture(
+    slices: Slices,
+) -> tuple[Inkling2LoopTextConfig, Inkling2LoopSlidingDecoderLayer, torch.Tensor]:
     slices.dense()
     cfg = cast(
         "Inkling2LoopTextConfig",
@@ -341,6 +355,13 @@ def run(slices: Slices, dtype: str, *, tt_attention: bool) -> None:
         {"weight": slices.tensor("model.llm.embed_norm.weight").float()}
     )
     x = norm(slices.tensor("model.llm.embed.weight", TOKEN_ID).float()).unsqueeze(0)
+    return cfg, layer, x
+
+
+@torch.inference_mode()
+def run(slices: Slices, dtype: str, *, tt_attention: bool) -> None:
+    cfg, layer, x = load_fixture(slices)
+    probe = cast("RouteProbe", layer.mlp.experts)
     blocks = x.new_zeros(1, 1, 0, cfg.hidden_size)
 
     def forward(mesh: ttnn.MeshDevice | None = None) -> torch.Tensor:
