@@ -132,10 +132,9 @@ def parts_page(parts: list[Part]) -> torch.Tensor:
     return torch.tensor(rows, dtype=torch.int32).reshape(1, 1, 1, -1)
 
 
-def _split(
-    work: int, cores: list[ttnn.CoreCoord]
-) -> list[tuple[ttnn.CoreCoord, int, int]]:
-    """(core, first unit, units) of an even split."""
+def split(work: int, mesh: ttnn.MeshDevice) -> list[tuple[ttnn.CoreCoord, int, int]]:
+    """(core, first unit, units) of an even split over the grid."""
+    cores = grid_cores(mesh)
     n = min(work, len(cores))
     ends = [work * (i + 1) // n for i in range(n)]
     return [(c, a, b - a) for c, a, b in zip(cores, [0, *ends], ends, strict=False)]
@@ -143,11 +142,10 @@ def _split(
 
 def store(ring: Ring, k: ttnn.Tensor, v: ttnn.Tensor, parts: ttnn.Tensor) -> None:
     """Write the keys and values [1, heads, T, dim] of a pass. parts: a `parts_page` on the device."""
-    cores = grid_cores(k.device())
     heads, rows, dt = k.shape[1], k.shape[2] // TILE, k.shape[3] // TILE
     count = parts.shape[3] // RECORD
-    split = _split(heads * count, cores)
-    where = core_set(c for c, _, _ in split)
+    work = split(heads * count, k.device())
+    where = core_set(c for c, _, _ in work)
     size = TILE_BYTES[KV]
     kernels = []
     tensors = [
@@ -158,7 +156,7 @@ def store(ring: Ring, k: ttnn.Tensor, v: ttnn.Tensor, parts: ttnn.Tensor) -> Non
         ct = [size, dt, ring.tiles, i, 2 + i, count, heads]
         ct += accessor_args(source, cache, parts)
         head = [t.buffer_address() for t in (source, cache, parts)]
-        rt = {c: [*head, rows, first, n] for c, first, n in split}
+        rt = {c: [*head, rows, first, n] for c, first, n in work}
         kernels.append(kernel("store.cpp", where, config, ct, rt))
     cbs = [cb(i, 2 * dt, KV, where) for i in range(2)]
     cbs += [cb(2 + i, 1, ttnn.uint32, where, 4 * RECORD * count) for i in range(2)]
@@ -185,7 +183,6 @@ def attend(
     outside the parts are undefined.
     """
     mesh = q.device()
-    cores = grid_cores(mesh)
     heads, rows, dt = q.shape[1], q.shape[2] // TILE, q.shape[3] // TILE
     kv_heads = ring.k.shape[1]
     shared = heads // kv_heads
@@ -195,8 +192,8 @@ def attend(
     out = ttnn.allocate_tensor_on_device(
         q.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, DRAM
     )
-    split = _split(kv_heads * count, cores)
-    where = core_set(c for c, _, _ in split)
+    work = split(kv_heads * count, mesh)
+    where = core_set(c for c, _, _ in work)
     bf16, f32 = ttnn.bfloat16, ttnn.float32
     cbs = [
         cb(0, shared * dt, bf16, where),
@@ -221,21 +218,21 @@ def attend(
             where,
             ttnn.ReaderConfigDescriptor(),
             [*common, *cache, *accessor_args(q, r, sink, ring.k, table, parts)],
-            {c: [*read, rows, u, n] for c, u, n in split},
+            {c: [*read, rows, u, n] for c, u, n in work},
         ),
         kernel(
             "attend_writer.cpp",
             where,
             ttnn.WriterConfigDescriptor(),
             [*common, *cache, *accessor_args(ring.v, ones, out)],
-            {c: [*write, rows, u, n] for c, u, n in split},
+            {c: [*write, rows, u, n] for c, u, n in work},
         ),
         kernel(
             "attend_compute.cpp",
             where,
             compute_config(ttnn.MathFidelity.HiFi3, full_sync=True, fp32_cbs=[8]),
             [*common, count],
-            {c: [u, n] for c, u, n in split},
+            {c: [u, n] for c, u, n in work},
             [("MM_FIDELITY", "MathFidelity::HiFi3")],
         ),
     ]

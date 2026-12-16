@@ -45,6 +45,7 @@ from tt_models.models.inkling2.ops.attend import (
     step,
     store,
 )
+from tt_models.models.inkling2.ops.convolve import convolve_step
 from tt_models.models.inkling2.ops.read import Message, Read, read
 from tt_models.models.inkling2.ops.rows import from_rows, spread, to_rows
 
@@ -60,6 +61,8 @@ GATES = (
     "v",
     "mlp",
 )  # what a loop message changes, in the order of its queries
+GRID = 64  # cores
+WIDE = 32  # output tiles that are worth all cores
 BLOCK_TILES = 128  # most weight tiles of a matmul block on a core
 BF16, F32, RM = ttnn.bfloat16, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -180,13 +183,29 @@ def linear(
     activation: str | None = None,
 ) -> ttnn.Tensor:
     """x @ w for few or many rows."""
-    config = matmul_config(x, w)
-    # The widest projections would not fit in L1 with the usual block.
-    config.in0_block_w = next(
-        b
-        for b in range(config.in0_block_w, 0, -1)
-        if x.shape[3] // TILE % b == 0 and b * config.per_core_N <= BLOCK_TILES
-    )
+    inner, cols = w.shape[2] // TILE, w.shape[3] // TILE
+    if x.shape[2] == TILE and cols >= WIDE:
+        # The 2D program gives a single row to 8 cores. This one splits the columns over all of them.
+        per = -(-cols // GRID)
+        config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=(8, 8),
+            in0_block_w=math.gcd(inner, 8),
+            out_subblock_h=1,
+            out_subblock_w=next(s for s in (4, 3, 2, 1) if per % s == 0),
+            per_core_M=1,
+            per_core_N=per,
+            fuse_batch=True,
+            fused_activation=None,
+            mcast_in0=True,
+        )
+    else:
+        config = matmul_config(x, w)
+        # The widest projections would not fit in L1 with the usual block.
+        config.in0_block_w = next(
+            b
+            for b in range(config.in0_block_w, 0, -1)
+            if inner % b == 0 and b * config.per_core_N <= BLOCK_TILES
+        )
     return ttnn.linear(
         x,
         w,
@@ -251,6 +270,8 @@ class Convolution:
         self, x: ttnn.Tensor, at: Pass, change: ttnn.Tensor | None = None
     ) -> ttnn.Tensor:
         """Convolve x [1, 1, T, C] and advance the state. change [1, 4, T, C] adds to the taps."""
+        if at.users is not None and change is None:
+            return convolve_step(x, self.state, self.taps, at.parts)
         window = ttnn.concat([self.state, x], 2, memory_config=DRAM)
         kwargs = {"compute_kernel_config": HIFI3, "memory_config": DRAM, "dtype": BF16}
         lags = ttnn.matmul(at.reads, window, **kwargs)
