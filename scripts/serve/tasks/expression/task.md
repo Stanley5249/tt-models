@@ -1,0 +1,1 @@
+Implement `evaluate(text, variables=None)` in `calc.py` as its docstring describes. Do not use `eval`, `exec` or `ast`. Write tests in `test_calc.py` that run with `python -m unittest`, and make sure they pass.

@@ -92,6 +92,7 @@ default = ["dev"]
 [tool.pyrefly]
 preset = "strict"
 project-includes = ["src", "scripts", "tests"]
+project-excludes = ["scripts/serve/tasks"]
 # ttnn registers its ops at import time, so static analysis sees few of its
 # attributes; treat it as untyped rather than report every op.
 replace-imports-with-any = ["ttnn"]
@@ -107,6 +108,10 @@ markers = [
 ]
 testpaths = ["tests"]
 pythonpath = ["scripts"]
+
+[tool.ruff]
+# The tasks are what an agent sees: short scripts with mistakes.
+extend-exclude = ["scripts/serve/tasks"]
 
 [tool.ruff.lint]
 select = ["ALL"]
