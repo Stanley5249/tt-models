@@ -1,7 +1,7 @@
-"""Quality benchmark of a running Qwen4 server: long-context retrieval, math with thinking, coding
+"""Quality benchmark of a running server: long-context retrieval, math with thinking, coding
 and tool calls, scored automatically, in about 10 minutes at the default sizes.
 
-    pixi run python scripts/serve/quality.py --out FILE [--url http://127.0.0.1:8000] \\
+    pixi run python scripts/serve/quality.py --out FILE [--model inkling2] \\
         [--lengths 32768 114688] [--seeds 0 1 2] [--math 24] [--only retrieval math coding tools]
 
 - retrieval: a novel's text of each length with 48 facts ("The vault code of the amber falcon is
@@ -10,7 +10,7 @@ and tool calls, scored automatically, in about 10 minutes at the default sizes.
   in its own turn. Later turns continue the conversation, so the server prefills the text once.
   Greedy, thinking off; a fresh text, fact and position set per seed;
 - math: the first `--math` MATH-500 level-5 problems with an integer answer, with thinking, sampled
-  at the checkpoint's defaults (temperature 1, top-k 20, top-p 0.95) with each seed, scored on the
+  at the defaults of the checkpoint with each seed, scored on the
   last number;
 - coding: ten Python functions from a docstring, each run against its unit tests in a subprocess;
 - tools: a weather and a clock tool, with prompts that need one, both or none of them.
@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -70,7 +71,38 @@ NAMES = [
 FACTS = 48  # of the 100 adjective-animal keys
 CHAINS = 6
 CHAIN = 5  # assignments per chain
-MODEL = "qwen4"
+
+
+@dataclass(frozen=True)
+class Model:
+    """What the requests to a served model need."""
+
+    repo: str
+    revision: str
+    tokenizer: str
+    thinking: tuple[
+        dict[str, object], dict[str, object]
+    ]  # template arguments, off and on
+    sampling: dict[str, float]
+
+
+MODELS = {
+    "qwen4": Model(
+        "Qwen/Qwen4-35B-A3B",
+        "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+        "tokenizer-compat/tokenizer.json",
+        ({"enable_thinking": False}, {"enable_thinking": True}),
+        {"temperature": 1.0, "top_k": 20, "top_p": 0.95},
+    ),
+    "inkling2": Model(
+        "thinkingmachines/Inkling-2-Mini",
+        "5703cc202c340ac1bfcaa761345d5fd4cfc1d21c",
+        "tokenizer.json",
+        ({"reasoning_effort": "none"}, {"reasoning_effort": "medium"}),
+        {"temperature": 1.0},
+    ),
+}
+name = "qwen4"  # the served model, set by `main`
 
 CODING = [
     (
@@ -229,14 +261,14 @@ async def chat(
     if isinstance(messages, str):
         messages = [{"role": "user", "content": messages}]
     body: dict[str, object] = {
-        "model": MODEL,
+        "model": name,
         "messages": messages,
         "max_tokens": max_tokens,
-        "chat_template_kwargs": {"enable_thinking": seed is not None},
+        "chat_template_kwargs": MODELS[name].thinking[seed is not None],
         "temperature": 0,
     }
     if seed is not None:
-        body.update(temperature=1.0, top_k=20, top_p=0.95, seed=seed)
+        body.update(MODELS[name].sampling, seed=seed)
     if tools:
         body.update(tools=[WEATHER, CLOCK], tool_choice="auto")
     t0 = time.perf_counter()
@@ -329,14 +361,11 @@ def tokenizer():
     from huggingface_hub import snapshot_download
     from tokenizers import Tokenizer
 
+    model = MODELS[name]
     root = Path(
-        snapshot_download(
-            "Qwen/Qwen4-35B-A3B",
-            revision="e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
-            local_files_only=True,
-        )
+        snapshot_download(model.repo, revision=model.revision, local_files_only=True)
     )
-    return Tokenizer.from_file(str(root / "tokenizer-compat/tokenizer.json"))
+    return Tokenizer.from_file(str(root / model.tokenizer))
 
 
 def retrieval_case(text: str, tok: Tokenizer, length: int, seed: int):
@@ -431,6 +460,7 @@ async def retrieval(
 
 
 async def main():
+    global name  # noqa: PLW0603
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--out", type=Path)
@@ -440,7 +470,9 @@ async def main():
     ap.add_argument(
         "--only", nargs="*", default=["retrieval", "math", "coding", "tools"]
     )
+    ap.add_argument("--model", choices=MODELS, default=name)
     args = ap.parse_args()
+    name = args.model
     result: Quality = {}
     t_all = time.perf_counter()
     async with httpx.AsyncClient(
