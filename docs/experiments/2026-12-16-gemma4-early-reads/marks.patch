@@ -1,0 +1,119 @@
+diff --git a/src/tt_models/common/ops/kernels/ff_reader.cpp b/src/tt_models/common/ops/kernels/ff_reader.cpp
+index bf9e44d..2e29b91 100644
+--- a/src/tt_models/common/ops/kernels/ff_reader.cpp
++++ b/src/tt_models/common/ops/kernels/ff_reader.cpp
+@@ -74,6 +74,7 @@ void kernel_main() {
+     const uint32_t gu_bytes = GU_T * W_TILE;
+     const uint32_t d_bytes = D_T * W_TILE;
+     uint32_t seen = 0;
++    FLIGHT_POINT(4);  // the routing is known and the reads begin
+ #ifdef PREFETCHED
+     static_assert(!ROUTED);
+     Ring ring = make_ring(8);
+@@ -153,6 +154,7 @@ void kernel_main() {
+         }
+ #endif
+     }
++    FLIGHT_POINT(5);  // the reads have ended
+     cb_reserve_back(CB_CTL, 1);
+     volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_CTL));
+     ctl[0] = 0;
+@@ -162,5 +164,6 @@ void kernel_main() {
+     if (q < DOWN_WORKERS) {
+         read_early_blocks(bank, q, 14);
+     }
++    FLIGHT_POINT(8);  // the early reads have ended
+ #endif
+ }
+diff --git a/src/tt_models/common/ops/kernels/ff_writer.cpp b/src/tt_models/common/ops/kernels/ff_writer.cpp
+index bfe7c6f..7f59233 100644
+--- a/src/tt_models/common/ops/kernels/ff_writer.cpp
++++ b/src/tt_models/common/ops/kernels/ff_writer.cpp
+@@ -59,10 +59,12 @@ void kernel_main() {
+         }
+         noc_semaphore_inc(hub_ack, 1);
+     }
++    FLIGHT_POINT(6);  // the last intermediates have been used
+     noc_semaphore_set(x_ready, 0);
+     noc_semaphore_set(h_ready, 0);
+     if (q < DOWN_WORKERS) {
+         exchange_partials(q, DC, GATE_X, GATE_Y);
++        FLIGHT_POINT(7);  // the other chip's part has arrived
+ #if TAIL > 0
+         tail.run(HUB_X, HUB_Y, CB_OUT);
+ #else
+diff --git a/src/tt_models/common/ops/kernels/prefetch_reader.cpp b/src/tt_models/common/ops/kernels/prefetch_reader.cpp
+index 819e516..6e2c66a 100644
+--- a/src/tt_models/common/ops/kernels/prefetch_reader.cpp
++++ b/src/tt_models/common/ops/kernels/prefetch_reader.cpp
+@@ -17,17 +17,24 @@ void kernel_main() {
+     const uint32_t limit = get_local_cb_interface(CB_SLOTS).fifo_limit;
+     const uint32_t size = get_local_cb_interface(CB_SLOTS).fifo_size;
+     for_each_slot(bank, 2, [&](uint32_t, uint32_t addr, uint32_t tiles) {
+-        while (issued - done == DEPTH || !cb_pages_reservable_at_back(CB_SLOTS, (issued - done + 1) * SLOT)) {
+-            if (issued != done) {
+-                retire();
+-            }
++        while (issued != done &&
++               (issued - done == DEPTH || !cb_pages_reservable_at_back(CB_SLOTS, (issued - done + 1) * SLOT))) {
++            retire();
+         }
+-        while (*busy != 0) {
+-            if (issued != done) {
+-                retire();
+-            }
++        {
++            FLIGHT_SPAN(0);  // the rings are full
++            while (!cb_pages_reservable_at_back(CB_SLOTS, (issued - done + 1) * SLOT));
++        }
++        while (*busy != 0 && issued != done) {
++            retire();
+             invalidate_l1_cache();
+         }
++        {
++            FLIGHT_SPAN(1);  // the workers claim the bank
++            while (*busy != 0) {
++                invalidate_l1_cache();
++            }
++        }
+         uint32_t dst = get_write_ptr(CB_SLOTS) + (issued - done) * SLOT_BYTES;
+         if (dst >= limit) {
+             dst -= size;
+diff --git a/src/tt_models/common/ops/kernels/prefetch_writer.cpp b/src/tt_models/common/ops/kernels/prefetch_writer.cpp
+index 31465b0..124e810 100644
+--- a/src/tt_models/common/ops/kernels/prefetch_writer.cpp
++++ b/src/tt_models/common/ops/kernels/prefetch_writer.cpp
+@@ -30,10 +30,12 @@ void kernel_main() {
+     const uint32_t limit = get_local_cb_interface(CB_SLOTS).fifo_limit;
+     const uint32_t size = get_local_cb_interface(CB_SLOTS).fifo_size;
+     for_each_slot(bank, arg, [&](uint32_t w, uint32_t, uint32_t tiles) {
+-        while (sent[w] - *freed[w] >= RING_SLOTS) {  // the workers see what is in flight before this waits
+-            if (issued != done) {
+-                retire();
+-            }
++        while (sent[w] - *freed[w] >= RING_SLOTS && issued != done) {  // the workers see what is in flight before this waits
++            retire();
++        }
++        {
++            FLIGHT_SPAN(2);  // this worker's ring is full
++            while (sent[w] - *freed[w] >= RING_SLOTS);
+         }
+         if (issued - done == DEPTH) {
+             retire();
+diff --git a/src/tt_models/common/ops/kernels/ring.hpp b/src/tt_models/common/ops/kernels/ring.hpp
+index 0b397e1..538723a 100644
+--- a/src/tt_models/common/ops/kernels/ring.hpp
++++ b/src/tt_models/common/ops/kernels/ring.hpp
+@@ -20,6 +20,12 @@ struct Ring {
+                 cb_push_back(cb, RING_SLOT);
+                 ++pushed;
+             }
++            if (pushed < slots && credited == pushed) {
++                FLIGHT_SPAN(3);  // the compute kernel has no weights
++                while (*arrived < used + pushed + 1) {
++                    invalidate_l1_cache();
++                }
++            }
+             const uint32_t acked = uint16_t(uint16_t(*get_cb_tiles_acked_ptr(cb)) - acked0) / RING_SLOT;
+             if (acked > credited) {
+                 if (used + acked == total) {  // the next step starts from zero
