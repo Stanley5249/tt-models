@@ -112,7 +112,7 @@ def device(args: argparse.Namespace) -> None:
                 "top1": round(float(same.float().mean()), 4),
             }
             print(json.dumps(report), flush=True)
-            data[name]["prefill"] = logits.argmax(-1)
+            data[name] |= {"prefill": logits.argmax(-1), "prefill_kl": kl}
         for at in range(0, len(names), args.lanes):
             steps(args, model, {n: data[n] for n in names[at : at + args.lanes]}, draw)
 
@@ -137,6 +137,7 @@ def steps(
             at = end
         starts[lane] = half
     same = {lane: [0, 0, 0] for lane in lanes}  # rows, as the reference, as prefill
+    kls: dict[int, list[torch.Tensor]] = {lane: [] for lane in lanes}
     times: list[float] = []
     while len(times) < args.steps:
         jobs = {
@@ -149,22 +150,33 @@ def steps(
         t0 = time.perf_counter()
         scores = decoder.step(jobs)
         times.append(time.perf_counter() - t0)
-        for lane, score in scores.items():
+        for group, (lane, score) in enumerate(scores.items()):
             got = score.tokens[:, 0]
             at, count = starts[lane], same[lane]
             rows = slice(at, at + len(got))
             count[0] += len(got)
             count[1] += int((lanes[lane]["logits"][rows].argmax(-1) == got).sum())
             count[2] += int((lanes[lane]["prefill"][rows] == got).sum())
+            logits = decoder.logits(group, len(got))
+            pairs = [
+                row_kl(lanes[lane]["logits"][rows].float(), logits),
+                lanes[lane]["prefill_kl"][rows],
+            ]
+            kls[lane].append(torch.stack(pairs))
             starts[lane] += draw.randint(1, len(got))
-    for name, (rows, as_reference, as_prefill) in zip(
-        batch, same.values(), strict=True
+    for name, (rows, as_reference, as_prefill), pairs in zip(
+        batch, same.values(), kls.values(), strict=True
     ):
+        ours, prefill = torch.cat(pairs, 1)
         report = {
             "text": name,
             "step_rows": rows,
             "top1": round(as_reference / rows, 4),
             "as_prefill": round(as_prefill / rows, 4),
+            "kl_mean": round(float(ours.mean()), 4),
+            "kl_median": round(float(ours.median()), 4),
+            "prefill_kl_mean": round(float(prefill.mean()), 4),
+            "prefill_kl_median": round(float(prefill.median()), 4),
             "step_ms": round(sorted(times)[len(times) // 2] * 1e3, 1),
         }
         print(json.dumps(report), flush=True)
