@@ -40,6 +40,10 @@ from tt_models.models.inkling2.tensors import (
     weighted,
 )
 
+# Drafting stops where the chance that all drafts so far are right falls below this. Every row of a step reads the
+# weights of more experts (about 1.8 ms), and such a draft rarely pays for that.
+LEAST_CHANCE = 0.4
+
 Angles = tuple[ttnn.Tensor, ttnn.Tensor]  # cosines and sines [1, 1, T, D]
 
 
@@ -296,7 +300,7 @@ class Markov:
         sampling: Sampling,
         first: int,
     ) -> tuple[list[int], list[Proposal | None]]:
-        """Pick the tokens after the anchor, from left to right.
+        """Pick the tokens after the anchor, from left to right, until they are unlikely.
 
         fixed [D, 3 R]: the part of the net's input that does not depend on drafts, without the bias. values,
         tokens [D, K]: the head's largest logits for each draft. first: the position of the first draft.
@@ -304,7 +308,7 @@ class Markov:
         state, token = torch.zeros(self.rank), anchor
         drafts: list[int] = []
         proposals: list[Proposal | None] = []
-        fixed = fixed + self.bias
+        fixed, chance = fixed + self.bias, 1.0
         for step in range(len(fixed)):
             x = torch.cat([state, self.tokens[token]]) @ self.past
             gate, new, out = (fixed[step] + x).chunk(3)
@@ -312,11 +316,14 @@ class Markov:
             state = gate * state + (1 - gate) * new.tanh()
             near = tokens[step]
             logits = values[step] + self.by_token[near] @ out.tanh() + self.offset[near]
+            logits = torch.tanh(logits / self.cap) * self.cap
+            chance *= float(logits.softmax(-1).max())
+            if chance < LEAST_CHANCE:
+                break
             if sampling.greedy:
                 token = int(near[logits.argmax()])
                 proposals.append(None)
             else:
-                logits = torch.tanh(logits / self.cap) * self.cap
                 order = logits.argsort(descending=True)
                 token, q = draw(logits[order], near[order], sampling, first + step)
                 proposals.append(q)
