@@ -124,20 +124,36 @@ void kernel_main() {
                     }
                 }
             }
-            for (uint32_t j = 0; j < n; ++j) {
-                const uint32_t position = begin + j, row = part.tile * 32 + part.from + j;
-                const uint32_t in_pass = position - part.start;
-                for (uint32_t lag = 0; lag < TAPS; ++lag) {
+            for (uint32_t lag = 0; lag < TAPS; ++lag) {
+                for (uint32_t j = 0; j < n;) {
+                    const uint32_t row = part.tile * 32 + part.from + j, position = begin + j;
                     const uint32_t target = to + (row / 32 * TAPS + lag) * BF16 + row16(row % 32);
-                    const uint32_t from = find(part, row, position, lag);
-                    if (from == 0) {
-                        fill32(target, 0);
-                        fill32(target + FACE16, 0);
-                    } else {
-                        copy32(from, target);
-                        copy32(from + (lag <= in_pass ? FACE16 : 32), target + FACE16);
+                    if (position - part.start < lag) {
+                        // The input is in the state, or before the sequence.
+                        const uint32_t from = find(part, row, position, lag);
+                        for (uint32_t side = 0; side < 2; ++side) {
+                            if (from == 0) {
+                                fill32(target + side * FACE16, 0);
+                            } else {
+                                copy32(from + side * 32, target + side * FACE16);
+                            }
+                        }
+                        ++j;
+                        continue;
                     }
+                    // The NoC copies rows that lie together in a face. A RISC-V takes ten times as long.
+                    const uint32_t from = row - lag, here = 16 - row % 16, there = 16 - from % 16;
+                    uint32_t run = here < there ? here : there;
+                    run = run < n - j ? run : n - j;
+                    const uint32_t source = raw + from / 32 * BF16 + row16(from % 32);
+                    for (uint32_t side = 0; side < 2; ++side) {
+                        noc_async_read(get_noc_addr(source + side * FACE16), target + side * FACE16, run * 32);
+                    }
+                    j += run;
                 }
+            }
+            for (uint32_t j = n > KEPT ? n - KEPT : 0; j < n; ++j) {
+                const uint32_t position = begin + j, row = part.tile * 32 + part.from + j;
                 if (position + KEPT >= part.end) {
                     const uint32_t from = raw + row / 32 * BF16 + row16(row % 32);
                     for (uint32_t side = 0; side < 2; ++side) {
@@ -146,6 +162,7 @@ void kernel_main() {
                 }
             }
         }
+        noc_async_read_barrier();
         cb_push_back(CB_X, T * TAPS);
 
         if (CHANGE) {
@@ -160,8 +177,7 @@ void kernel_main() {
                         const uint32_t one = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(
                             raw_change + tile * BF16 + row16(row) + (column >> 4) * FACE16)[column & 15];
                         const uint32_t target = change + (tile * TAPS + lag) * BF16 + row16(row);
-                        fill32(target, one << 16 | one);
-                        fill32(target + FACE16, one << 16 | one);
+                        *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(target) = one;  // the first column
                     }
                 }
             }

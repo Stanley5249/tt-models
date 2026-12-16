@@ -1,4 +1,4 @@
-// y = the sum over the lags of x times the taps, plus x times the change of the taps (see convolve.hpp).
+// y = the sum over the lags of x times the taps, plus x times the change of the taps of its row (see convolve.hpp).
 // compile-time args: [T, CHANGE]. runtime args: [width tiles]
 #include <cstdint>
 #include "api/compute/common.h"
@@ -29,9 +29,9 @@ void kernel_main() {
                 mul_tiles_bcast_rows(CB_X, CB_TAPS, t * TAPS + lag, lag, 0);
             }
             if (CHANGE) {
-                mul_init(CB_X, CB_CHANGE);
+                mul_bcast_cols_init(CB_X, CB_CHANGE);
                 for (uint32_t lag = 0; lag < TAPS; ++lag) {
-                    mul_tiles(CB_X, CB_CHANGE, t * TAPS + lag, t * TAPS + lag, 0);
+                    mul_tiles_bcast_cols(CB_X, CB_CHANGE, t * TAPS + lag, t * TAPS + lag, 0);
                 }
             }
             tile_regs_commit();
