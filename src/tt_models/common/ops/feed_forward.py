@@ -243,6 +243,22 @@ class FeedForwardOp:
         )
         return outs if tail else outs[0]
 
+    def _apart_workers(
+        self, chip: int
+    ) -> tuple[Workers, list[int], list[list[ttnn.CoreCoord]], list[int]]:
+        """The workers when the down projections have cores of their own, their numbers as down workers,
+        the down cores of every chip, and the NoC that each worker of this chip reads over."""
+        place = self.place
+        chosen = [place.spread(c, self._streams()) for c in range(len(place.chips))]
+        downs = [[core for core, _ in c[self.stride :]] for c in chosen]
+        workers = [
+            (i % place.banks, min(i // place.banks, place.per_bank), core)
+            for i, (core, _) in enumerate(chosen[chip][: self.stride])
+        ] + [(0, place.per_bank, core) for core in downs[chip]]
+        # Numbers of down workers start at 0, and the others get one that is none.
+        numbers = [self.stride] * self.stride + list(range(self.down_workers))
+        return workers, numbers, downs, [noc for _, noc in chosen[chip]]
+
     def _program(
         self,
         x: ttnn.Tensor,
@@ -263,18 +279,10 @@ class FeedForwardOp:
         place = self.place
         # Every buffer exists on every core at the same address, so multicasts may cover the grid.
         everywhere = place.everywhere
-        q_of = list(range(len(workers)))
         downs = nocs = None
+        q_of = list(range(len(workers)))
         if self.apart:
-            # Numbers of down workers start at 0, and the others get one that is none.
-            chosen = [place.spread(c, self._streams()) for c in range(len(place.chips))]
-            downs = [[core for core, _ in c[self.stride :]] for c in chosen]
-            q_of = [self.stride] * self.stride + list(range(self.down_workers))
-            workers = [
-                (i % place.banks, min(i // place.banks, place.per_bank), core)
-                for i, (core, _) in enumerate(chosen[chip][: self.stride])
-            ] + [(0, place.per_bank, core) for core in downs[chip]]
-            nocs = [noc for _, noc in chosen[chip]]
+            workers, q_of, downs, nocs = self._apart_workers(chip)
         cores = [c for _, _, c in workers]
         work_set, hub_set = core_set(cores), core_set([hub_core])
         hub = place.noc(hub_core)
@@ -283,15 +291,14 @@ class FeedForwardOp:
         batch = self.batch if height < 32 or not self.routed else self.batch // 2
         slots = 1
         gu_cores = d_cores = everywhere
-        if self.apart:
+        depth = 2 if height < 16 else 1  # units of gate/up weights, as L1 permits
+        deep = batch  # experts of down blocks
+        if downs is not None:
             batch, slots = batch // 2, 4
             # They come last, so the other buffers have one address on all cores.
             gu_cores, d_cores = core_set(cores[: self.stride]), core_set(downs[chip])
-        k_max = batch * self.i_t
-        depth = 2 if height < 16 else 1  # units of gate/up weights, as L1 permits
-        deep = batch  # experts of down blocks
-        if self.apart:
             depth = deep = 8 if height < 16 else 6
+        k_max = batch * self.i_t
         cbs = [
             cb(self.CB_X, self.h_t, bf16, everywhere, rows=height),
             cb(self.CB_RW, 4, bf16, everywhere, rows=height),
@@ -328,18 +335,15 @@ class FeedForwardOp:
             ]
             + on_hub(x)
         )
-        defines += [
-            (name, "1") for enabled, name in ((self.tilt, "TILT_UNITS"),) if enabled
+        options: list[tuple[object, str, object]] = [
+            (self.tilt, "TILT_UNITS", 1),
+            (self.down_stride != self.stride, "COMPACT_DOWN", self.down_shift),
+            (self.listed is not None, "ROUTE_LIST", self.listed),
+            (fetch, "PREFETCHED", 1),
+            (claim, "CLAIM_DRAM", 1),
         ]
-        if self.down_stride != self.stride:
-            defines.append(("COMPACT_DOWN", str(self.down_shift)))
+        defines += [(name, str(value)) for enabled, name, value in options if enabled]
         defines += self.activation()
-        if self.listed is not None:
-            defines.append(("ROUTE_LIST", str(self.listed)))
-        if fetch:
-            defines.append(("PREFETCHED", "1"))
-        if claim:
-            defines.append(("CLAIM_DRAM", "1"))
         tail_ct: list[int] = []
         tail_rt: list[int] = []
         if tail is not None:
