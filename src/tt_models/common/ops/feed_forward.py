@@ -81,8 +81,11 @@ def gate_up_units(gate_up: torch.Tensor, tp: int) -> torch.Tensor:
     return torch.stack(chips)
 
 
-def down_blocks(down: torch.Tensor, tp: int, stride: int) -> torch.Tensor:
-    """[tp, 1, E * stride * 32, I_T * 4 * 32] from [E, H, I]; block slots beyond H/128 stay zero."""
+def down_blocks(
+    down: torch.Tensor, tp: int, stride: int, shift: int = 0
+) -> torch.Tensor:
+    """[tp, 1, (shift + E * stride) * 32, I_T * 4 * 32] from [E, H, I]; block slots beyond H/128 and the
+    first `shift` blocks stay zero."""
     E, H, inter = down.shape
     n = inter // tp
     h_t, i_t = H // TILE, n // TILE
@@ -94,6 +97,7 @@ def down_blocks(down: torch.Tensor, tp: int, stride: int) -> torch.Tensor:
         t = t.reshape(E, blocks, i_t * DOWN_COLS, TILE, TILE)
         pad = torch.zeros(E, stride - blocks, *t.shape[2:], dtype=t.dtype)
         t = torch.cat([t, pad], dim=1).reshape(E * stride, i_t * DOWN_COLS, TILE, TILE)
+        t = torch.cat([t.new_zeros(shift, *t.shape[1:]), t])
         chips.append(_tile_rows(t))
     return torch.stack(chips)
 
@@ -118,11 +122,14 @@ class FeedForwardOp:
         listed: int | None = None,
         tilt: bool = False,
         gate_cap: float | None = None,
+        apart: bool = False,
     ):
         """listed: column of the routing rows from which a token's row lists its selected experts:
         their number, then their ids (see `DecodeRouter`). tilt: in a bank where only one worker
         reads down blocks, the other reads two gate/up units of three (see ff_common.hpp).
-        gate_cap: use the softcapped activation of kernels/softcap.hpp."""
+        gate_cap: use the softcapped activation of kernels/softcap.hpp.
+        apart: cores of their own read the down blocks, in `compact_down` layout. Unpacking a weight tile takes
+        64 cycles, so with many live rows per step 24 workers cannot keep up with the DRAM."""
         self.place = place
         self.listed = listed
         self.tilt = tilt
@@ -138,6 +145,10 @@ class FeedForwardOp:
         self.stride = place.stride
         self.down_workers = self.h_t // DOWN_COLS
         self.down_stride = self.down_workers if compact_down else self.stride
+        self.apart = apart
+        # An expert has more gate/up units in some banks. It gets its down blocks from the others first.
+        self.down_shift = self.i_t % place.banks if apart else 0
+        assert not apart or (compact_down and routed and not tilt)
         assert self.h_t % DOWN_COLS == 0
         assert self.down_workers <= self.stride
         self.gu_tiles = 2 * self.h_t
@@ -148,6 +159,23 @@ class FeedForwardOp:
         if self.gate_cap is not None:
             return [("GATE_CAP", hex(f32_bits(self.gate_cap)))]
         return [("USE_SILU", "1")] if self.silu else []
+
+    def _streams(self) -> list[list[tuple[int, float]]]:
+        """With `apart`, the banks that every worker reads and how many tiles of an expert from each."""
+        banks = self.place.banks
+        units = [
+            [(q % banks, self.i_t / self.stride * self.gu_tiles)]
+            for q in range(self.stride)
+        ]
+        # The first bank of an expert's blocks changes with the expert.
+        starts = [
+            (self.down_shift + e * self.down_workers) % banks for e in range(banks)
+        ]
+        firsts = sorted(set(starts))
+        return units + [
+            [((s + q) % banks, self.d_tiles / len(firsts)) for s in firsts]
+            for q in range(self.down_workers)
+        ]
 
     def _list_bytes(self) -> int:
         """The page of the selected experts: their number, then their ids (two bytes above 256)."""
@@ -235,26 +263,41 @@ class FeedForwardOp:
         place = self.place
         # Every buffer exists on every core at the same address, so multicasts may cover the grid.
         everywhere = place.everywhere
+        q_of = list(range(len(workers)))
+        downs = nocs = None
+        if self.apart:
+            # Numbers of down workers start at 0, and the others get one that is none.
+            chosen = [place.spread(c, self._streams()) for c in range(len(place.chips))]
+            downs = [[core for core, _ in c[self.stride :]] for c in chosen]
+            q_of = [self.stride] * self.stride + list(range(self.down_workers))
+            workers = [
+                (i % place.banks, min(i // place.banks, place.per_bank), core)
+                for i, (core, _) in enumerate(chosen[chip][: self.stride])
+            ] + [(0, place.per_bank, core) for core in downs[chip]]
+            nocs = [noc for _, noc in chosen[chip]]
         cores = [c for _, _, c in workers]
         work_set, hub_set = core_set(cores), core_set([hub_core])
         hub = place.noc(hub_core)
         bf16 = ttnn.bfloat16
         # Experts per pass; full tiles of rows take half, which leaves L1 to the prefetcher's rings.
         batch = self.batch if height < 32 or not self.routed else self.batch // 2
+        slots = 1
+        gu_cores = d_cores = everywhere
+        if self.apart:
+            batch, slots = batch // 2, 4
+            # They come last, so the other buffers have one address on all cores.
+            gu_cores, d_cores = core_set(cores[: self.stride]), core_set(downs[chip])
         k_max = batch * self.i_t
         depth = 2 if height < 16 else 1  # units of gate/up weights, as L1 permits
+        deep = batch  # experts of down blocks
+        if self.apart:
+            depth = deep = 8 if height < 16 else 6
         cbs = [
             cb(self.CB_X, self.h_t, bf16, everywhere, rows=height),
-            fetch[0].buffer(self.CB_GU)
-            if fetch
-            else cb(self.CB_GU, depth * self.gu_tiles, self.dtype, everywhere),
             cb(self.CB_RW, 4, bf16, everywhere, rows=height),
             cb(self.CB_CTL, 4, ttnn.uint32, everywhere, 32),
             cb(self.CB_H, 4, bf16, everywhere, rows=height),
-            cb(self.CB_HM, k_max, bf16, everywhere, rows=height),
-            fetch[0].buffer(self.CB_D)
-            if fetch
-            else cb(self.CB_D, batch * self.d_tiles, self.dtype, everywhere),
+            cb(self.CB_HM, slots * k_max, bf16, everywhere, rows=height),
             cb(self.CB_ACC, DOWN_COLS, ttnn.float32, everywhere, rows=height),
             cb(self.CB_ROUTE, height, bf16, everywhere, 2 * max(16, self.experts)),
             cb(self.CB_LIST, 1, ttnn.uint32, everywhere, self._list_bytes()),
@@ -262,27 +305,34 @@ class FeedForwardOp:
         ]
         sems = [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, everywhere, 0)
-            for i in range(4)
+            for i in [*range(4), *range(8, 7 + slots)]
         ]
-        ex = Exchange(place, self.down_workers, DOWN_COLS, height)
+        ex = Exchange(place, self.down_workers, DOWN_COLS, height, downs)
         cbs += ex.buffers()
+        if fetch:
+            cbs += [fetch[0].buffer(i) for i in (self.CB_GU, self.CB_D)]
+        else:
+            cbs += [
+                cb(self.CB_GU, depth * self.gu_tiles, self.dtype, gu_cores),
+                cb(self.CB_D, deep * self.d_tiles, self.dtype, d_cores),
+            ]
         sems += ex.semaphores()
         defines = (
             ex.defines()
             + [
                 ("MM_FIDELITY", f"MathFidelity::{self.fidelity.name}"),
                 ("TILE_H", str(height)),
+                ("SLOTS", str(slots)),
+                ("UNIT_DEPTH", "3"),
+                ("DOWN_DEPTH", "4"),
             ]
             + on_hub(x)
         )
         defines += [
-            (name, "1")
-            for enabled, name in (
-                (self.down_stride != self.stride, "COMPACT_DOWN"),
-                (self.tilt, "TILT_UNITS"),
-            )
-            if enabled
+            (name, "1") for enabled, name in ((self.tilt, "TILT_UNITS"),) if enabled
         ]
+        if self.down_stride != self.stride:
+            defines.append(("COMPACT_DOWN", str(self.down_shift)))
         defines += self.activation()
         if self.listed is not None:
             defines.append(("ROUTE_LIST", str(self.listed)))
@@ -306,7 +356,7 @@ class FeedForwardOp:
             self.i_t,
             self.experts,
             batch,
-            self.stride,
+            len(workers),
             self.down_workers,
             DOWN_COLS,
             place.banks,
@@ -323,7 +373,8 @@ class FeedForwardOp:
         reader_rt: dict[ttnn.CoreCoord, list[int]] = {}
         writer_rt: dict[ttnn.CoreCoord, list[int]] = {}
         compute_rt: dict[ttnn.CoreCoord, list[int]] = {}
-        for q, (bank, w, core) in enumerate(workers):
+        for i, (bank, w, core) in enumerate(workers):
+            q = q_of[i]
             reader_rt[core] = [
                 route.buffer_address(),
                 gate_up.buffer_address(),
@@ -356,6 +407,7 @@ class FeedForwardOp:
             reader_rt,
             writer_rt,
             defines,
+            nocs,
         ) + [
             kernel(
                 "ff_compute.cpp",

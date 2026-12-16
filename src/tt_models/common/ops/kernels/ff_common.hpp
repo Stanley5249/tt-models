@@ -8,7 +8,7 @@ constexpr uint32_t CB_GU = 1;     // gate/up units of this worker
 constexpr uint32_t CB_RW = 2;     // routing weight tiles of a unit's expert
 constexpr uint32_t CB_CTL = 3;    // per batch: (units of this worker, experts), experts 0 ends
 constexpr uint32_t CB_H = 4;      // this worker's intermediates on their way to the hub
-constexpr uint32_t CB_HM = 5;     // [1, K] all intermediates of a batch, multicast by the hub
+constexpr uint32_t CB_HM = 5;     // [SLOTS][1, K] all intermediates of a batch, multicast by the hub
 constexpr uint32_t CB_D = 6;      // [K, DC] down blocks of a batch
 constexpr uint32_t CB_ACC = 7;    // [1, DC] fp32 running output
 constexpr uint32_t CB_ROUTE = 8;  // [TILE_H, E] dense bf16 routing weights
@@ -16,16 +16,23 @@ constexpr uint32_t CB_LIST = 9;   // reader to writer: the number of selected ex
 constexpr uint32_t CB_OUT = 16;
 
 constexpr uint32_t SEM_X = 0;    // workers: x has arrived
-constexpr uint32_t SEM_CNT = 1;  // hub: h units received
+constexpr uint32_t SEM_CNT = 1;  // hub: h units received in slot 0, see `sem_count`
 constexpr uint32_t SEM_H = 2;    // workers: number of h batches multicast
-constexpr uint32_t SEM_ACK = 3;  // hub: workers that finished reading the previous h batch
+constexpr uint32_t SEM_ACK = 3;  // hub: how often a down worker finished a batch
+
+// Batch b uses slot b % SLOTS of CB_HM. With more than one, a batch is computed while the hub still collects or
+// sends those before it.
+#ifndef SLOTS
+#define SLOTS 1
+#endif
+constexpr uint32_t sem_count(uint32_t slot) { return slot == 0 ? SEM_CNT : 7 + slot; }
 
 // x is one tile row of TILE_H tokens.
 constexpr uint32_t H_T = get_compile_time_arg_val(0);
 constexpr uint32_t I_T = get_compile_time_arg_val(1);
 constexpr uint32_t E = get_compile_time_arg_val(2);
 constexpr uint32_t BATCH = get_compile_time_arg_val(3);   // experts per batch
-constexpr uint32_t STRIDE = get_compile_time_arg_val(4);  // workers
+constexpr uint32_t STRIDE = get_compile_time_arg_val(4);  // workers, which are also the down block slots per expert
 constexpr uint32_t DOWN_WORKERS = get_compile_time_arg_val(5);
 constexpr uint32_t DC = get_compile_time_arg_val(6);  // output column tiles per down worker
 constexpr uint32_t BANKS = get_compile_time_arg_val(7);

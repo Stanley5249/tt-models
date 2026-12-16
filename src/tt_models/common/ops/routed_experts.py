@@ -108,6 +108,7 @@ def _jobs_program(
         TILE_BYTES[op.dtype],
         tokens,
         top_k,
+        op.down_shift,
     ]
     addr = [t.buffer_address() for t in (routes, gate_up, down)]
     home = op.place.noc(cores[0])

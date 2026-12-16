@@ -31,25 +31,33 @@ void kernel_main() {
     volatile tt_l1_ptr uint16_t* route = read_routing(s_r);
     ExpertId list[E];
     const uint32_t n = selected_experts(route, list);
-    volatile tt_l1_ptr uint32_t* cnt =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_CNT));
     volatile tt_l1_ptr uint32_t* ack =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_ACK));
     const uint32_t hm = get_write_ptr(CB_HM);
-    uint32_t batches = 0, units = 0;
+    const auto count = [](uint32_t slot) {
+        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_count(slot)));
+    };
+    uint32_t batches = 0;
+    uint32_t units[SLOTS] = {};
     for (uint32_t b = 0; b < n; b += BATCH) {
         const uint32_t k = (n - b < BATCH ? n - b : BATCH) * I_T;
-        units += k;
-        {        noc_semaphore_wait_min(cnt, units);}
-        noc_semaphore_wait_min(ack, batches * STRIDE);  // nobody reads the previous batch any more
-        noc_async_write_multicast(hm, get_noc_multicast_addr(X0, Y0, X1, Y1, hm), k * TB, DESTS);
+        const uint32_t slot = batches % SLOTS;
+        const uint32_t at = hm + slot * BATCH * I_T * TB;
+        units[slot] += k;
+        noc_semaphore_wait_min(count(slot), units[slot]);
+        if (batches >= SLOTS) {  // nobody reads the batch that had this slot any more
+            noc_semaphore_wait_min(ack, (batches - SLOTS + 1) * DOWN_WORKERS);
+        }
+        noc_async_write_multicast(at, get_noc_multicast_addr(X0, Y0, X1, Y1, at), k * TB, DESTS);
         signal_grid(SEM_H, ++batches);
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();
-    noc_semaphore_wait_min(ack, batches * STRIDE);
+    noc_semaphore_wait_min(ack, batches * DOWN_WORKERS);
     serve_norm_rounds(DOWN_WORKERS, X0, Y0, X1, Y1, DESTS);
-    *cnt = 0;
+    for (uint32_t slot = 0; slot < SLOTS; ++slot) {
+        *count(slot) = 0;
+    }
     *ack = 0;
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_X)) = 0;
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_H)) = 0;

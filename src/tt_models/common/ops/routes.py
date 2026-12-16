@@ -185,3 +185,64 @@ def _choose(
         [annealer.core("prefetch", b) for b in range(n)],
         [annealer.noc(b) for b in range(n)],
     )
+
+
+type Sources = tuple[tuple[Coord, float], ...]  # banks, and the load from each
+
+
+@functools.cache
+def spread_streams(
+    streams: tuple[Sources, ...],
+    coords: tuple[tuple[Coord, Coord], ...],
+    pool: tuple[Coord, ...],
+    fixed: int = 0,
+    steps: int = STEPS,
+) -> list[tuple[Coord, int]]:
+    """(logical core, NoC) for each stream, such that no link carries much more than the others.
+
+    coords: (logical core, physical core). pool: the logical cores to choose from. The first `fixed` streams get
+    the first cores, and NoC i // banks % 2. Like `choose_streams`, this anneals with a fixed seed.
+    """
+    rng, at, n = random.Random(0), dict(coords), len(streams)
+    cores = list(pool)
+    nocs = [(i // 12 if i < fixed else i) % 2 for i in range(n)]
+    usual = 2 * sum(load for s in streams for _, load in s) / n
+    total: defaultdict[Link, float] = defaultdict(float)
+    cost = 0.0
+
+    def add(i: int, sign: int) -> None:
+        nonlocal cost
+        for bank, load in streams[i]:
+            route = links(bank, at[cores[i]], nocs[i])
+            for link in route:
+                old = total[link]
+                total[link] = old + sign * load
+                cost += (total[link] / usual) ** 4 - (old / usual) ** 4
+            cost += sign * 0.01 * len(route) * load / usual
+
+    def change(i: int, j: int) -> None:
+        """Swap the cores of two places of the pool, or with i = j the NoC of a stream."""
+        both = [k for k in {i, j} if k < n]
+        for k in both:
+            add(k, -1)
+        if i == j:
+            nocs[i] ^= 1
+        else:
+            cores[i], cores[j] = cores[j], cores[i]
+        for k in both:
+            add(k, 1)
+
+    for i in range(n):
+        add(i, 1)
+    best, found = cost, list(zip(cores, nocs, strict=False))
+    for step in range(steps):
+        temperature = 3 * (1 - step / steps) ** 2 + 1e-3
+        i = rng.randrange(fixed, n)
+        j = i if rng.random() < 0.3 else rng.randrange(fixed, len(cores))
+        before = cost
+        change(i, j)
+        if cost > before and rng.random() >= math.exp((before - cost) / temperature):
+            change(i, j)
+        elif cost < best:
+            best, found = cost, list(zip(cores, nocs, strict=False))
+    return found

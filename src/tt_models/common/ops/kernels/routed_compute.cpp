@@ -53,12 +53,12 @@ void kernel_main() {
             reconfig_data_format_srca(CB_GU, CB_RW);
             copy_init(CB_RW);
             for (uint32_t r = 0; r < rows; ++r) {
-                copy_tile(CB_RW, r, 2 * rows + r);
+                copy_tile(CB_RW, r, 4 + 2 * r);
             }
 #ifdef GATE_CAP
+            softcap_init();
             for (uint32_t r = 0; r < rows; ++r) {
-                softcap_product(2 * r, 2 * r + 1, 3 * rows + r);
-                mul_binary_tile(2 * r, 2 * rows + r, 2 * r);
+                softcap_product<1, 4, 32>(2 * r);
             }
 #else
 #ifdef USE_SILU
@@ -75,7 +75,7 @@ void kernel_main() {
             mul_binary_tile_init();
             for (uint32_t r = 0; r < rows; ++r) {
                 mul_binary_tile(2 * r, 2 * r + 1, 2 * r);
-                mul_binary_tile(2 * r, 2 * rows + r, 2 * r);
+                mul_binary_tile(2 * r, 4 + 2 * r, 2 * r);
             }
 #endif
             tile_regs_commit();

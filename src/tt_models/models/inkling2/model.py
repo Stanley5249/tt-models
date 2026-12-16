@@ -273,7 +273,8 @@ class Layer:
 
         def down() -> torch.Tensor:
             cap = cfg.mlp_gate_softcap * cfg.mlp_up_softcap
-            return down_blocks(ckpt.experts(i, "w2") * cap, load.tp, op.stride)
+            w = ckpt.experts(i, "w2") * cap
+            return down_blocks(w, load.tp, op.down_stride, op.down_shift)
 
         self.gate_up, self.down = (
             put(
@@ -285,7 +286,7 @@ class Layer:
             )
             for name, build, tiles in (
                 ("gate_up", gate_up, op.gu_tiles),
-                ("down", down, op.d_tiles),
+                ("down_apart", down, op.d_tiles),
             )
         )
 
@@ -353,6 +354,8 @@ class Inkling2:
             ttnn.bfloat4_b,
             ttnn.MathFidelity.LoFi,
             gate_cap=cfg.mlp_gate_softcap,
+            compact_down=True,
+            apart=True,
         )
         self.visits = cfg.visits
         self.layers = {

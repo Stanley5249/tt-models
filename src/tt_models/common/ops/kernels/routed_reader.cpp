@@ -3,54 +3,9 @@
 // counter, the larger jobs first, because cores far from the DRAM banks get their weights later.
 #include "api/dataflow/dataflow_api.h"
 #include "routed_common.hpp"
+#include "weight_reads.hpp"
 
 constexpr auto r_args = TensorAccessorArgs<NEXT_CT>();
-
-// Weight reads with up to DEPTH of them in flight, published in order.
-struct WeightReads {
-    static constexpr uint32_t DEPTH = 3;
-    struct Read {
-        uint32_t cb, tiles, trid;
-    };
-    Read queue[DEPTH];
-    uint32_t head = 0, n = 0, next_trid = 1;
-    uint32_t pending[2] = {0, 0};  // tiles in flight to CB_GU and CB_D
-
-    static uint32_t which(uint32_t cb) { return cb == CB_GU ? 0 : 1; }
-
-    void retire() {
-        const Read& r = queue[head];
-        noc_async_read_barrier_with_trid(r.trid);
-        cb_push_back(r.cb, r.tiles);
-        pending[which(r.cb)] -= r.tiles;
-        head = (head + 1) % DEPTH;
-        --n;
-    }
-    void retire_all() {
-        while (n > 0) {
-            retire();
-        }
-        noc_async_read_set_trid(0);
-    }
-    void issue(uint32_t cb, uint32_t tiles, uint32_t bytes, uint64_t src) {
-        // room for this read behind the ones in flight; finished reads make the compute kernel free some
-        while (n == DEPTH || !cb_pages_reservable_at_back(cb, pending[which(cb)] + tiles)) {
-            if (n > 0) {
-                retire();
-            }
-        }
-        uint32_t dst = get_write_ptr(cb) + pending[which(cb)] * W_TILE;
-        if (dst >= get_local_cb_interface(cb).fifo_limit) {
-            dst -= get_local_cb_interface(cb).fifo_size;
-        }
-        noc_async_read_set_trid(next_trid);
-        noc_async_read(src, dst, bytes);
-        queue[(head + n) % DEPTH] = {cb, tiles, next_trid};
-        ++n;
-        pending[which(cb)] += tiles;
-        next_trid = next_trid == DEPTH ? 1 : next_trid + 1;
-    }
-};
 
 void kernel_main() {
     const uint32_t route_addr = get_arg_val<uint32_t>(0);
@@ -113,7 +68,7 @@ void kernel_main() {
     }
     cb_push_back(CB_JOBS, 1);
 
-    WeightReads reads;
+    WeightReads<CB_GU, CB_D, W_TILE> reads;
     while (true) {
         noc_semaphore_inc(counter, 1);  // returns the old value
         noc_async_atomic_barrier();
@@ -150,7 +105,7 @@ void kernel_main() {
                 CB_GU, GU_T, gu_bytes, get_noc_addr_from_bank_id<true>(u % BANKS, gu_addr + (u / BANKS) * gu_bytes));
         }
         for (uint32_t q = 0; q < BLOCKS; ++q) {
-            const uint32_t s = e * STRIDE + (first_block(e) + q) % BLOCKS;
+            const uint32_t s = SHIFT + e * STRIDE + (first_block(e) + q) % BLOCKS;
             reads.issue(
                 CB_D, D_T, d_bytes, get_noc_addr_from_bank_id<true>(s % BANKS, d_addr + (s / BANKS) * d_bytes));
         }

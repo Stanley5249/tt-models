@@ -65,7 +65,9 @@ void kernel_main() {
                 copy_tile(CB_RW, 0, 2);
             }
 #ifdef GATE_CAP
-            softcap_product(0, 1, 3);
+            static_assert(ROUTED);
+            softcap_init();
+            softcap_product<1, 2, TILE_H>(0);
 #else
 #ifdef USE_SILU
             silu_tile_init();
@@ -76,10 +78,10 @@ void kernel_main() {
 #endif
             mul_binary_tile_init();
             mul_binary_tile(0, 1, 0);
-#endif
             if constexpr (ROUTED) {
                 mul_binary_tile(0, 2, 0);
             }
+#endif
             tile_regs_commit();
             if constexpr (ROUTED) {
                 cb_pop_front(CB_RW, 1);
