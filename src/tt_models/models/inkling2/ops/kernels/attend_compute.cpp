@@ -13,21 +13,29 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "attend.hpp"
 #include "rows.hpp"
+#ifdef STEP
+#include "live.hpp"
+#endif
 
 constexpr MathFidelity FIDELITY = MM_FIDELITY;
 
-// exp of the rows in use. Two iterations cover four rows of a face.
-void exp_rows(uint32_t tile) {
-    if constexpr (ROWS <= 16) {
-        exp_tile<false, false, InputClamping::ClampToNegative, (ROWS + 3) / 4 * 2>(tile, VectorMode::R);
-    } else {
-        exp_tile(tile);
+void exp_tiles(uint32_t count) {
+#ifdef STEP
+    softmax_init();
+    for (uint32_t t = 0; t < count; ++t) {
+        exp_live(t);
     }
+#else
+    exp_tile_init();
+    for (uint32_t t = 0; t < count; ++t) {
+        exp_tile(t);
+    }
+#endif
 }
 
 // CB_W = exp(scores) of query head h for the `n` key tiles of a chunk; `column`: their place in the table.
 void score(uint32_t h, uint32_t n, bool near, uint32_t column) {
-    reconfig_data_format(CB_K, CB_Q);
+    reconfig_full_operand(CB_K, CB_Q);
     pack_reconfig_data_format(CB_W);
     matmul_block_init_fid<FIDELITY>(CB_Q, CB_K, 1, n, 1, DT);
     cb_reserve_back(CB_W, CHUNK);
@@ -40,10 +48,7 @@ void score(uint32_t h, uint32_t n, bool near, uint32_t column) {
             matmul_block_fid<FIDELITY>(CB_X, CB_TABLE, h * NEAR_IN + i, i * WINDOW + column, 0, n, 1, NEAR_IN);
         }
     }
-    exp_tile_init();
-    for (uint32_t t = 0; t < n; ++t) {
-        exp_rows(t);
-    }
+    exp_tiles(n);
     tile_regs_commit();
     tile_regs_wait();
     for (uint32_t t = 0; t < n; ++t) {
@@ -56,7 +61,7 @@ void score(uint32_t h, uint32_t n, bool near, uint32_t column) {
 // CB_ACC[h] += CB_W @ [values | ones]
 void accumulate(uint32_t h, uint32_t n, bool first) {
     cb_wait_front(CB_W, CHUNK);
-    reconfig_data_format(CB_V, CB_W);
+    reconfig_full_operand(CB_V, CB_W);
     pack_reconfig_data_format(CB_ACC);
     matmul_block_init_fid<FIDELITY>(CB_W, CB_V, 0, VT, 1, n);
     tile_regs_acquire();
@@ -79,16 +84,29 @@ void finish(uint32_t h) {
     pack_reconfig_data_format(CB_OUT);
     cb_reserve_back(CB_OUT, DT);
     tile_regs_acquire();
-    reconfig_data_format_srca(CB_SINK);
+    reconfig_full_operand_srca(CB_SINK);
     copy_init(CB_SINK);
     copy_tile(CB_SINK, h, VT);
-    reconfig_data_format_srca(CB_ACC);
+    reconfig_full_operand_srca(CB_ACC);
     copy_init(CB_ACC);
     for (uint32_t t = 0; t < VT; ++t) {
         copy_tile(CB_ACC, h * VT + t, t);
     }
+#ifdef STEP
+    softmax_init();
+    weigh_live<DT>(0);
+#ifdef ROW_TILES
+    reconfig_full_operand_srca(CB_GATE);
+    copy_init(CB_GATE);
+    for (uint32_t t = 0; t < DT; ++t) {
+        copy_tile(CB_GATE, h * DT + t, DT + t);
+    }
+    softmax_init();
+    gate_live<DT>(0);
+#endif
+#else
     exp_tile_init();
-    exp_rows(VT);
+    exp_tile(VT);
     add_binary_tile_init();
     add_binary_tile(VT, DT, DT);
     recip_tile_init();
@@ -97,6 +115,7 @@ void finish(uint32_t h) {
     for (uint32_t t = 0; t < DT; ++t) {
         mul_binary_tile(t, DT, t);
     }
+#endif
     tile_regs_commit();
     tile_regs_wait();
     for (uint32_t t = 0; t < DT; ++t) {
@@ -108,7 +127,7 @@ void finish(uint32_t h) {
 
 // Adds the sums of another job to CB_ACC.
 void add_sums() {
-    reconfig_data_format_srca(CB_SUMS);
+    reconfig_full_operand_srca(CB_SUMS);
     pack_reconfig_data_format(CB_ACC);
     copy_init(CB_SUMS);
     cb_wait_front(CB_SUMS, SUMS);
@@ -172,6 +191,9 @@ void kernel_main() {
         return;  // the writer sends them
     }
     cb_wait_front(CB_ACC, SUMS);
+#ifdef ROW_TILES
+    cb_wait_front(CB_GATE, HEADS * DT);
+#endif
     for (uint32_t h = 0; h < HEADS; ++h) {
         finish(h);
     }

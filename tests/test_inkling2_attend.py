@@ -10,7 +10,9 @@ from tt_models.models.inkling2.ops.attend import (
     BLOCK,
     KV,
     Cache,
+    Columns,
     attend,
+    attend_rows,
     distance_table,
     store,
 )
@@ -20,6 +22,7 @@ from tt_models.models.inkling2.ops.parts import (
     prefill_parts,
     step_parts,
 )
+from tt_models.models.inkling2.ops.rows import pack_rows, unpack_rows
 
 pytestmark = pytest.mark.device
 HEADS, SHARED, DIM, D_REL = 2, 3, 128, 16
@@ -73,8 +76,8 @@ def passes_of(tokens: int) -> list[tuple[int, int, int]]:
 
 
 @pytest.mark.parametrize("local", [True, False])
-@pytest.mark.parametrize("lanes", [1, 4])
-def test_attend(mesh: ttnn.MeshDevice, local: bool, lanes: int):
+@pytest.mark.parametrize(("lanes", "short"), [(1, 0), (4, 0), (1, 1), (2, 1)])
+def test_attend(mesh: ttnn.MeshDevice, local: bool, lanes: int, short: int):
     """Passes of a sequence that outgrows the window, in the last lane, with scattered blocks."""
     g = torch.Generator().manual_seed(1)
     tokens, lane = 6 * PASS, lanes - 1
@@ -104,7 +107,6 @@ def test_attend(mesh: ttnn.MeshDevice, local: bool, lanes: int):
         )
 
     table = put(distance_table(bias, local=local)[None, None], KV)
-    ones = put(torch.ones(1, 1, 32, 32), KV)
     blocks = tokens // BLOCK
     empty = torch.full([blocks + 1, HEADS, BLOCK, DIM], 1e4)
     cache = Cache(put(empty, KV), put(empty, KV), 1, local)
@@ -131,13 +133,38 @@ def test_attend(mesh: ttnn.MeshDevice, local: bool, lanes: int):
             pages,
             lanes,
         )
+        if step and short:
+            # the op of the decode step, whose tiles have the live rows only
+            high, n = lanes * 8, HEADS * SHARED
+            at = Columns(n, HEADS, DIM // 32, 0, 0, 0, 4 * n, 0, 0, 0, 0)
+
+            def wide(x: torch.Tensor, high: int = high) -> torch.Tensor:
+                return x[0, :, :high].transpose(0, 1).flatten(1)
+
+            gates = rand(high, n * DIM)
+            parts_of = [
+                torch.cat([wide(rows(x, span, size)) for x in xs], 1)
+                for xs in (
+                    (q, torch.cat([r, pad], -1)),
+                    (sink[..., None].expand(-1, -1, 32),),
+                )
+            ]
+            prepared = put(pack_rows(parts_of[0]), layout=ttnn.ROW_MAJOR_LAYOUT)
+            others = torch.cat([gates, parts_of[1]], 1)
+            projections = put(pack_rows(others), layout=ttnn.ROW_MAJOR_LAYOUT)
+            out = attend_rows(
+                prepared, projections, at, cache, table, page, pages, lanes, step
+            )
+            host = unpack_rows(ttnn.to_torch(ttnn.get_device_tensors(out)[1]).float())
+            host = (host / gates.sigmoid()).view(high, n, DIM).transpose(0, 1)
+            got[:, start:end] = host[:, row : row + end - start]
+            continue
         out = attend(
             put(rows(q, span, size)),
             put(rows(torch.cat([r, pad], -1), span, size)),
             put(rows(sink[..., None], span, size)),
             cache,
             table,
-            ones,
             page,
             pages,
             lanes,

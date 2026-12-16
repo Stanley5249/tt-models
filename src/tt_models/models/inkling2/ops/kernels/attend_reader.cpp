@@ -1,6 +1,8 @@
 // Queries, the diagonal of r, the distance table, sinks and keys (see attend.hpp).
 // compile-time args: attend.hpp's, then [TILE_BYTES of keys and table, KV_HEADS, TABLE_ROWS, WHOLE_PART]
 //   + accessors (q, r, sink, k, table, parts, pages)
+// With ROW_TILES, q holds the queries and then r, sink is the tensor of all projections, and two more compile-time args
+// follow the accessors: the first pages of the sinks and of the gates in it.
 // runtime args: [q, r, sink, k, table, parts, pages, tile rows of the pass, unit, shard, page of lane 0]
 #include "api/dataflow/dataflow_api.h"
 #include "attend.hpp"
@@ -18,8 +20,8 @@ constexpr auto k_args = TensorAccessorArgs<s_args.next_compile_time_args_offset(
 constexpr auto t_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
 constexpr auto part_args = TensorAccessorArgs<t_args.next_compile_time_args_offset()>();
 constexpr auto page_args = TensorAccessorArgs<part_args.next_compile_time_args_offset()>();
-constexpr uint32_t BF16 = 2048;
-constexpr uint32_t FACE = 512;
+constexpr uint32_t BF16 = 64 * TILE_H;                           // bytes of a tile in the buffers
+constexpr uint32_t HALF = TILE_H == 32 ? 512 : BF16 / 2;         // and of a face
 
 using Words = volatile tt_l1_ptr uint32_t*;
 
@@ -32,9 +34,16 @@ FORCE_INLINE void copy32(uint32_t from, uint32_t to) {
 }
 
 void kernel_main() {
-    const auto s_q = TensorAccessor(q_args, get_arg_val<uint32_t>(0), BF16);
-    const auto s_r = TensorAccessor(r_args, get_arg_val<uint32_t>(1), BF16);
-    const auto s_s = TensorAccessor(s_args, get_arg_val<uint32_t>(2), BF16);
+#ifdef ROW_TILES
+    constexpr uint32_t PAGE = ROW_TILES * 64;
+#else
+    constexpr uint32_t PAGE = BF16;
+#endif
+    const auto s_q = TensorAccessor(q_args, get_arg_val<uint32_t>(0), PAGE);
+#ifndef ROW_TILES
+    const auto s_r = TensorAccessor(r_args, get_arg_val<uint32_t>(1), PAGE);
+#endif
+    const auto s_s = TensorAccessor(s_args, get_arg_val<uint32_t>(2), PAGE);
     const auto s_k = TensorAccessor(k_args, get_arg_val<uint32_t>(3), KB);
     const auto s_t = TensorAccessor(t_args, get_arg_val<uint32_t>(4), KB);
     const auto s_parts = TensorAccessor(part_args, get_arg_val<uint32_t>(5));
@@ -79,6 +88,60 @@ void kernel_main() {
     cb_reserve_back(CB_X, HEADS * NEAR_IN);
     cb_reserve_back(CB_SINK, HEADS);
     const uint32_t q = get_write_ptr(CB_Q), x = get_write_ptr(CB_X), s = get_write_ptr(CB_SINK);
+    for (uint32_t done = 0; done < HEADS * NEAR_IN * BF16; done += MEM_ZEROS_SIZE) {
+        const uint32_t left = HEADS * NEAR_IN * BF16 - done;
+        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), x + done, left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
+    }
+#ifdef ROW_TILES
+    constexpr uint32_t SINKS = get_compile_time_arg_val(page_args.next_compile_time_args_offset());
+    constexpr uint32_t GATES = get_compile_time_arg_val(page_args.next_compile_time_args_offset() + 1);
+    const uint32_t heads = rows;  // of the chip
+    // The rows of this part start at row `from` of the tensors' tiles, and at row 0 of the buffers'.
+    const auto half = [&](uint32_t side) { return side * PAGE / 2 + from * 32; };
+    noc_async_read_barrier();  // the zeros
+    for (uint32_t h = 0; h < HEADS; ++h) {
+        const uint32_t head = kv * HEADS + h, diagonal = x + h * NEAR_IN * BF16;
+        for (uint32_t side = 0; side < 2; ++side) {
+            for (uint32_t d = 0; d < DT; ++d) {
+                noc_async_read(s_q.get_noc_addr(head * DT + d, half(side)), q + (h * DT + d) * BF16 + side * HALF, n * 32);
+            }
+            if (shard == 0) {
+                for (uint32_t d = 0; d < DT; ++d) {
+                    noc_async_read(
+                        s_s.get_noc_addr(GATES + head * DT + d, half(side)),
+                        get_write_ptr(CB_GATE) + (h * DT + d) * BF16 + side * HALF,
+                        n * 32);
+                }
+            }
+        }
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t column = to + j - 2 * place;  // in faces
+            noc_async_read(
+                s_q.get_noc_addr(heads * DT + head, half(0) + j * 32),
+                diagonal + column / 2 * BF16 + (column & 1) * HALF + j * 32,
+                32);
+            const uint32_t one = to + (WHOLE_PART ? n - 1 : j);
+            const uint32_t face = diagonal + (RT + one / 32) * BF16 + (one >> 4 & 1) * HALF + j * 32;
+            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face)[one & 15] = 0x3F80;
+        }
+        if (shard == 0) {
+            noc_async_read(s_s.get_noc_addr(SINKS + head, half(0)), s + h * BF16, n * 32);
+        }
+    }
+    noc_async_read_barrier();
+    cb_push_back(CB_TABLE, NEAR_IN * WINDOW);
+    for (uint32_t h = 0; h < HEADS && shard == 0; ++h) {
+        // the sink of a row to all of its columns
+        for (uint32_t j = 0; j < n; ++j) {
+            Words left = words(s + h * BF16 + j * 32), right = left + HALF / 4;
+            const uint32_t value = left[0] & 0xFFFF;
+            for (uint32_t w = 0; w < 8; ++w) {
+                left[w] = right[w] = value << 16 | value;
+            }
+        }
+    }
+    cb_push_back(CB_GATE, HEADS * DT);
+#else
     const uint32_t scratch = get_write_ptr(CB_R), scratch_q = scratch + 2 * HEADS * BF16;
     for (uint32_t h = 0; h < HEADS; ++h) {
         const uint32_t head_row = (kv * HEADS + h) * rows + part.tile;
@@ -87,10 +150,6 @@ void kernel_main() {
         }
         noc_async_read(s_r.get_noc_addr(head_row), scratch + h * BF16, BF16);
         noc_async_read(s_s.get_noc_addr(head_row), scratch + (HEADS + h) * BF16, BF16);
-    }
-    for (uint32_t done = 0; done < HEADS * NEAR_IN * BF16; done += MEM_ZEROS_SIZE) {
-        const uint32_t left = HEADS * NEAR_IN * BF16 - done;
-        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), x + done, left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
     }
     noc_async_read_barrier();
     cb_push_back(CB_TABLE, NEAR_IN * WINDOW);
@@ -103,21 +162,22 @@ void kernel_main() {
             const uint32_t below = row >> 4, line = (row & 15) * 32;
             if (!PREFILL) {
                 for (uint32_t d = 0; d < 2 * DT; ++d) {
-                    const uint32_t at = (h * DT + d / 2) * BF16 + (d & 1) * FACE;
+                    const uint32_t at = (h * DT + d / 2) * BF16 + (d & 1) * HALF;
                     copy32(scratch_q + at + source, q + at + row16(row));
                 }
             }
-            copy32(r + source, diagonal + column / 2 * BF16 + (2 * below + (column & 1)) * FACE + line);
+            copy32(r + source, diagonal + column / 2 * BF16 + (2 * below + (column & 1)) * HALF + line);
             const uint32_t one = to + (WHOLE_PART ? n - 1 : j);
-            const uint32_t face = diagonal + (RT + one / 32) * BF16 + (2 * below + (one >> 4 & 1)) * FACE + line;
+            const uint32_t face = diagonal + (RT + one / 32) * BF16 + (2 * below + (one >> 4 & 1)) * HALF + line;
             reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face)[one & 15] = 0x3F80;
             const uint32_t value = *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sink + source);
-            Words left = words(s + h * BF16 + 2 * below * FACE + line), right = left + FACE / 4;
+            Words left = words(s + h * BF16 + 2 * below * HALF + line), right = left + HALF / 4;
             for (uint32_t w = 0; w < 8; ++w) {
                 left[w] = right[w] = value << 16 | value;
             }
         }
     }
+#endif
     cb_push_back(CB_Q, HEADS * DT);
     cb_push_back(CB_X, HEADS * NEAR_IN);
     cb_push_back(CB_SINK, HEADS);

@@ -6,9 +6,10 @@ import ttnn
 
 from tt_models.common.ops.norm import gamma_tile_row
 from tt_models.models.inkling2.ops.read import Message, Read, read
+from tt_models.models.inkling2.ops.rows import pack_rows, unpack_rows
 
 pytestmark = pytest.mark.device
-HIDDEN, USERS = 2304, 4
+HIDDEN = 2304
 
 
 def rms(x: torch.Tensor) -> torch.Tensor:
@@ -29,28 +30,39 @@ def mixed(sources: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.parametrize(
-    ("blocks", "bank", "streams"), [(1, 0, 1), (4, 0, 3), (2, 2, 3)]
+    ("blocks", "bank", "streams", "rows"),
+    [(0, 0, 1, 8), (1, 0, 1, 4), (4, 0, 3, 16), (2, 2, 3, 8), (2, 2, 3, 2)],
 )
-def test_read(mesh: ttnn.MeshDevice, blocks: int, bank: int, streams: int):
+def test_read(mesh: ttnn.MeshDevice, blocks: int, bank: int, streams: int, rows: int):
     """Streams with and without loop messages."""
     g = torch.Generator().manual_seed(1)
 
     def rand(*shape: int) -> torch.Tensor:
         return torch.randn(*shape, generator=g)
 
-    def put(x: torch.Tensor, memory: ttnn.MemoryConfig) -> ttnn.Tensor:
+    def put(
+        x: torch.Tensor,
+        dtype: ttnn.DataType = ttnn.bfloat16,
+        layout: ttnn.Layout = ttnn.TILE_LAYOUT,
+        memory: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG,
+    ) -> ttnn.Tensor:
         return ttnn.from_torch(
             x.view(1, 1, *x.shape[-2:]),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
+            dtype=dtype,
+            layout=layout,
             device=mesh,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
             memory_config=memory,
         )
 
-    l1, dram = ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG
-    sources = [rms(rand(32, HIDDEN)) for _ in range(blocks)] + [rand(32, HIDDEN) * 5]
-    messages = [rms(rand(32, HIDDEN)) for _ in range(bank)]
+    def short(x: torch.Tensor) -> ttnn.Tensor:
+        layout, memory = ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG
+        return put(pack_rows(x), layout=layout, memory=memory)
+
+    sources = [rms(rand(rows, HIDDEN)) for _ in range(blocks)] + [
+        rand(rows, HIDDEN) * 5
+    ]
+    messages = [rms(rand(rows, HIDDEN)) for _ in range(bank)]
     queries, message_queries = rand(streams, HIDDEN) / 48, rand(streams, HIDDEN) / 48
     weights = [rand(HIDDEN) * 0.2 + 1 for _ in range(streams)]
     downs = [rand(2 * HIDDEN, 64) / 60 for _ in range(streams)]
@@ -63,27 +75,29 @@ def test_read(mesh: ttnn.MeshDevice, blocks: int, bank: int, streams: int):
             change = torch.tanh(torch.cat([rms(x), rms(m)], -1) @ downs[i] @ ups[i])
             x = x + change[:, :HIDDEN] * x + change[:, HIDDEN:] * m
         want.append(rms(x) * weights[i])
-    asked = put(columns(message_queries), dram)
+    asked = put(columns(message_queries))
     outs = read(
-        [put(x, l1) for x in sources],
-        [put(x, l1) for x in messages] or None,
-        put(columns(queries), dram),
+        [short(x) for x in sources],
+        [short(x) for x in messages] or None,
+        put(columns(queries)),
         [
             Read(
                 i,
-                put(gamma_tile_row(weights[i]), dram),
-                Message(asked, i, put(downs[i], dram), put(ups[i], dram))
+                put(gamma_tile_row(weights[i])),
+                Message(
+                    asked,
+                    i,
+                    put(downs[i], ttnn.bfloat8_b),
+                    put(ups[i], ttnn.bfloat8_b),
+                )
                 if bank
                 else None,
             )
             for i in range(streams)
         ],
-        USERS,
     )
     for out, expected in zip(outs, want, strict=True):
         for chip in ttnn.get_device_tensors(out):
-            got = ttnn.to_torch(chip).float()[0, 0, :USERS]
-            error = (got - expected[:USERS]).norm(dim=-1) / expected[:USERS].norm(
-                dim=-1
-            )
-            assert error.max() < 0.01
+            got = unpack_rows(ttnn.to_torch(chip).float())
+            error = (got - expected).norm(dim=-1) / expected.norm(dim=-1)
+            assert error.max() < 0.02

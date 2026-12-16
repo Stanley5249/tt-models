@@ -12,6 +12,8 @@ from tt_models.common.ops.program import (
     compute_config,
     core_set,
     grid_cores,
+    row_tiles,
+    tile_rows,
 )
 from tt_models.models.inkling2.ops import kernel
 from tt_models.models.inkling2.ops.parts import RECORD, TILE
@@ -74,6 +76,27 @@ class Cache:
     local: bool
 
 
+@dataclass(frozen=True)
+class Columns:
+    """Where the width tiles of the projections of a chip start in the tensor that holds all of them.
+
+    Every head has `dt` tiles of q, gate, k and v, and one of r and of the sink. `k_change` and `v_change` are one tile
+    with four columns per head, which add to the factors of its convolution.
+    """
+
+    heads: int
+    kv_heads: int
+    dt: int
+    q: int
+    gate: int
+    r: int
+    sink: int
+    k: int
+    k_change: int
+    v: int
+    v_change: int
+
+
 def split(work: int, mesh: ttnn.MeshDevice) -> list[tuple[ttnn.CoreCoord, int, int]]:
     """(core, first unit, units) of an even split over the grid."""
     cores = grid_cores(mesh)
@@ -120,29 +143,63 @@ def store(
     ttnn.generic_op([k, v, parts, pages, cache.k, cache.v], program)
 
 
+def attend_rows(
+    prepared: ttnn.Tensor,
+    projections: ttnn.Tensor,
+    at: Columns,
+    cache: Cache,
+    table: ttnn.Tensor,
+    parts: ttnn.Tensor,
+    pages: ttnn.Tensor,
+    lanes: int,
+    step_rows: int,
+) -> ttnn.Tensor:
+    """`attend` in a decode step, times the sigmoid of the gates, for `row_tiles` tensors.
+
+    prepared: of `prepare_heads`. projections: its input. Returns the heads side by side.
+    """
+    return attend(
+        prepared,
+        prepared,
+        projections,
+        cache,
+        table,
+        parts,
+        pages,
+        lanes,
+        step_rows,
+        at=at,
+    )
+
+
 def attend(
     q: ttnn.Tensor,
     r: ttnn.Tensor,
     sink: ttnn.Tensor,
     cache: Cache,
     table: ttnn.Tensor,
-    ones: ttnn.Tensor,
     parts: ttnn.Tensor,
     pages: ttnn.Tensor,
     lanes: int,
     step_rows: int | None = None,
     *,
     block: bool = False,
+    at: Columns | None = None,
 ) -> ttnn.Tensor:
     """Attend from the rows of a pass, whose keys and values are in the cache already.
 
     q [1, heads, T, dim] holds the queries times dim^-0.5, r [1, heads, T, 32] their 16 coefficients
-    of the distance bias, and sink [1, heads, T, 32] the sink in its first column. ones: a tile of
-    ones in the format of the cache. parts: a `parts_page`. step_rows: the most rows per lane of a decode
-    step, None for a prefill pass. block: the rows of a lane also read the later ones. Returns [1, heads, T, dim], whose rows outside the parts are undefined.
+    of the distance bias, and sink [1, heads, T, 32] the sink in its first column.  parts: a `parts_page`. step_rows: the most rows per lane of a decode
+    step, None for a prefill pass. block: the rows of a lane also read the later ones. at: see `attend_rows`.
+    Returns [1, heads, T, dim], whose rows outside the parts are undefined.
     """
     mesh = q.device()
-    heads, rows, dt = q.shape[1], q.shape[2] // TILE, q.shape[3] // TILE
+    if at:
+        heads, dt, live = at.heads, at.dt, tile_rows(q)
+        rows = heads  # what the reader gets for the tile rows of a pass
+    else:
+        heads, rows, dt = q.shape[1], q.shape[2] // TILE, q.shape[3] // TILE
+        live = TILE
     kv_heads = cache.k.shape[1]
     shared = heads // kv_heads
     count = parts.shape[3] // RECORD
@@ -154,9 +211,14 @@ def attend(
         part_rows, rt_tiles = step_rows, step_rows // 2 + 1
         mask_tiles = 1 if step_rows == 1 else 2
     near_in, vt = rt_tiles + mask_tiles, dt + 1
-    out = ttnn.allocate_tensor_on_device(
-        q.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, DRAM
-    )
+    # Programs with short tiles need some height for the math.
+    high = max(step_rows or TILE, 4) if at else TILE
+    if at:
+        out = row_tiles(mesh, heads * dt, live)
+    else:
+        out = ttnn.allocate_tensor_on_device(
+            q.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, DRAM
+        )
     units = kv_heads * count
     if units > CORES:
         raise ValueError(f"{units} units for {CORES} cores")
@@ -167,27 +229,32 @@ def attend(
     cores = grid_cores(mesh)[: units * shards]
     where = core_set(cores)
     bf16, f32, u32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32
+
+    def buffer(index: int, tiles: int, fmt: ttnn.DataType) -> ttnn.CBDescriptor:
+        return cb(index, tiles, fmt, where, rows=high)
+
     cbs = [
-        cb(0, shared * dt, bf16, where),
-        cb(1, shared * near_in, bf16, where),
+        buffer(0, shared * dt, bf16),
+        buffer(1, shared * near_in, bf16),
         cb(2, near_in * WINDOW, KV, where),
         cb(3, 2 * dt * CHUNK, KV, where),
         cb(4, 2 * vt * CHUNK, KV, where),
-        cb(5, shared, bf16, where),
-        cb(6, (2 + dt) * shared, bf16, where),
-        cb(7, CHUNK, f32, where),
-        cb(8, shared * vt, f32, where),
+        buffer(5, shared, bf16),
+        buffer(6, (2 + dt) * shared, bf16),
+        buffer(7, CHUNK, f32),
+        buffer(8, shared * vt, f32),
         cb(9, 1, u32, where, 4 * RECORD * count),
         cb(10, 1, u32, where, scratch(pages)),
         cb(11, 1, u32, where, scratch(pages)),
-        cb(12, max(rounds, 1) * shared * vt, f32, where),
-        cb(16, shared * dt, bf16, where),
+        buffer(12, max(rounds, 1) * shared * vt, f32),
+        buffer(13, shared * dt, bf16),
+        buffer(16, shared * dt, bf16),
     ]
     common = [shared, dt, rt_tiles, mask_tiles, WINDOW, CHUNK, int(cache.local)]
     common += [part_rows, shards, count]
     io = [TILE_BYTES[KV], kv_heads]
     read = [t.buffer_address() for t in (q, r, sink, cache.k, table, parts, pages)]
-    write = [t.buffer_address() for t in (cache.v, ones, out, pages)]
+    write = [t.buffer_address() for t in (cache.v, out, pages)]
     jobs = [(c, i // shards, i % shards) for i, c in enumerate(cores)]
     page = cache.group * lanes
     noc = [mesh.worker_core_from_logical_core(c) for c in cores]
@@ -195,6 +262,9 @@ def attend(
         [v for c in noc[u * shards : (u + 1) * shards] for v in (c.x, c.y)]
         for u in range(units)
     ]
+    defines = [("TILE_H", str(high))]
+    defines += [("STEP", "1")] if step_rows else []
+    defines += [("ROW_TILES", str(live))] if at else []
     kernels = [
         kernel(
             "attend_reader.cpp",
@@ -206,15 +276,18 @@ def attend(
                 table_rows,
                 int(block),
                 *accessor_args(q, r, sink, cache.k, table, parts, pages),
+                *([at.sink, at.gate] if at else []),
             ],
             {c: [*read, rows, u, s, page] for c, u, s in jobs},
+            defines,
         ),
         kernel(
             "attend_writer.cpp",
             where,
             ttnn.WriterConfigDescriptor(),
-            [*common, *io, *accessor_args(cache.v, ones, out, pages)],
+            [*common, *io, *accessor_args(cache.v, out, pages)],
             {c: [*write, rows, u, s, page, *peers[u]] for c, u, s in jobs},
+            defines,
         ),
         kernel(
             "attend_compute.cpp",
@@ -222,7 +295,7 @@ def attend(
             compute_config(ttnn.MathFidelity.HiFi3, full_sync=True, fp32_cbs=[8, 12]),
             common,
             {c: [u, s] for c, u, s in jobs},
-            [("MM_FIDELITY", "MathFidelity::HiFi3")],
+            [("MM_FIDELITY", "MathFidelity::HiFi3"), *defines],
         ),
     ]
     semaphores = [
@@ -231,5 +304,5 @@ def attend(
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
     return ttnn.generic_op(
-        [q, r, sink, cache.k, cache.v, table, ones, parts, pages, out], program
+        [q, r, sink, cache.k, cache.v, table, parts, pages, out], program
     )

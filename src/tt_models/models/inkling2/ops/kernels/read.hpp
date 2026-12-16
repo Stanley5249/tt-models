@@ -1,5 +1,7 @@
 // The input of a sublayer in a decode step: layout shared by the kernels.
 //
+// Tiles of the tokens have only the ROWS live rows, so everything that moves or computes them takes less time.
+//
 // A stream turns the residual stream into one normalized input. Its CORES cores each hold W of the width tiles.
 //
 //   round 1   weights of the sources: softmax of their products with a query. The last source is not normalized yet,
@@ -19,8 +21,8 @@ constexpr uint32_t CB_Q = 1;        // [1 or 2][W] queries, in column 0
 constexpr uint32_t CB_WEIGHT = 2;   // [W] the weight of the norm
 constexpr uint32_t CB_DOWN = 3;     // [2][W][INNER] for dest and for message
 constexpr uint32_t CB_UP = 4;       // [INNER][2][W]
-constexpr uint32_t CB_SCALER = 5;   // ones for the row sums
-constexpr uint32_t CB_SQUARE = 6;   // [W]
+constexpr uint32_t CB_ONES = 5;     // ones in column 0: a matmul with it sums up rows
+constexpr uint32_t CB_SQUARE = 6;   // [1] sum of squared tiles
 constexpr uint32_t CB_PART = 7;     // this core's numbers of a round, one tile each, in column 0
 constexpr uint32_t CB_ALL = 8;      // those of all cores, core i in column i
 constexpr uint32_t CB_MIX = 9;      // [SOURCES + BANK] weights of the sources
@@ -41,7 +43,7 @@ constexpr uint32_t W = get_compile_time_arg_val(0);
 constexpr uint32_t CORES = get_compile_time_arg_val(1);
 constexpr uint32_t SOURCES = get_compile_time_arg_val(2);
 constexpr uint32_t BANK = get_compile_time_arg_val(3);
-constexpr uint32_t ROWS = get_compile_time_arg_val(4);  // live rows, at most 16
+constexpr uint32_t ROWS = get_compile_time_arg_val(4);  // live rows: the height of the tiles, at most 16
 
 constexpr uint32_t INNER = 2;
 constexpr uint32_t WIDTH = W * CORES;
@@ -51,5 +53,6 @@ constexpr uint32_t SCALARS = 1 + SOURCES + BANK;  // the most in a round
 constexpr uint32_t scalars_of(uint32_t round) { return round == 0 ? SCALARS : round == 1 ? 2 : 1; }
 constexpr bool has(uint32_t round) { return round != 1 || BANK != 0; }
 
-constexpr uint32_t BF16 = 2048, F32 = 4096;
+constexpr uint32_t BF16 = 2048;                          // a whole tile
+constexpr uint32_t SHORT = ROWS * 64, F32 = ROWS * 128;  // tiles of the live rows
 constexpr uint32_t BLOCK = SCALARS * ROWS * 4;  // bytes of a core's numbers

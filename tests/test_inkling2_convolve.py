@@ -4,20 +4,26 @@ import pytest
 import torch
 import ttnn
 
-from tt_models.models.inkling2.ops.convolve import TAPS, convolve, state_shape
+from tt_models.models.inkling2.ops.convolve import (
+    TAPS,
+    advance,
+    convolve,
+    state_shape,
+)
 from tt_models.models.inkling2.ops.parts import (
     Span,
     parts_page,
     prefill_parts,
     step_parts,
 )
+from tt_models.models.inkling2.ops.rows import pack_rows, unpack_rows
 
 pytestmark = pytest.mark.device
 LANES, SNAPSHOTS, HEADS, DIM = 2, 9, 2, 128
 
 
-@pytest.mark.parametrize("dynamic", [False, True])
-def test_convolve(mesh: ttnn.MeshDevice, dynamic: bool):
+@pytest.mark.parametrize(("dynamic", "short"), [(0, 0), (1, 0), (0, 1)])
+def test_convolve(mesh: ttnn.MeshDevice, dynamic: int, short: int):
     """Two lanes: prefill, steps that take back rows, and a lane that resumes at the other's snapshot."""
     g = torch.Generator().manual_seed(1)
     tokens, channels = 400, HEADS * DIM
@@ -59,6 +65,19 @@ def test_convolve(mesh: ttnn.MeshDevice, dynamic: bool):
             extra[0, 0, at, : HEADS * TAPS] = change[s.lane, pos].flatten(1)
         parts = step_parts(spans) if rows else prefill_parts(spans[0])
         page = put(parts_page(parts), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        if rows and short:
+            # the op of the decode step, whose tiles have the live rows only
+            rest = torch.randn(16, channels, generator=g)
+            a, b = (
+                put(pack_rows(t), layout=ttnn.ROW_MAJOR_LAYOUT)
+                for t in (rest, inputs[0, 0, :16])
+            )
+            out = advance(a, b, state, factors, page, LANES)
+            host = unpack_rows(ttnn.to_torch(ttnn.get_device_tensors(out)[1]).float())
+            for s in spans:
+                at = slice(s.row, s.row + s.count)
+                got[s.lane, s.start : s.start + s.count] = (host - rest)[at]
+            return
         moved = put(extra) if dynamic else None
         out = convolve(put(inputs), state, factors, page, LANES, moved)
         host = ttnn.to_torch(ttnn.get_device_tensors(out)[1]).float()[0, 0]

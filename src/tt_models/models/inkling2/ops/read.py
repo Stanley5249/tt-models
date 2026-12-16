@@ -6,11 +6,14 @@ import ttnn
 
 from tt_models.common.ops.norm import f32_bits
 from tt_models.common.ops.program import (
+    TILE_BYTES,
     accessor_args,
     cb,
     compute_config,
     core_set,
     grid_cores,
+    row_tiles,
+    tile_rows,
 )
 from tt_models.models.inkling2.ops import kernel
 
@@ -44,32 +47,21 @@ def read(
     bank: list[ttnn.Tensor] | None,
     queries: ttnn.Tensor,
     reads: list[Read],
-    rows: int,
 ) -> list[ttnn.Tensor]:
     """Compute the inputs side by side.
 
-    sources: tensors [1, 1, 32, H], normalized except for the last one. bank: normalized, or None
-    without messages. All lie in L1. queries [1, 1, H, 32 Q] holds query q in column 32 q. rows: the live
-    rows, at most 16. Returns tensors [1, 1, 32, H] in L1.
+    sources: `row_tiles` tensors, normalized except for the last one. bank: normalized, or None without
+    messages. queries [1, 1, H, 32 Q] holds query q in column 32 q. Returns `row_tiles` tensors.
     """
     mesh = queries.device()
     width = queries.shape[2] // TILE
     n = width // TILES
     tensors = [*sources, *(bank or [])]
-    assert all(t.memory_config() == ttnn.L1_MEMORY_CONFIG for t in tensors)
+    rows = tile_rows(sources[0])
     sides = 2 if bank else 1
     cores = grid_cores(mesh, n * len(reads))
     where = core_set(cores)
-    outs = [
-        ttnn.allocate_tensor_on_device(
-            sources[0].shape,
-            ttnn.bfloat16,
-            ttnn.TILE_LAYOUT,
-            mesh,
-            ttnn.L1_MEMORY_CONFIG,
-        )
-        for _ in reads
-    ]
+    outs = [row_tiles(mesh, width, rows) for _ in reads]
     reader: dict[ttnn.CoreCoord, list[int]] = {}
     writer: dict[ttnn.CoreCoord, list[int]] = {}
     for i, (one, out) in enumerate(zip(reads, outs, strict=True)):
@@ -100,47 +92,52 @@ def read(
         first.queries.shape[3] // TILE if first else 1,
     ]
     shapes = [first.down, first.up] if first else [queries] * 2
+    gate = first.down.dtype if first else ttnn.bfloat8_b
     accessors = accessor_args(sources[0], queries, reads[0].weight, *shapes)
     bf16, f32 = ttnn.bfloat16, ttnn.float32
     count, scalars = len(tensors), 1 + len(tensors)
     block = scalars * rows * 4
+
+    def buffer(index: int, tiles: int, fmt: ttnn.DataType = f32) -> ttnn.CBDescriptor:
+        return cb(index, tiles, fmt, where, rows=rows)
+
     cbs = [
-        cb(0, count * TILES, bf16, where),
+        buffer(0, count * TILES, bf16),
         cb(1, sides * TILES, bf16, where),
-        cb(2, TILES, bf16, where),
+        buffer(2, TILES, bf16),
         cb(5, 1, bf16, where),
-        cb(6, TILES, f32, where),
-        cb(7, scalars, f32, where),
-        cb(8, scalars, f32, where),
-        cb(9, count, f32, where),
-        cb(10, TILES, f32, where),
-        cb(14, 3, f32, where),
-        cb(16, TILES, bf16, where),
+        buffer(6, 1),
+        buffer(7, scalars),
+        buffer(8, scalars),
+        buffer(9, count),
+        buffer(10, TILES),
+        buffer(14, 3),
+        buffer(16, TILES, bf16),
         cb(20, 1, f32, where, ROUNDS * n * block),
         cb(21, 1, f32, where, block),
     ]
     if bank:
         cbs += [
-            cb(3, 2 * TILES * INNER, bf16, where),
-            cb(4, 2 * TILES * INNER, bf16, where),
-            cb(11, TILES, f32, where),
-            cb(12, 2 * INNER, f32, where),
-            cb(13, n * 2 * INNER, f32, where),
-            cb(15, 2 * INNER, f32, where),
-            cb(17, INNER, f32, where),
-            cb(18, 2 * TILES, f32, where),
-            cb(19, TILES, f32, where),
+            cb(3, 2 * TILES * INNER, gate, where),
+            cb(4, 2 * TILES * INNER, gate, where),
+            buffer(11, TILES),
+            buffer(12, 2 * INNER),
+            buffer(13, n * 2 * INNER),
+            buffer(15, 2 * INNER),
+            buffer(17, INNER),
+            buffer(18, 2 * TILES),
+            buffer(19, TILES),
         ]
     else:
         # the writer asks for its address
-        cbs.append(cb(13, 1, f32, where))
+        cbs.append(buffer(13, 1))
     scale = [f32_bits(1 / (width * TILE)), f32_bits(1e-6)]
     kernels = [
         kernel(
             "read_reader.cpp",
             where,
             ttnn.ReaderConfigDescriptor(),
-            [*common, *strides, *accessors],
+            [*common, *strides, TILE_BYTES[gate], *accessors],
             reader,
         ),
         kernel(

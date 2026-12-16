@@ -15,8 +15,8 @@ from tt_models.models.inkling2.draft_reference import BLOCK, DRAFTS
 from tt_models.models.inkling2.model import Inkling2, Pass
 from tt_models.models.inkling2.ops.attend import STEP_ROWS
 from tt_models.models.inkling2.ops.parts import TILE, Span, parts_page, step_parts
-from tt_models.models.inkling2.ops.rows import to_rows
-from tt_models.models.inkling2.tensors import BF16, RM
+from tt_models.models.inkling2.ops.rows import pack_rows, to_rows
+from tt_models.models.inkling2.tensors import BF16, F32, RM
 
 MAX_STEP = 16  # most rows of a decode step: `read` keeps its numbers in one tile face
 HEAD_ROWS = 16  # most rows of a run of the head
@@ -98,10 +98,9 @@ class Decoder(_Graph):
         self.at = Pass(
             i["parts"],
             i["tau"],
-            TILE,
+            self.rows,
             (i["cos"], i["sin"]) if model.drafter else None,
             step_rows,
-            self.rows,
             i["positions"],
         )
         self.hidden: ttnn.Tensor | None = None
@@ -121,8 +120,8 @@ class Decoder(_Graph):
             positions[first : first + n] = torch.arange(job.start, job.start + n)
         tile, known = ttnn.TILE_LAYOUT, positions.clamp(min=0)
         out = {
-            "x": (self.model.embed(ids), BF16, tile),
-            "tau": (self.model.tau(known), BF16, tile),
+            "x": (pack_rows(self.model.embed(ids[: self.rows])[0, 0]), BF16, RM),
+            "tau": (self.model.tau(known).view(1, 1, 1, -1), F32, RM),
             "positions": (positions.view(1, 1, 1, -1), ttnn.int32, RM),
             "parts": (parts_page(step_parts(spans)), ttnn.uint32, RM),
         }
@@ -135,10 +134,10 @@ class Decoder(_Graph):
     def build(self) -> None:
         """Run the graph and keep its outputs."""
         m = self.model
-        self.hidden, self.net = m.forward(self.inputs["x"], self.at)
+        x = ttnn.to_memory_config(self.inputs["x"], ttnn.L1_MEMORY_CONFIG)
+        self.hidden, self.net = m.forward(x, self.at)
         with scope("head"):
-            rows = to_rows(m.place, self.hidden, self.rows)
-            self.lists = m.head.top(rows, m.head.weight)
+            self.lists = m.head.top(self.hidden, m.head.weight)
 
     def step(self, jobs: dict[int, Job]) -> dict[int, Scores]:
         """Run the jobs of some lanes. Returns the scores of every row."""

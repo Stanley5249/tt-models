@@ -124,12 +124,10 @@ class Layer:
 class Drafter:
     """The device part of the drafter."""
 
-    def __init__(
-        self, place: Placement, ckpt: Checkpoint, load: WeightLoader, ones: ttnn.Tensor
-    ) -> None:
-        """Load the weights. ones: see `attend`."""
+    def __init__(self, place: Placement, ckpt: Checkpoint, load: WeightLoader) -> None:
+        """Load the weights."""
         host = draft_reference.Drafter(ckpt)
-        self.place, self.ones = place, ones
+        self.place = place
         tp = load.tp
         self.heads, self.kv_heads = host.heads // tp, host.kv_heads // tp
         self.dim, self.hidden = host.dim, ckpt.config.hidden_size
@@ -260,7 +258,6 @@ class Drafter:
                 self.no_sink,
                 cache,
                 table,
-                self.ones,
                 parts,
                 pages,
                 lanes,

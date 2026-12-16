@@ -23,28 +23,38 @@ import torch
 import ttnn
 
 from tt_models.common.device import HIFI3, TILE, WeightLoader
+from tt_models.common.ops.dram_linear import DramLinear
 from tt_models.common.ops.feed_forward import FeedForwardOp, down_blocks, gate_up_units
 from tt_models.common.ops.head import Head
 from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.placement import Placement
+from tt_models.common.ops.program import tile_rows
 from tt_models.common.ops.routed_experts import routed_experts
-from tt_models.common.ops.router import route, route_rows
+from tt_models.common.ops.router import PARTS, DecodeRouter, route, router_shards
 from tt_models.common.timeline import scope
 from tt_models.models.inkling2.cache import KvPool
 from tt_models.models.inkling2.checkpoint import Checkpoint
-from tt_models.models.inkling2.config import Visit
+from tt_models.models.inkling2.config import Config, Visit
 from tt_models.models.inkling2.draft import Angles, Drafter
 from tt_models.models.inkling2.ops.attend import (
     KV,
     Cache,
+    Columns,
     attend,
+    attend_rows,
     distance_table,
     store,
 )
-from tt_models.models.inkling2.ops.convolve import TAPS, convolve, state_shape
+from tt_models.models.inkling2.ops.convolve import (
+    TAPS,
+    advance,
+    convolve,
+    state_shape,
+)
+from tt_models.models.inkling2.ops.heads import Limits, prepare_heads
 from tt_models.models.inkling2.ops.parts import Span, parts_page, prefill_parts
 from tt_models.models.inkling2.ops.read import Message, Read, read
-from tt_models.models.inkling2.ops.rows import from_rows, to_rows
+from tt_models.models.inkling2.ops.rows import from_rows
 from tt_models.models.inkling2.tensors import (
     BF16,
     DRAM,
@@ -60,6 +70,7 @@ from tt_models.models.inkling2.tensors import (
 )
 
 PASS_ROWS = 256  # most rows of a prefill pass
+IN_COLS, OUT_COLS = 7, 3  # width tiles per block of the projections in a step
 FEATURES = (5, 23, 41)  # visits before which the drafter reads the residual stream
 GATES = (
     "attn",
@@ -74,17 +85,12 @@ class Pass:
     """The device inputs of a pass, besides its embeddings."""
 
     parts: ttnn.Tensor  # the records of kernels/rows.hpp
-    tau: ttnn.Tensor  # [1, 1, T, 1]: the score scale of the global layers
+    # the score scale of the global layers: [1, 1, T, 1], or a float32 page [1, 1, 1, 32] in a step
+    tau: ttnn.Tensor
     rows: int
     angles: Angles | None  # for the drafter
     step_rows: int | None = None  # rows per lane of a decode step
-    live: int = 0  # rows of a decode step
     positions: ttnn.Tensor | None = None  # int32 [1, 1, 1, 32] of a step, -1 for idle
-
-    @property
-    def memory(self) -> ttnn.MemoryConfig:
-        """Where the residual stream lies."""
-        return DRAM if self.step_rows is None else ttnn.L1_MEMORY_CONFIG
 
 
 @dataclass
@@ -92,7 +98,7 @@ class Stream:
     """The residual stream, see `reference.Stream`. Finished blocks are kept normalized."""
 
     partial: ttnn.Tensor
-    unit: Norm  # without a weight
+    unit: Callable[[ttnn.Tensor], ttnn.Tensor]  # the norm without a weight
     blocks: list[ttnn.Tensor] = field(default_factory=list)
 
     def sources(self) -> list[ttnn.Tensor]:
@@ -115,17 +121,83 @@ def mix(sources: list[ttnn.Tensor], queries: ttnn.Tensor) -> list[ttnn.Tensor]:
     ]
 
 
+@dataclass
+class Ops:
+    """The programs whose weights have a layout of their own."""
+
+    experts: FeedForwardOp  # of a prefill pass
+    step_experts: FeedForwardOp
+    w_in: DramLinear  # all projections of the attention's inputs in a step
+    w_out: DramLinear
+    columns: Columns  # of the output of `w_in`
+    place: Placement
+
+
+def make_ops(place: Placement, cfg: Config, tp: int) -> Ops:
+    """The programs for this model on `tp` chips."""
+
+    def experts(columns: int, listed: int | None) -> FeedForwardOp:
+        return FeedForwardOp(
+            place,
+            cfg.hidden_size,
+            cfg.intermediate_size // tp,
+            columns,
+            ttnn.bfloat4_b,
+            ttnn.MathFidelity.LoFi,
+            gate_cap=cfg.mlp_gate_softcap,
+            compact_down=True,
+            listed=listed,
+            apart=True,
+        )
+
+    heads, kv = cfg.num_attention_heads // tp, cfg.num_key_value_heads // tp
+    dt = cfg.head_dim // TILE
+    # Blocks of IN_COLS columns multiply one input each, so each stream starts with a block.
+    k = padded(2 * heads * (dt + 1))
+    v = k + padded(kv * dt + 1)
+    end = v + padded(kv * dt + 1)
+    wide = heads * dt
+    at = Columns(
+        heads=heads,
+        kv_heads=kv,
+        dt=dt,
+        q=0,
+        gate=wide,
+        r=2 * wide,
+        sink=2 * wide + heads,
+        k=k,
+        k_change=k + kv * dt,
+        v=v,
+        v_change=v + kv * dt,
+    )
+    uses = [int(b >= k) + int(b >= v) for b in range(0, end, IN_COLS)]
+    total = cfg.n_routed_experts
+    return Ops(
+        experts(total, None),
+        experts(padded(total + 1 + cfg.num_experts_per_tok, TILE), total + 1),
+        DramLinear(place, cfg.hidden_size, end * TILE, IN_COLS, KV, uses=uses),
+        DramLinear(place, wide * TILE, cfg.hidden_size, OUT_COLS, KV, exchange=True),
+        at,
+        place,
+    )
+
+
+def padded(size: int, unit: int = IN_COLS) -> int:
+    """The next multiple of the unit."""
+    return -(-size // unit) * unit
+
+
 class Layer:
     """The weights of a layer."""
 
     def __init__(
-        self, i: int, ckpt: Checkpoint, load: WeightLoader, op: FeedForwardOp, tp: int
+        self, i: int, ckpt: Checkpoint, load: WeightLoader, ops: "Ops", tp: int
     ) -> None:
         """Upload the weights, or read them from the cache."""
         self.index = i
         self.cfg = cfg = ckpt.config
         self.local = cfg.is_local(i)
-        self.op = op
+        op = ops.experts
         p = f"layers.{i}."
         hidden, heads = cfg.hidden_size, cfg.num_attention_heads
 
@@ -190,6 +262,52 @@ class Layer:
             lambda: get(p + "attn.wo_ud.weight").T[None, None],
             KV,
             shard_dim=2,
+        )
+        # The same projections for a step, where one program streams all of them.
+        at = ops.columns
+
+        def own(x: torch.Tensor, chip: int) -> torch.Tensor:
+            return x.chunk(tp, -1)[chip]
+
+        def w_in() -> list[torch.Tensor]:
+            every = from_q()[0, 0]
+            streams = []
+            for s in "kv":
+                w = get(f"{p}attn.w{s}_dv.weight").T
+                if self.local:
+                    change = torch.zeros(hidden, TILE * tp)
+                else:
+                    terms = 2 * TAPS + 1
+                    w2 = get(f"{p}attn.{s}_sconv.weight_proj").T * terms**-0.5
+                    change = torch.cat(
+                        [
+                            torch.nn.functional.pad(
+                                own(w2, c), (0, TILE - w2.shape[1] // tp)
+                            )
+                            for c in range(tp)
+                        ],
+                        -1,
+                    )
+                streams.append((w, change))
+            out = []
+            for c in range(tp):
+                full = torch.zeros(hidden, ops.w_in.n)
+                for first, w in [
+                    (at.q, own(every, c)),
+                    (at.k, own(streams[0][0], c)),
+                    (at.k_change, own(streams[0][1], c)),
+                    (at.v, own(streams[1][0], c)),
+                    (at.v_change, own(streams[1][1], c)),
+                ]:
+                    full[:, first * TILE : first * TILE + w.shape[1]] = w
+                out.append(full)
+            return out
+
+        self.w_in = ops.w_in.upload(load, f"L{i}.w_in_step", w_in)
+        self.w_out = ops.w_out.upload(
+            load,
+            f"L{i}.w_out_step",
+            lambda: list(get(p + "attn.wo_ud.weight").T.chunk(tp, 0)),
         )
         self.table = put(
             "distance_table_steps",
@@ -262,6 +380,12 @@ class Layer:
         self.router = put("router", lambda: get(p + "mlp.gate.weight").T[None, None])
         self.router_bias = put(
             "router_bias", lambda: get(p + "mlp.gate.bias").view(1, 1, 1, -1), F32
+        )
+
+        self.router_shards = put(
+            "router_shards",
+            lambda: router_shards(get(p + "mlp.gate.weight").T, 1),
+            memory_config=ops.place.shard_memory_config(hidden // TILE // PARTS),
         )
 
         def gate_up() -> torch.Tensor:
@@ -346,29 +470,22 @@ class Inkling2:
         self.place = place = Placement(mesh)
         tp = mesh.get_num_devices()
         load = WeightLoader(mesh, cache_root / f"{ckpt.cache_name}-tp{tp}-bfp4")
-        self.op = FeedForwardOp(
-            place,
-            cfg.hidden_size,
-            cfg.intermediate_size // tp,
-            cfg.n_routed_experts,
-            ttnn.bfloat4_b,
-            ttnn.MathFidelity.LoFi,
-            gate_cap=cfg.mlp_gate_softcap,
-            compact_down=True,
-            apart=True,
-        )
+        self.ops = make_ops(place, cfg, tp)
         self.visits = cfg.visits
         self.layers = {
-            i: Layer(i, ckpt, load, self.op, tp)
+            i: Layer(i, ckpt, load, self.ops, tp)
             for i in sorted({v.layer for v in self.visits})
         }
         self.states = [
             VisitState(self.layers[v.layer], mesh, lanes, snapshots)
             for v in self.visits
         ]
-        self.ones = self.put(torch.ones(1, 1, TILE, TILE), KV)
         self.route_scale = self.put(
             torch.full((1, 1, 1, cfg.n_routed_experts), cfg.route_scale), layout=RM
+        )
+        self.step_scale = self.put(
+            torch.full((1, 1, 1, self.ops.step_experts.experts), cfg.route_scale),
+            layout=RM,
         )
         self.output_query = load.put(
             "output_query",
@@ -396,7 +513,7 @@ class Inkling2:
             name="unembed",
             tokens=cfg.unpadded_vocab_size,
         )
-        self.drafter = Drafter(place, ckpt, load, self.ones) if drafter else None
+        self.drafter = Drafter(place, ckpt, load) if drafter else None
         # Whether each visit reads a window only, and then each layer of the drafter.
         self.locals = [cfg.is_local(v.layer) for v in self.visits]
         if self.drafter:
@@ -434,15 +551,17 @@ class Inkling2:
         self.reserve(blocks).assign(self.max_tokens, window)
 
     def logits(self, hidden: ttnn.Tensor, row: int, count: int = 1) -> torch.Tensor:
-        """Soft-capped logits [count, V] of the real vocabulary for rows of a pass that share a tile."""
-        tile = row // TILE * TILE
-        rows = ttnn.slice(
-            hidden,
-            [0, 0, tile, 0],
-            [1, 1, tile + TILE, hidden.shape[3]],
-            memory_config=DRAM,
-        )
-        out = self.head.program.allocate_logits(TILE)
+        """Soft-capped logits [count, V] of the real vocabulary for rows of a pass that share a tile, or of a step."""
+        tile, rows, high = 0, hidden, tile_rows(hidden)
+        if hidden.layout == ttnn.TILE_LAYOUT:
+            tile = row // TILE * TILE
+            rows = ttnn.slice(
+                hidden,
+                [0, 0, tile, 0],
+                [1, 1, tile + TILE, hidden.shape[3]],
+                memory_config=DRAM,
+            )
+        out = self.head.program.allocate_logits(high)
         self.head.program(rows, self.head.weight, out)
         host = ttnn.to_torch(
             out, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=-1)
@@ -467,11 +586,9 @@ class Inkling2:
         return (x * self.embed_norm)[None, None]
 
     def tau(self, positions: torch.Tensor) -> torch.Tensor:
-        """[1, 1, T, 1]: the score scale of the global layers, which grows with the context."""
+        """[T]: the score scale of the global layers, which grows with the context."""
         past = (positions + 1) / self.cfg.log_scaling_n_floor
-        return (1 + self.cfg.log_scaling_alpha * past.clamp(min=1).log()).view(
-            1, 1, -1, 1
-        )
+        return 1 + self.cfg.log_scaling_alpha * past.clamp(min=1).log()
 
     def prefill(
         self,
@@ -497,7 +614,7 @@ class Inkling2:
         padded[start - base : end - base] = ids
         at = Pass(
             self.put(parts_page(prefill_parts(span)), ttnn.uint32, RM),
-            self.put(self.tau(torch.arange(base, base + rows))),
+            self.put(self.tau(torch.arange(base, base + rows)).view(1, 1, -1, 1)),
             rows,
             self.angles(torch.arange(base, base + rows)),
         )
@@ -513,9 +630,18 @@ class Inkling2:
     def forward(
         self, x: ttnn.Tensor, at: Pass
     ) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
-        """Run every visit. Returns the normalized output, and what `Drafter.context` gives."""
-        cfg = self.cfg
-        stream = Stream(x, self.unit)
+        """Run every visit. Returns the normalized output, and what `Drafter.context` gives.
+
+        x and the output [1, 1, T, H] are tiles, or `row_tiles` in a step.
+        """
+        cfg, step = self.cfg, at.step_rows is not None
+
+        def step_unit(x: ttnn.Tensor) -> ttnn.Tensor:
+            return self._read_one([x], self.output_query, self.unit)
+
+        unit = step_unit if step else self.unit
+        visit_ = self._step_visit if step else self._visit
+        stream = Stream(x, unit)
         prelude, bank = stream, None
         features: list[ttnn.Tensor] = []
         assert self.pool is not None, "reserve the KV cache first"
@@ -524,23 +650,30 @@ class Inkling2:
         ):
             if visit.layer == cfg.core_start:
                 if visit.loop == 0:
-                    prelude = Stream(stream.partial, self.unit, list(stream.blocks))
+                    prelude = Stream(stream.partial, unit, list(stream.blocks))
                 else:
                     bank = stream.sources()[len(prelude.blocks) + 1 :]
-                    stream = Stream(prelude.partial, self.unit, list(prelude.blocks))
+                    stream = Stream(prelude.partial, unit, list(prelude.blocks))
             if visit.layer == cfg.core_end:
                 bank = None
             if self.drafter and visit.number in FEATURES:
                 features.append(stream.partial)
             with scope(f"visit {visit.number}"):
-                self._visit(visit, state, cache, stream, bank, at)
+                visit_(visit, state, cache, stream, bank, at)
         with scope("output"):
-            out = self.norm(mix(stream.sources(), self.output_query)[0])
+            if step:
+                sources = [*stream.blocks, stream.partial]
+                out = self._read_one(sources, self.output_query, self.norm)
+            else:
+                out = self.norm(mix(stream.sources(), self.output_query)[0])
         if self.drafter is None or at.angles is None:
             return out, None
         with scope("draft context"):
+            features.append(out)
+            if step:
+                features = [from_rows(self.place, x) for x in features]
             before = self.drafter.context(
-                [*features, out],
+                features,
                 self.pool.visits[len(self.visits) :],
                 at.angles,
                 at.parts,
@@ -560,13 +693,11 @@ class Inkling2:
     ) -> None:
         cfg, layer = self.cfg, self.layers[visit.layer]
         messages = None
-        if bank is not None and at.step_rows is None:
+        if bank is not None:
             messages = mix(bank, layer.messages)
         with scope("read"):
             if layer.attn_queries is None:
                 inputs = [layer.attn_norms[0](stream.partial)] * 3
-            elif at.step_rows is not None:
-                inputs = self._read(layer, stream, bank, at.live)
             else:
                 reads = mix(stream.sources(), layer.attn_queries)
                 reads = reads * (3 // len(reads))
@@ -585,19 +716,111 @@ class Inkling2:
             stream.blocks.append(self.unit(stream.partial))
             stream.partial = attended
         else:
-            stream.partial = ttnn.add(stream.partial, attended, memory_config=at.memory)
+            stream.partial = ttnn.add(stream.partial, attended, memory_config=DRAM)
         with scope("read"):
-            if at.step_rows is not None:
-                x = self._read(layer, stream, bank, at.live, mlp=True)[0]
-            else:
-                x = mix(stream.sources(), layer.mlp_query)[0]
-                if messages is not None:
-                    x = self._blend(layer, "mlp", x, messages[3])
-                x = layer.mlp_norm(x)
+            x = mix(stream.sources(), layer.mlp_query)[0]
+            if messages is not None:
+                x = self._blend(layer, "mlp", x, messages[3])
+            x = layer.mlp_norm(x)
         with scope("experts"):
-            out = self.experts(layer, x, at)
+            out = self.experts(layer, x)
             out = self.convolve(out, state.mlp, layer.mlp_taps, at)
-        stream.partial = ttnn.add(stream.partial, out, memory_config=at.memory)
+        stream.partial = ttnn.add(stream.partial, out, memory_config=DRAM)
+
+    def _step_visit(
+        self,
+        visit: Visit,
+        state: VisitState,
+        cache: Cache,
+        stream: Stream,
+        bank: list[ttnn.Tensor] | None,
+        at: Pass,
+    ) -> None:
+        """`_visit` for the `row_tiles` of a step."""
+        cfg, layer, ops = self.cfg, self.layers[visit.layer], self.ops
+        assert self.pool is not None
+        assert at.step_rows is not None
+        pages, lanes = self.pool.tables, self.lanes
+        with scope("read"):
+            if layer.attn_queries is None:
+                norm = layer.attn_norms[0]
+                inputs = [self._read_one([stream.partial], self.output_query, norm)]
+            else:
+                inputs = self._read(layer, stream, bank)
+        with scope("attention"):
+            flat = ops.w_in(inputs, layer.w_in)
+            prepared = prepare_heads(
+                flat,
+                ops.columns,
+                Limits(cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold),
+                cache,
+                state.kv,
+                layer.kv_taps,
+                at.parts,
+                pages,
+                lanes,
+                None if layer.local else at.tau,
+                change=not layer.local,
+            )
+            out = attend_rows(
+                prepared,
+                flat,
+                ops.columns,
+                cache,
+                layer.table,
+                at.parts,
+                pages,
+                lanes,
+                at.step_rows,
+            )
+            out = ops.w_out(out, layer.w_out)
+            starts = visit.layer % cfg.n_layers_per_attn_res_block == 0
+            if starts:
+                stream.blocks.append(stream.unit(stream.partial))
+            stream.partial = advance(
+                None if starts else stream.partial,
+                out,
+                state.attn,
+                layer.attn_taps,
+                at.parts,
+                lanes,
+            )
+        with scope("read"):
+            x = self._read(layer, stream, bank, mlp=True)[0]
+        with scope("experts"):
+            routing = self._route_step(layer, x, at)
+            out = ops.step_experts(x, routing, layer.gate_up, layer.down)
+            stream.partial = advance(
+                stream.partial, out, state.mlp, layer.mlp_taps, at.parts, lanes
+            )
+
+    def _route_step(self, layer: Layer, x: ttnn.Tensor, at: Pass) -> ttnn.Tensor:
+        """The weights of the experts and their list for every row of a step."""
+        cfg, place = self.cfg, self.place
+        assert at.positions is not None
+        router = DecodeRouter(
+            x,
+            layer.router_shards,
+            self.step_scale,
+            at.positions,
+            cfg.num_experts_per_tok,
+            ranked=cfg.n_routed_experts,
+            listed=self.ops.step_experts.listed,
+            bias=layer.router_bias,
+            cores=[place.cores(cfg.n_routed_experts // TILE + tile_rows(x))]
+            * len(place.chips),
+        )
+        place.run(
+            [*router.io(), router.out], lambda chip, *_: router.program(place, chip)
+        )
+        return router.out
+
+    @staticmethod
+    def _read_one(
+        sources: list[ttnn.Tensor], query: ttnn.Tensor, norm: Norm
+    ) -> ttnn.Tensor:
+        """Mix the sources of a step, of which the last is not normalized yet, and norm the sum."""
+        return read(sources, None, query, [Read(0, norm.tiles)])[0]
 
     def convolve(
         self,
@@ -608,18 +831,17 @@ class Inkling2:
         change: ttnn.Tensor | None = None,
     ) -> ttnn.Tensor:
         """`convolve` with the lanes of the model."""
-        return convolve(x, state, taps, at.parts, self.lanes, change, at.memory)
+        return convolve(x, state, taps, at.parts, self.lanes, change)
 
     def _read(
         self,
         layer: Layer,
         stream: Stream,
         bank: list[ttnn.Tensor] | None,
-        rows: int,
         *,
         mlp: bool = False,
     ) -> list[ttnn.Tensor]:
-        """The inputs q, k and v of the attention, or the one of the experts, in a decode step."""
+        """The inputs of the attention (one, or q, k and v), or the one of the experts, in a step."""
         queries = layer.mlp_query if mlp else layer.attn_queries
         assert queries is not None, "the first layer reads no earlier output"
         norms = [layer.mlp_norm] if mlp else layer.attn_norms
@@ -640,8 +862,7 @@ class Inkling2:
             )
             for i, (norm, gate) in enumerate(zip(norms, gates, strict=True))
         ][:own]
-        out = read([*stream.blocks, stream.partial], bank, queries, reads, rows)
-        return out * (len(gates) // own)
+        return read([*stream.blocks, stream.partial], bank, queries, reads)
 
     def _blend(
         self, layer: Layer, name: str, dest: ttnn.Tensor, message: ttnn.Tensor
@@ -711,30 +932,22 @@ class Inkling2:
             sink,
             cache,
             layer.table,
-            self.ones,
             at.parts,
             pages,
             lanes,
-            at.step_rows,
         )
         out = ttnn.experimental.nlp_concat_heads(out, memory_config=DRAM)
         out = linear(ttnn.multiply(out, ttnn.sigmoid(gate)), layer.w_o)
         return pair_reduce(self.place, out)
 
-    def experts(self, layer: Layer, x: ttnn.Tensor, at: Pass) -> ttnn.Tensor:
+    def experts(self, layer: Layer, x: ttnn.Tensor) -> ttnn.Tensor:
         """Sum each row's experts."""
         cfg = self.cfg
         logits = linear(x, layer.router, F32)
         keys = ttnn.add(ttnn.sigmoid(logits), layer.router_bias)
         both = ttnn.concat([keys, ttnn.log_sigmoid(logits)], -1, memory_config=DRAM)
         experts, top_k = cfg.n_routed_experts, cfg.num_experts_per_tok
-        kwargs = {"ranked": experts, "values_at": experts}
-        if at.positions is None:
-            routes = route(both, self.route_scale, top_k, **kwargs)
-            out = routed_experts(self.op, x, routes, layer.gate_up, layer.down, top_k)
-            return pair_reduce(self.place, out)
-        live = at.live
-        dense = route_rows(both, self.route_scale, at.positions, live, top_k, **kwargs)
-        rows = to_rows(self.place, x, live)
-        out = self.op(rows, dense, layer.gate_up, layer.down)
-        return from_rows(self.place, out)
+        routes = route(both, self.route_scale, top_k, ranked=experts, values_at=experts)
+        op = self.ops.experts
+        out = routed_experts(op, x, routes, layer.gate_up, layer.down, top_k)
+        return pair_reduce(self.place, out)

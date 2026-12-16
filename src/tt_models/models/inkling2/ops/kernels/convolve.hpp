@@ -14,5 +14,6 @@ constexpr uint32_t CB_TAPS = 1;    // [TAPS]
 constexpr uint32_t CB_PARTS = 2;   // the records of rows.hpp
 constexpr uint32_t CB_CHANGE = 3;  // [T][TAPS] the change of the taps
 constexpr uint32_t CB_RAW = 4;     // scratch: the column [T] of x, the change [T], and the rows of the state
+constexpr uint32_t CB_RESIDUAL = 5;  // a decode step: what the result adds to
 constexpr uint32_t CB_OUT = 16;    // [T]
 constexpr uint32_t TAPS = 4, LAGS = TAPS - 1;

@@ -14,11 +14,18 @@
 //   step      A part has at most ROWS queries, which move to the first rows. Only the tiles of r and of the table that
 //             they use take part, and the SFPU skips the other rows.
 //
+// With ROW_TILES (a decode step of the target), the tensors have tiles of the step's live rows, and the buffers have
+// tiles of TILE_H rows. The result is also multiplied by the sigmoid of a gate.
+//
 // The score exponents are bounded, because the model clips q, k and r. So exp(score) fits fp32, the softmax needs no
 // maximum, and the sums over the keys simply add up: over the chunks of a job, and then over the jobs. Job s of a
 // unit receives the sums of job s + 2^round, if s is a multiple of 2^(round + 1). Job 0 ends with all of them.
 #pragma once
 #include <cstdint>
+
+#ifndef TILE_H
+#define TILE_H 32
+#endif
 
 constexpr uint32_t CB_Q = 0;      // [HEADS][DT] queries, already scaled
 constexpr uint32_t CB_X = 1;      // [HEADS][NEAR_IN] r on the diagonal, and the identity
@@ -33,6 +40,7 @@ constexpr uint32_t CB_PARTS = 9;  // the records of rows.hpp
 constexpr uint32_t CB_PAGES = 10;    // page table entries of the reader
 constexpr uint32_t CB_PAGES_W = 11;  // and of the writer
 constexpr uint32_t CB_SUMS = 12;     // [rounds][HEADS][DT + 1] received sums
+constexpr uint32_t CB_GATE = 13;     // [HEADS][DT] with ROW_TILES, for job 0
 constexpr uint32_t CB_OUT = 16;      // [HEADS][DT] the result
 
 constexpr uint32_t HEADS = get_compile_time_arg_val(0);
@@ -46,6 +54,7 @@ constexpr uint32_t ROWS = get_compile_time_arg_val(7);    // most rows of a part
 constexpr uint32_t SHARDS = get_compile_time_arg_val(8);  // a power of two
 constexpr uint32_t PARTS = get_compile_time_arg_val(9);
 constexpr bool PREFILL = ROWS == 32;
+static_assert(ROWS <= TILE_H);
 constexpr uint32_t NEAR_IN = RT + MT;
 constexpr uint32_t VT = DT + 1;
 constexpr uint32_t SUMS = HEADS * VT;

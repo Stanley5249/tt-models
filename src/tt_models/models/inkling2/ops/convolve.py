@@ -2,7 +2,14 @@
 
 import ttnn
 
-from tt_models.common.ops.program import accessor_args, cb, compute_config, core_set
+from tt_models.common.ops.program import (
+    accessor_args,
+    cb,
+    compute_config,
+    core_set,
+    row_tiles,
+    tile_rows,
+)
 from tt_models.models.inkling2.ops import kernel
 from tt_models.models.inkling2.ops.attend import split
 from tt_models.models.inkling2.ops.parts import RECORD, TILE
@@ -77,3 +84,56 @@ def convolve(
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     return ttnn.generic_op([x, state, taps, parts, extra, out], program)
+
+
+def advance(
+    residual: ttnn.Tensor | None,
+    x: ttnn.Tensor,
+    state: ttnn.Tensor,
+    taps: ttnn.Tensor,
+    parts: ttnn.Tensor,
+    lanes: int,
+) -> ttnn.Tensor:
+    """`convolve` of x in a decode step, plus a residual, for `row_tiles` tensors (kernels/window.hpp)."""
+    mesh, each = x.device(), 2
+    width, rows = x.shape[2], tile_rows(x)
+    count = parts.shape[3] // RECORD
+    out = row_tiles(mesh, width, rows)
+    work = split(width // each, mesh)
+    where = core_set(c for c, _, _ in work)
+    adds = int(residual is not None)
+    io = (x, state, taps, parts, residual if residual is not None else x)
+    read = [t.buffer_address() for t in io]
+    bf16, u32 = ttnn.bfloat16, ttnn.uint32
+    program = ttnn.ProgramDescriptor(
+        kernels=[
+            kernel(
+                "advance_reader.cpp",
+                where,
+                ttnn.ReaderConfigDescriptor(),
+                [width, count, lanes, rows, each, adds, *accessor_args(*io)],
+                {c: [*read, first * each] for c, first, _ in work},
+            ),
+            kernel(
+                "advance_writer.cpp",
+                where,
+                ttnn.WriterConfigDescriptor(),
+                [rows, each, *accessor_args(out)],
+                {c: [out.buffer_address(), first * each] for c, first, _ in work},
+            ),
+            kernel(
+                "advance_compute.cpp",
+                where,
+                compute_config(ttnn.MathFidelity.HiFi3),
+                [each, adds],
+            ),
+        ],
+        semaphores=[],
+        cbs=[
+            *(cb(i, each * TAPS, bf16, where, rows=rows) for i in (0, 1)),
+            cb(2, 1, u32, where, 4 * RECORD * count),
+            cb(4, 1, u32, where, each * 2 * count * LAGS * 64),
+            *(cb(i, each, bf16, where, rows=rows) for i in (5, 16)),
+        ],
+    )
+    return ttnn.generic_op([*io, out], program)
