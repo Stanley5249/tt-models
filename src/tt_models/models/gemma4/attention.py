@@ -40,6 +40,7 @@ from tt_models.models.gemma4.checkpoint import attention_dims
 if TYPE_CHECKING:
     from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
+    from tt_models.common.ops.guess import ExpertGuess
     from tt_models.common.ops.placement import Placement
     from tt_models.common.ops.prefetch import Prefetcher
     from tt_models.common.ops.tail import Tail
@@ -322,17 +323,26 @@ class Attention:
         page_table: ttnn.Tensor,
         cur_pos: ttnn.Tensor,
         tail: Tail,
+        guess: ExpertGuess | None = None,
     ) -> list[ttnn.Tensor]:
         """x: normed input as a `row_tiles` tensor of B rows. Returns the outputs of the tail.
 
         rope: (cos table, sin table, table rows of the users), see `qkv_heads`.
         page_table: int32 [B, width], the rows' page tables in this layer's KV-cache group.
         cur_pos: int32 [B] absolute positions, -1 for inactive rows.
+        guess: guesses the experts of the layer from x.
         """
         s = self.shape
         batch = tile_rows(x)
         pre = self.prefetcher
-        xqkv = self.ops.qkv(x, self.qkv_stream, fetch=fetched(pre, self.qkv_item))
+        if guess:
+            guess.hold()
+        xqkv = self.ops.qkv(
+            x,
+            self.qkv_stream,
+            fetch=fetched(pre, self.qkv_item),
+            guess=(guess, x) if guess else None,
+        )
         q, k, v = qkv_heads(
             self.ops.place,
             xqkv,

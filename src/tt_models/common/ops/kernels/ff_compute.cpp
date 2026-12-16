@@ -44,16 +44,27 @@ void kernel_main() {
         }
         pack_reconfig_data_format(CB_H);
         for (uint32_t u = 0; u < mine; ++u) {
+#ifdef HELD
+            cb_wait_front(CB_CTL, 1);
+            const uint32_t at = read_tile_value(CB_CTL, 0, 0) * GU_T;  // all units lie in L1, in any order
+            cb_pop_front(CB_CTL, 1);
+#else
+            constexpr uint32_t at = 0;
             cb_wait_front(CB_GU, GU_PART);
+#endif
             reconfig_full_operand(CB_GU, CB_X);
             matmul_block_init_fid<MM_FIDELITY>(CB_X, CB_GU, 0, 2, 1, H_T);
             tile_regs_acquire();
             for (uint32_t i = 0; i < H_T; i += GU_PART / 2) {
+#ifndef HELD
                 cb_wait_front(CB_GU, GU_PART);
+#endif
                 for (uint32_t j = 0; j < GU_PART / 2 && i + j < H_T; ++j) {
-                    matmul_block_fid<MM_FIDELITY>(CB_X, CB_GU, i + j, 2 * j, 0, 2, 1, H_T);
+                    matmul_block_fid<MM_FIDELITY>(CB_X, CB_GU, i + j, at + 2 * j, 0, 2, 1, H_T);
                 }
+#ifndef HELD
                 cb_pop_front(CB_GU, GU_PART);
+#endif
             }
             if constexpr (ROUTED) {
                 cb_wait_front(CB_RW, 1);

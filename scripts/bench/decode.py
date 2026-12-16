@@ -3,7 +3,8 @@
     pixi run python scripts/bench/decode.py --batches 1 4 16 --steps 100 [--out x.json]
 
 Prefills every row with its own random prompt, so the rows route to different
-experts as separate requests do. Two loops per batch size:
+experts as separate requests do; `--text` takes the prompts from a file instead.
+Two loops per batch size:
 
   fed      every step writes tokens, positions and page tables, runs, and reads
            the tokens back (what vLLM does without async decode)
@@ -24,8 +25,10 @@ from typing import TYPE_CHECKING
 
 import torch
 import ttnn
+from transformers import AutoTokenizer
 
-from tt_models.common.mesh import open_n300
+from tt_models.common.mesh import GUESS_KERNEL_CONFIG, KERNEL_CONFIG, open_n300
+from tt_models.models.gemma4.checkpoint import resolve_snapshot
 from tt_models.models.gemma4.config import Precision
 from tt_models.models.gemma4.model import GREEDY, LOGITS, SAMPLE, Gemma4TT
 
@@ -33,6 +36,15 @@ if TYPE_CHECKING:
     from bench.schemas import Decode
 
 KINDS = {"greedy": GREEDY, "logits": LOGITS, "sample": SAMPLE}
+
+
+def text_prompts(path: Path, rows: int, length: int) -> torch.Tensor:
+    """Rows of consecutive pieces of a text, because experts are easier to guess for a text than for noise."""
+    tokenizer = AutoTokenizer.from_pretrained(str(resolve_snapshot()))
+    assert tokenizer is not None
+    ids = tokenizer.encode(path.read_text(), add_special_tokens=False)
+    pieces = torch.tensor(ids[: rows * (length - 1)]).reshape(rows, length - 1)
+    return torch.cat([torch.full((rows, 1), tokenizer.bos_token_id), pieces], dim=1)
 
 
 def main() -> int:
@@ -46,24 +58,30 @@ def main() -> int:
     ap.add_argument("--max-seq-len", type=int, default=32768)
     ap.add_argument("--precision", default="")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--text", type=Path, help="prompts from this file, not random")
+    ap.add_argument("--expert-guess", type=Path, help="a fit by expert_guess.py")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
     kind = KINDS[args.kind]
     rows = max(args.batches)
     results: list[Decode] = []
     equal = True
-    with open_n300(trace_region_size=100_000_000) as mesh:
+    ring = GUESS_KERNEL_CONFIG if args.expert_guess else KERNEL_CONFIG
+    with open_n300(trace_region_size=100_000_000, kernel_config=ring) as mesh:
         model = Gemma4TT(
             mesh,
             max_batch=rows,
             max_seq_len=args.max_seq_len,
             num_layers=args.layers,
             precision=Precision.parse(args.precision),
+            expert_guess=args.expert_guess,
         )
         length = args.prompt_len + args.steps + args.warmup + 1
         tables = model.allocate_kv_cache(rows, length)
         torch.manual_seed(args.seed)
         prompts = torch.randint(1000, 200000, (rows, args.prompt_len))
+        if args.text:
+            prompts = text_prompts(args.text, rows, args.prompt_len)
         first = torch.stack(
             [model.prefill(prompts[b], 0, tables[:, b]).argmax() for b in range(rows)]
         )

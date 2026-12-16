@@ -12,6 +12,12 @@ constexpr uint32_t SHAPES = get_compile_time_arg_val(6);
 constexpr uint32_t SLOT_BYTES = SLOT * W_TILE;
 constexpr uint32_t CB_SLOTS = 0;
 constexpr uint32_t WORKERS = STRIDE / BANKS;
+constexpr uint32_t CB_UNITS = 1;  // parts of the units of guessed experts
+constexpr uint32_t CB_NUMBER = 2;  // of each part: p + HELD_PARTS * (worker + WORKERS * slot); END after the last guess
+constexpr uint32_t END = 0xFFFFFFFF;
+#ifdef GUESS_K
+constexpr uint32_t PART_BYTES = HELD_BYTES / HELD_PARTS;
+#endif
 
 template <uint32_t N = 0>
 FORCE_INLINE void shape_of(uint32_t index, uint32_t& tiles, uint32_t& shards) {

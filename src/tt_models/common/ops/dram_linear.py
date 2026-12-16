@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from tt_models.common.device import WeightLoader
+    from tt_models.common.ops.guess import ExpertGuess
     from tt_models.common.ops.placement import Placement, Workers
     from tt_models.common.ops.prefetch import Fetch, Prefetcher
     from tt_models.common.ops.tail import Tail
@@ -112,6 +113,7 @@ class DramLinear:
         weight: ttnn.Tensor,
         tail: None = None,
         fetch: Fetch | None = None,
+        guess: tuple[ExpertGuess, ttnn.Tensor] | None = None,
     ) -> ttnn.Tensor: ...
 
     @overload
@@ -129,12 +131,14 @@ class DramLinear:
         weight: ttnn.Tensor,
         tail: Tail | None = None,
         fetch: Fetch | None = None,
+        guess: tuple[ExpertGuess, ttnn.Tensor] | None = None,
     ):
         """x: `row_tiles` tensor of K / 32 columns -> `row_tiles` tensor of N / 32 columns.
 
         With a tail (needs `exchange`), the list of its outputs; without one, an `exchange` output is
         the sum of both chips' partials. With `fetch` the weights come from
-        the prefetcher.
+        the prefetcher. guess: what guesses experts, and the normed input of the layer, which it gets
+        when this program starts.
         """
         mesh, rows = self.place.mesh, tile_rows(x)
         assert tail is None or self.exchange
@@ -147,10 +151,12 @@ class DramLinear:
         io = [x, weight] + (tail.io() if tail else []) + outs
         if fetch:
             io.insert(2, fetch[1].ring)
+        if guess:
+            io[2:2] = [guess[0].inbox, guess[1]]
         self.place.run(
             io,
             lambda chip, w, hub: self._program(
-                x, weight, tail, fetch, outs, chip, w, hub
+                x, weight, tail, fetch, guess, outs, chip, w, hub
             ),
         )
         return outs if tail else outs[0]
@@ -178,6 +184,7 @@ class DramLinear:
         weight: ttnn.Tensor,
         tail: Tail | None,
         fetch: Fetch | None,
+        guess: tuple[ExpertGuess, ttnn.Tensor] | None,
         outs: list[ttnn.Tensor],
         chip: int,
         workers: Workers,
@@ -219,6 +226,8 @@ class DramLinear:
         )
         if fetch:
             defines.append(("PREFETCHED", "1"))
+        if guess:
+            defines += guess[0].input_defines()
         tail_ct: list[int] = []
         tail_rt: list[int] = []
         if tail is not None:
@@ -275,7 +284,10 @@ class DramLinear:
                 core_set([hub_core]),
                 ttnn.WriterConfigDescriptor(),
                 hub_ct,
-                {hub_core: [x.buffer_address()]},
+                {
+                    hub_core: [x.buffer_address()]
+                    + (guess[0].input_args(chip, guess[1]) if guess else [])
+                },
                 defines,
             ),
         ]

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import ttnn
 
+from tt_models.common.ops.guess import PARTS
 from tt_models.common.ops.program import (
     cb,
     core_set,
@@ -26,6 +27,7 @@ from tt_models.common.ops.program import (
 )
 
 if TYPE_CHECKING:
+    from tt_models.common.ops.guess import ExpertGuess
     from tt_models.common.ops.placement import Placement
 
 
@@ -34,6 +36,7 @@ RING_SLOTS = 20
 WIDE_RING_SLOTS = 12  # for steps of 32 rows
 TILE = 32
 TILE_BYTES = 1088  # bfloat8_b
+STAGED = 8  # slots on a prefetch core; more gain nothing
 
 
 @dataclass
@@ -71,6 +74,7 @@ class Prefetcher:
         self.busy = ttnn.create_global_semaphore(place.mesh, place.spare, 0)
         self.ring: ttnn.Tensor | None = None
         self.slots = RING_SLOTS  # of the ring of the step that runs
+        self.guess: ExpertGuess | None = None  # of the step that runs
 
     def add(self, weight: ttnn.Tensor, shard_tiles: int, shards: int) -> Item:
         """Append a tensor to the plan."""
@@ -84,10 +88,13 @@ class Prefetcher:
         self.items.append(item)
         return item
 
-    def start(self, slots: int = RING_SLOTS):
-        """Allocate rings of `slots` slots and start the program. `stop` frees the rings after the step."""
+    def start(self, slots: int = RING_SLOTS, guess: ExpertGuess | None = None):
+        """Allocate rings of `slots` slots and start the program. `stop` frees the rings after the step.
+        guess: the program also brings the units of guessed experts."""
         place = self.place
         self.slots = slots
+        self.guess = guess
+        small = guess.start() if guess else None
         cores = place.grid.x * place.grid.y
         spec = ttnn.ShardSpec(
             place.everywhere,
@@ -103,19 +110,26 @@ class Prefetcher:
                 ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec
             ),
         )
+        if guess:
+            guess.locate()
         program = ttnn.MeshProgramDescriptor()
         for chip in range(2):
             at = ttnn.MeshCoordinate(0, chip)
             program[ttnn.MeshCoordinateRange(at, at)] = self._program(chip)
         ttnn.generic_op([i.weight for i in self.items] + [self.ring], program)
+        if small:
+            small.deallocate(True)
 
     def stop(self):
         if self.ring is not None:
             self.ring.deallocate(True)
             self.ring = None
+        if self.guess is not None:
+            self.guess.stop()
+            self.guess = None
 
     def _program(self, chip: int):
-        place = self.place
+        place, guess = self.place, self.guess
         workers = place.chips[chip][0]
         cores = place.prefetch_cores[chip]
         where = core_set(cores)
@@ -154,7 +168,20 @@ class Prefetcher:
                 + [v for c in to for v in (c.x, c.y)]
                 + plan
             )
-        cbs = [cb(0, 20 * SLOT, ttnn.bfloat8_b, where)]
+            if guess:
+                reader_rt[core] += [
+                    ttnn.get_global_semaphore_address(guess.asked),
+                    *guess.word_args(),
+                    *(u.buffer_address() for u in guess.units),
+                ]
+                writer_rt[core] += [guess.address, guess.arrived_address()]
+        cbs = [cb(0, STAGED * SLOT, ttnn.bfloat8_b, where)]
+        defines: list[tuple[str, str]] = []
+        if guess:
+            part = guess.unit_bytes // PARTS
+            cbs.append(cb(1, PARTS, guess.experts.dtype, where, page_size=part))
+            cbs.append(cb(2, 4, ttnn.uint32, where, page_size=32))
+            defines = guess.defines()
         kernels = []
         for noc in (0, 1):
             some = [
@@ -165,8 +192,13 @@ class Prefetcher:
                 ("prefetch_writer.cpp", writer_config(1 - noc), writer_rt),
             ):
                 rt = {c: rt[c] for c in some}
-                kernels.append(kernel(name, core_set(some), config, ct, rt))
-        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+                kernels.append(kernel(name, core_set(some), config, ct, rt, defines))
+        sems: list[ttnn.SemaphoreDescriptor] = []
+        if guess:
+            cbs += guess.buffers(chip)
+            kernels += guess.kernels(chip)
+            sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, place.spare, 0)]
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
     def buffer(self, index: int):
         """A circular buffer that lies on the ring."""

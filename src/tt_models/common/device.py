@@ -35,18 +35,19 @@ class WeightLoader:
 
     def put(
         self,
-        name: str,
+        name: str | None,
         build: Callable[[], torch.Tensor],
         dtype: ttnn.DataType = ttnn.bfloat16,
         shard_dim: int | None = None,
         layout: ttnn.Layout = ttnn.TILE_LAYOUT,
         memory_config: ttnn.MemoryConfig = DRAM,
     ) -> ttnn.Tensor:
+        """Place a weight on the mesh, through the cache unless `name` is None."""
         if shard_dim is None:
             mapper = ttnn.ReplicateTensorToMesh(self.mesh)
         else:
             mapper = ttnn.ShardTensorToMesh(self.mesh, dim=shard_dim)
-        tensor = None if self._cached(name) else build()
+        tensor = None if name and self._cached(name) else build()
         return ttnn.as_tensor(
             tensor,
             dtype=dtype,
@@ -54,7 +55,7 @@ class WeightLoader:
             device=self.mesh,
             mesh_mapper=mapper,
             memory_config=memory_config,
-            cache_file_name=str(self.cache_dir / name),
+            cache_file_name=str(self.cache_dir / name) if name else None,
         )
 
 

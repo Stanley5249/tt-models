@@ -42,6 +42,7 @@ from tt_models.common.ops.program import (
 )
 
 if TYPE_CHECKING:
+    from tt_models.common.ops.guess import ExpertGuess
     from tt_models.common.ops.placement import Placement, Workers
     from tt_models.common.ops.prefetch import Item, Prefetcher
     from tt_models.common.ops.router import DecodeRouter
@@ -207,6 +208,7 @@ class FeedForwardOp:
         claim: Prefetcher | None = None,
         ahead: Early | None = None,
         early: Early | None = None,
+        guess: ExpertGuess | None = None,
     ):
         """x: one `row_tiles` tile row of tokens. routing [1, 1, >= T, E] bf16 ROW_MAJOR (zeros
         where not selected) or None.
@@ -216,7 +218,8 @@ class FeedForwardOp:
         (prefetcher, item of gate_up, item of down). claim: the `Prefetcher` that must not read
         while the workers do. ahead: the experts whose first down blocks this program reads while its
         own weights come from the prefetcher, as soon as `router` has chosen them. early: the same
-        for the experts' program, which finds the blocks in place.
+        for the experts' program, which finds the blocks in place. guess: holds the units of guessed
+        experts for the experts' program, which reads only the missing ones.
         """
         if fetch and self.down_stride != self.stride:
             raise ValueError("compact down blocks do not support prefetch")
@@ -243,6 +246,7 @@ class FeedForwardOp:
         io += [fetch[0].ring] if fetch else []
         io += [ahead.down, ahead.blocks] if ahead else []
         io += [early.blocks] if early else []
+        io += [guess.held] if guess else []
         io += outs
         if self.routed:
             assert routing is not None
@@ -262,6 +266,7 @@ class FeedForwardOp:
                 claim,
                 ahead,
                 early,
+                guess,
                 outs,
                 chip,
                 workers,
@@ -269,6 +274,22 @@ class FeedForwardOp:
             ),
         )
         return outs if tail else outs[0]
+
+    def _read_defines(
+        self, ahead: Early | None, early: Early | None, guess: ExpertGuess | None
+    ) -> list[tuple[str, str]]:
+        """Kernel defines for what the workers read of the experts' weights, and when."""
+        defines: list[tuple[str, str]] = []
+        if self.listed is not None:
+            defines.append(("ROUTE_LIST", str(self.listed)))
+        if early:
+            defines.append(("READ_EARLY", str(EARLY_BLOCKS)))
+        if guess:
+            defines += [("HELD", "1"), *guess.defines()]
+        if ahead:
+            assert ahead.experts.down_stride == self.stride
+            defines += ahead.defines()
+        return defines
 
     def _program(
         self,
@@ -282,6 +303,7 @@ class FeedForwardOp:
         claim: Prefetcher | None,
         ahead: Early | None,
         early: Early | None,
+        guess: ExpertGuess | None,
         outs: list[ttnn.Tensor],
         chip: int,
         workers: Workers,
@@ -299,13 +321,18 @@ class FeedForwardOp:
         batch = self._batch(height)
         k_max = batch * self.i_t
         depth = 2 if height < 16 else 1  # units of gate/up weights, as L1 permits
+        small = (
+            8 if guess else 4
+        )  # tiles of routing weights, and of what the reader tells the math
         cbs = [
             cb(self.CB_X, self.h_t, bf16, everywhere, rows=height),
             fetch[0].buffer(self.CB_GU)
             if fetch
+            else ttnn.cb_descriptor_from_sharded_tensor(self.CB_GU, guess.held)
+            if guess
             else cb(self.CB_GU, depth * self.gu_tiles, self.dtype, everywhere),
-            cb(self.CB_RW, 4, bf16, everywhere, rows=height),
-            cb(self.CB_CTL, 4, ttnn.uint32, everywhere, 32),
+            cb(self.CB_RW, small, bf16, everywhere, rows=height),
+            cb(self.CB_CTL, small, ttnn.uint32, everywhere, 32),
             cb(self.CB_H, 4, bf16, everywhere, rows=height),
             cb(self.CB_HM, k_max, bf16, everywhere, rows=height),
             fetch[0].buffer(self.CB_D)
@@ -350,13 +377,9 @@ class FeedForwardOp:
             )
             if enabled
         ]
-        if self.listed is not None:
-            defines.append(("ROUTE_LIST", str(self.listed)))
-        if early:
-            defines.append(("READ_EARLY", str(EARLY_BLOCKS)))
-        if ahead:
-            assert ahead.experts.down_stride == self.stride
-            defines += ahead.defines()
+        if guess:
+            assert claim is not None
+        defines += self._read_defines(ahead, early, guess)
         tail_ct: list[int] = []
         tail_rt: list[int] = []
         if tail is not None:
@@ -409,6 +432,8 @@ class FeedForwardOp:
             ]
             if claim:
                 reader_rt[core] += claim.bank_args(chip, q)
+            if guess:
+                reader_rt[core] += guess.held_args()
             if fetch:
                 prefetcher, gu, d = fetch
                 reader_rt[core] += [gu.slots[q], d.slots[q]]

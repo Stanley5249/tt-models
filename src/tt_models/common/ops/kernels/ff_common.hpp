@@ -39,6 +39,11 @@ constexpr uint32_t GATE_X = get_compile_time_arg_val(13);  // the exchange with 
 constexpr uint32_t GATE_Y = get_compile_time_arg_val(14);
 constexpr uint32_t NEXT_CT = 15;
 constexpr uint32_t GU_T = 2 * H_T;
+#ifdef HELD
+constexpr uint32_t RW_PAGES = 8;  // so that the reader need not wait for the compute kernel
+#else
+constexpr uint32_t RW_PAGES = 4;
+#endif
 constexpr uint32_t D_T = I_T * DC;
 constexpr uint32_t TB = BF16_TILE;
 

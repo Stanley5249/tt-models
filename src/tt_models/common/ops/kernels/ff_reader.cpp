@@ -2,6 +2,9 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ff_common.hpp"
 #include "ring.hpp"
+#ifdef HELD
+#include "held.hpp"
+#endif
 
 constexpr auto r_args = TensorAccessorArgs<NEXT_CT>();
 
@@ -40,6 +43,23 @@ FORCE_INLINE void read_early_blocks(uint32_t bank, uint32_t q, uint32_t arg) {
 }
 #endif
 
+// Hands the compute kernel a tile of the tokens' routing weights for expert e.
+FORCE_INLINE void fill_weight(volatile tt_l1_ptr uint16_t* route, uint32_t e) {
+    cb_reserve_back(CB_RW, 1);
+    volatile tt_l1_ptr uint32_t* rw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_RW));
+    for (uint32_t t = 0; t < TILE_H; ++t) {
+        const uint32_t v = route_weight(route, t, e);
+        const uint32_t vv = (v << 16) | v;
+        for (uint32_t f = 0; f < 2; ++f) {
+            volatile tt_l1_ptr uint32_t* p = rw + face_row(t, f, 2) / 4;
+            for (uint32_t j = 0; j < 8; ++j) {
+                p[j] = vv;
+            }
+        }
+    }
+    cb_push_back(CB_RW, 1);
+}
+
 void kernel_main() {
     const uint32_t route_addr = get_arg_val<uint32_t>(0);
     const uint32_t gu_addr = get_arg_val<uint32_t>(1);
@@ -56,7 +76,7 @@ void kernel_main() {
     if constexpr (ROUTED) {
         // routing weight tiles start as zeros; only the rows of real tokens are written later
         const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
-        constexpr uint32_t bytes = 4 * TB;
+        constexpr uint32_t bytes = RW_PAGES * TB;
         for (uint32_t i = 0; i < bytes; i += MEM_ZEROS_SIZE) {
             noc_async_read(zeros, get_write_ptr(CB_RW) + i, bytes - i < MEM_ZEROS_SIZE ? bytes - i : MEM_ZEROS_SIZE);
         }
@@ -70,28 +90,74 @@ void kernel_main() {
     for (uint32_t i = 0; i < n; ++i) {
         page[1 + i] = list[i];
     }
+#ifdef HELD
+    // the units of this worker, and where the hub expects their intermediates
+    const HeldUnits mine(Guess(10), list, n, bank, w);
+    page[1 + n] = mine.count;
+    for (uint32_t i = 0; i < mine.count; ++i) {
+        page[2 + n + i] = mine.units[i].rank * I_T + mine.units[i].unit;
+    }
+#endif
     cb_push_back(CB_LIST, 1);
     const uint32_t gu_bytes = GU_T * W_TILE;
     const uint32_t d_bytes = D_T * W_TILE;
     uint32_t seen = 0;
+#ifdef HELD
+    // All guessed units, also the wrong ones, whose slots are used again, and also without any token.
+    volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(9));
+    noc_semaphore_wait(arrived, mine.guessed * HELD_PARTS);
+    noc_semaphore_set(arrived, 0);
+#endif
 #ifdef PREFETCHED
     static_assert(!ROUTED);
     Ring ring = make_ring(8);
 #endif
     for (uint32_t b = 0; b < n; b += BATCH) {
         const uint32_t nb = n - b < BATCH ? n - b : BATCH;
-        uint32_t mine = 0, probe = seen;
+#ifdef HELD
+        static_assert(E <= 128 && BATCH == 8 && TILE_H == 1, "one token selects the experts of one batch");
+        const uint32_t units = mine.count;
+#else
+        uint32_t units = 0, probe = seen;
         for (uint32_t i = b; i < b + nb; ++i) {
-            for_my_units(list[i], bank, w, probe, [&](uint32_t, uint32_t) { ++mine; });
+            for_my_units(list[i], bank, w, probe, [&](uint32_t, uint32_t) { ++units; });
         }
+#endif
         cb_reserve_back(CB_CTL, 1);
         volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_CTL));
-        ctl[0] = mine;
+        ctl[0] = units;
         ctl[1] = nb;
         cb_push_back(CB_CTL, 1);
 #ifdef PREFETCHED
         ring.feed(CB_GU, get_arg_val<uint32_t>(6));
         ring.feed(CB_D, get_arg_val<uint32_t>(7));
+#else
+#ifdef HELD
+        const auto hand_over = [&](const HeldUnit& unit) {
+            fill_weight(route, list[unit.rank]);
+            cb_reserve_back(CB_CTL, 1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_CTL)) = unit.slot;
+            cb_push_back(CB_CTL, 1);
+        };
+        constexpr uint32_t MISS_TRID = 1 + BATCH;  // after those of the down blocks
+        for (uint32_t i = mine.hits; i < units; ++i) {
+            const HeldUnit& unit = mine.units[i];
+            noc_async_read_set_trid(MISS_TRID + i);
+            noc_async_read(
+                get_noc_addr_from_bank_id<true>(
+                    bank, gu_addr + (list[unit.rank] * HELD_UNITS + unit.unit) / BANKS * gu_bytes),
+                get_write_ptr(CB_GU) + unit.slot * gu_bytes,
+                gu_bytes);
+        }
+        for (uint32_t i = 0; i < mine.hits; ++i) {
+            hand_over(mine.units[i]);
+        }
+        const auto wait_for_misses = [&]() {
+            for (uint32_t i = mine.hits; i < units; ++i) {
+                noc_async_read_barrier_with_trid(MISS_TRID + i);
+                hand_over(mine.units[i]);
+            }
+        };
 #else
         for (uint32_t i = b; i < b + nb; ++i) {
             const uint32_t e = list[i];
@@ -102,26 +168,13 @@ void kernel_main() {
                     get_write_ptr(CB_GU),
                     gu_bytes);
                 if constexpr (ROUTED) {
-                    cb_reserve_back(CB_RW, 1);
-                    volatile tt_l1_ptr uint32_t* rw =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_RW));
-                    for (uint32_t t = 0; t < TILE_H; ++t) {
-                        const uint32_t v = route_weight(route, t, e);
-                        const uint32_t vv = (v << 16) | v;
-                        for (uint32_t f = 0; f < 2; ++f) {
-                            volatile tt_l1_ptr uint32_t* p =
-                                rw + face_row(t, f, 2) / 4;
-                            for (uint32_t j = 0; j < 8; ++j) {
-                                p[j] = vv;
-                            }
-                        }
-                    }
-                    cb_push_back(CB_RW, 1);
+                    fill_weight(route, e);
                 }
                 noc_async_read_barrier();
                 cb_push_back(CB_GU, GU_T);
             });
         }
+#endif
         if (q < DOWN_WORKERS) {
             cb_reserve_back(CB_D, nb * D_T);
             uint32_t p = get_write_ptr(CB_D);
@@ -144,6 +197,9 @@ void kernel_main() {
                 noc_async_read(
                     get_noc_addr_from_bank_id<true>(down_bank, d_addr + (shard / BANKS) * d_bytes), p, d_bytes);
             }
+#ifdef HELD
+            wait_for_misses();
+#endif
             // the blocks are used one by one, as they arrive
             for (uint32_t i = there; i < nb; ++i) {
                 noc_async_read_barrier_with_trid(1 + i);
@@ -151,6 +207,11 @@ void kernel_main() {
             }
             noc_async_read_set_trid(0);
         }
+#ifdef HELD
+        else {
+            wait_for_misses();
+        }
+#endif
 #endif
     }
     cb_reserve_back(CB_CTL, 1);

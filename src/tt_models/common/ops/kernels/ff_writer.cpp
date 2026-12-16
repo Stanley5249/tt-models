@@ -38,16 +38,22 @@ void kernel_main() {
     uint32_t seen = 0, batches = 0;
     for (uint32_t b = 0; b < n; b += BATCH) {
         const uint32_t nb = n - b < BATCH ? n - b : BATCH;
-        const uint32_t k = nb * I_T;
-        for (uint32_t i = 0; i < nb; ++i) {
-            for_my_units(list[b + i], bank, w, seen, [&](uint32_t c, uint32_t) {
-                cb_wait_front(CB_H, 1);
-                noc_async_write(get_read_ptr(CB_H), get_noc_addr(HUB_X, HUB_Y, hm + (i * I_T + c) * TB), TB);
-                noc_async_write_barrier();  // the data is in place before it is counted
-                noc_semaphore_inc(hub_cnt, 1);
-                cb_pop_front(CB_H, 1);
-            });
+        const auto send = [&](uint32_t at) {
+            cb_wait_front(CB_H, 1);
+            noc_async_write(get_read_ptr(CB_H), get_noc_addr(HUB_X, HUB_Y, hm + at * TB), TB);
+            noc_async_write_barrier();  // the data is in place before it is counted
+            noc_semaphore_inc(hub_cnt, 1);
+            cb_pop_front(CB_H, 1);
+        };
+#ifdef HELD
+        for (uint32_t i = 0; i < list[n]; ++i) {
+            send(list[n + 1 + i]);
         }
+#else
+        for (uint32_t i = 0; i < nb; ++i) {
+            for_my_units(list[b + i], bank, w, seen, [&](uint32_t c, uint32_t) { send(i * I_T + c); });
+        }
+#endif
         ++batches;
         if (q < DOWN_WORKERS) {
             cb_reserve_back(CB_HM, BATCH * I_T);

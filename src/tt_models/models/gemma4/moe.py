@@ -35,6 +35,7 @@ from tt_models.common.ops.feed_forward import (
     down_blocks,
     gate_up_units,
 )
+from tt_models.common.ops.guess import guess_weight
 from tt_models.common.ops.norm import gamma_tile_row
 from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.program import tile_rows
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
 
     from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
+    from tt_models.common.ops.guess import ExpertGuess
     from tt_models.common.ops.placement import Placement
     from tt_models.common.ops.prefetch import Prefetcher
     from tt_models.models.gemma4.checkpoint import WeightSource
@@ -85,6 +87,14 @@ class FeedForwardOps:
             batch=1,
             routed=False,
         )
+
+
+def router_weight(ckpt: WeightSource, prefix: str) -> torch.Tensor:
+    """[H, E] router weights for a normed residual. HF computes
+    softmax((rmsnorm(x) * scale * H^-0.5) @ proj.T), so scale and H^-0.5 are folded into proj."""
+    w = ckpt.get(prefix + "router.proj.weight").float()  # [E, H]
+    scale = ckpt.get(prefix + "router.scale").float() * w.shape[1] ** -0.5
+    return (w * scale[None, :]).T.contiguous()
 
 
 class FeedForward:
@@ -175,11 +185,10 @@ class FeedForward:
             ops.experts.d_tiles,
         )
 
+        self.prefix = p
+
         def router():
-            # HF: softmax((rmsnorm(x) * scale * H^-0.5) @ proj.T); fold scale and H^-0.5 into proj.
-            w = ckpt.get(p + "router.proj.weight").float()  # [E, H]
-            scale = ckpt.get(p + "router.scale").float() * H**-0.5
-            return (w * scale[None, :]).T.contiguous()[None, None]
+            return router_weight(ckpt, p)[None, None]
 
         self.router = put(f"L{layer_idx}.router", router, ttnn.bfloat16)
         self.router_shards = put(
@@ -206,6 +215,22 @@ class FeedForward:
         self.g_post_ff1 = gamma("post_feedforward_layernorm_1")
         self.g_post_ff2 = gamma("post_feedforward_layernorm_2")
         self.g_post_ff = gamma("post_feedforward_layernorm")
+
+    def guess_shards(
+        self, loader: WeightLoader, ckpt: WeightSource, fit: torch.Tensor
+    ) -> ttnn.Tensor:
+        """The weights that guess this layer's experts (see ops/guess.py), with the fit [H, E]."""
+        gamma = ckpt.get(self.prefix + "input_layernorm.weight").float()
+        weight = guess_weight(router_weight(ckpt, self.prefix), gamma, fit.float())
+        return loader.put(
+            None,
+            lambda: router_shards(weight, loader.tp),
+            ttnn.bfloat16,
+            shard_dim=0,
+            memory_config=self.ops.place.shard_memory_config(
+                self.hidden // TILE // PARTS
+            ),
+        )
 
     def plan(self, prefetcher: Prefetcher):
         """Add the MLP weights of a decode step to the plan."""
@@ -302,10 +327,12 @@ class FeedForward:
         g_next: ttnn.Tensor,
         scalar: float,
         cur_pos: ttnn.Tensor,
+        guess: ExpertGuess | None = None,
     ):
         """Decode block; its programs include the exchange between the chips and the norms.
 
         residual and the three normed inputs: `row_tiles` tensors in L1; the inputs are freed.
+        guess: holds units of the experts that it guessed during the attention.
         Returns (the new residual stream, its norm with weight g_next).
         """
         ops = self.ops
@@ -341,6 +368,7 @@ class FeedForward:
             ),
             claim=fetch and fetch[0],
             early=early,
+            guess=guess,
         )
         if early:
             early.blocks.deallocate(True)

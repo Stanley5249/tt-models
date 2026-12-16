@@ -28,6 +28,7 @@ from tt_models.common.device import (
     norm_weight,
 )
 from tt_models.common.ops.exchange import MAX_TOKENS
+from tt_models.common.ops.guess import ExpertGuess
 from tt_models.common.ops.lm_head import LmHead, finish_step
 from tt_models.common.ops.norm import gamma_tile_row, rms_norm
 from tt_models.common.ops.placement import Placement
@@ -168,14 +169,18 @@ class DecoderLayer:
         tail = Tail(
             ATTENTION, self.eps, [self.g_post_attn, ff.g_pre_ff, ff.g_pre_ff2], [x]
         )
+        # The attention of a global layer needs the L1 that the units of guessed experts take.
+        guess = self.attn.prefetcher.guess if self.attn.shape.sliding else None
         x2, mlp_in, exp_in, router_in = self.attn.decode(
-            h, rope, kv, page_table, cur_pos, tail
+            h, rope, kv, page_table, cur_pos, tail, guess
         )
         h.deallocate(True)
         x.deallocate(True)
         out, h_next = ff.decode(
-            x2, mlp_in, exp_in, router_in, self.g_next, self.scalar, cur_pos
+            x2, mlp_in, exp_in, router_in, self.g_next, self.scalar, cur_pos, guess
         )
+        if guess:
+            guess.release()
         x2.deallocate(True)
         return out, h_next
 
@@ -201,7 +206,10 @@ class Gemma4TT:
         max_seq_len: int = 32768,
         block_size: int = 64,
         num_layers: int | None = None,
+        expert_guess: Path | None = None,
     ):
+        """expert_guess: a fit by `scripts/bench/expert_guess.py`, with which steps of one user guess
+        the experts of a layer before its attention and read their weights early."""
         self.mesh = mesh
         self.ckpt = ckpt = ckpt or Checkpoint()
         self.cfg = cfg = ckpt.config
@@ -256,6 +264,18 @@ class Gemma4TT:
         for layer in self.layers:
             layer.attn.plan(self.prefetcher)
             layer.ff.plan(self.prefetcher)
+        self.guess: ExpertGuess | None = None
+        if expert_guess:
+            fit = torch.load(expert_guess, mmap=True)
+            self.guess = ExpertGuess(
+                place,
+                ff_ops.experts,
+                [
+                    (layer.ff.guess_shards(loader, ckpt, fit[i]), layer.ff.exp_gu)
+                    for i, layer in enumerate(self.layers)
+                    if layer.attn.shape.sliding
+                ],
+            )
         self.g_final = loader.put(
             "final_norm_tiles", lambda: gamma_tile_row(ckpt.get("norm.weight"))
         )
@@ -717,7 +737,10 @@ class Decoder:
     def _graph(self, kind: str):
         m, i = self.model, self.inputs
         if self.batch <= m.prefetch_batch:
-            m.prefetcher.start(RING_SLOTS if self.batch < 32 else WIDE_RING_SLOTS)
+            # With more rows, the union of the guesses would need too much L1.
+            guess = m.guess if self.batch == 1 else None
+            slots = RING_SLOTS if self.batch < 32 else WIDE_RING_SLOTS
+            m.prefetcher.start(slots, guess)
         x, h = start_step(
             m.place,
             i["tokens"],
