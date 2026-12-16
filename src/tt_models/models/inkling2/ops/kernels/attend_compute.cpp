@@ -1,6 +1,5 @@
-// Prefill attention: scores, their exponentials, and the weighted sums of the values (see attend.hpp).
-// compile-time args: attend.hpp's, then [PARTS]
-// runtime args: [first unit, units]
+// Scores, their exponentials, and the weighted sums of the values (see attend.hpp).
+// compile-time args: attend.hpp's. runtime args: [unit, shard]
 #include <cstdint>
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
@@ -15,13 +14,12 @@
 #include "attend.hpp"
 #include "rows.hpp"
 
-constexpr uint32_t PARTS = get_compile_time_arg_val(7);
 constexpr MathFidelity FIDELITY = MM_FIDELITY;
 
-// exp of the rows in use. Two iterations cover the first four rows of a face.
+// exp of the rows in use. Two iterations cover four rows of a face.
 void exp_rows(uint32_t tile) {
-    if constexpr (SINGLE) {
-        exp_tile<false, false, InputClamping::ClampToNegative, 2>(tile, VectorMode::R);
+    if constexpr (ROWS <= 16) {
+        exp_tile<false, false, InputClamping::ClampToNegative, (ROWS + 3) / 4 * 2>(tile, VectorMode::R);
     } else {
         exp_tile(tile);
     }
@@ -108,47 +106,73 @@ void finish(uint32_t h) {
     cb_push_back(CB_OUT, DT);
 }
 
+// Adds the sums of another job to CB_ACC.
+void add_sums() {
+    reconfig_data_format_srca(CB_SUMS);
+    pack_reconfig_data_format(CB_ACC);
+    copy_init(CB_SUMS);
+    cb_wait_front(CB_SUMS, SUMS);
+    pack_reconfig_l1_acc(1);
+    for (uint32_t h = 0; h < HEADS; ++h) {
+        tile_regs_acquire();
+        for (uint32_t t = 0; t < VT; ++t) {
+            copy_tile(CB_SUMS, h * VT + t, t);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t t = 0; t < VT; ++t) {
+            pack_tile<true>(t, CB_ACC, h * VT + t);
+        }
+        tile_regs_release();
+    }
+    pack_reconfig_l1_acc(0);
+    cb_pop_front(CB_SUMS, SUMS);
+}
+
 void kernel_main() {
-    const uint32_t first = get_arg_val<uint32_t>(0);
-    const uint32_t units = get_arg_val<uint32_t>(1);
+    const uint32_t unit = get_arg_val<uint32_t>(0);
+    const uint32_t shard = get_arg_val<uint32_t>(1);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_Q, CB_K, CB_W);
     cb_wait_front(CB_PARTS, 1);
-    for (uint32_t u = first; u < first + units; ++u) {
-        const uint32_t part = u % PARTS * sizeof(Part) / 4;
-        if (read_tile_value(CB_PARTS, 0, part + 5) == 0) {  // count
-            continue;
-        }
-        const Keys keys = keys_of(read_tile_value(CB_PARTS, 0, part + 1));
-        cb_wait_front(CB_TABLE, NEAR_IN * WINDOW);
-        cb_wait_front(CB_Q, HEADS * DT);
-        cb_wait_front(CB_X, HEADS * NEAR_IN);
-        cb_wait_front(CB_SINK, HEADS);
-        cb_reserve_back(CB_ACC, HEADS * VT);
-        for (uint32_t k = keys.lo; k < keys.hi;) {
-            const uint32_t end = chunk_end(keys, k);
-            const bool near = k >= keys.near;
-            cb_wait_front(CB_K, DT * CHUNK);
-            cb_wait_front(CB_V, VT * CHUNK);
-            for (uint32_t h = 0; h < HEADS; ++h) {
-                // the table's last column is the tile of the query itself
-                score(h, end - k, near, near ? k + WINDOW - keys.hi : 0);
-                accumulate(h, end - k, k == keys.lo);
-            }
-            cb_pop_front(CB_K, DT * CHUNK);
-            cb_pop_front(CB_V, VT * CHUNK);
-            k = end;
-        }
-        cb_push_back(CB_ACC, HEADS * VT);
-        cb_wait_front(CB_ACC, HEADS * VT);
+    const uint32_t part = unit % PARTS * sizeof(Part) / 4;
+    const uint32_t count = read_tile_value(CB_PARTS, 0, part + 5);
+    if (count == 0) {
+        return;
+    }
+    const Keys keys =
+        keys_of(read_tile_value(CB_PARTS, 0, part + 1), read_tile_value(CB_PARTS, 0, part + 4), count, shard);
+    if (keys.lo == keys.hi) {
+        return;
+    }
+    cb_wait_front(CB_TABLE, NEAR_IN * WINDOW);
+    cb_wait_front(CB_Q, HEADS * DT);
+    cb_wait_front(CB_X, HEADS * NEAR_IN);
+    cb_wait_front(CB_SINK, HEADS);
+    cb_reserve_back(CB_ACC, SUMS);
+    for (uint32_t k = keys.lo; k < keys.hi;) {
+        const uint32_t end = chunk_end(keys, k);
+        const bool near = k >= keys.near;
+        cb_wait_front(CB_K, DT * CHUNK);
+        cb_wait_front(CB_V, VT * CHUNK);
         for (uint32_t h = 0; h < HEADS; ++h) {
-            finish(h);
+            score(h, end - k, near, near ? k - keys.column0 : 0);
+            accumulate(h, end - k, k == keys.lo);
         }
-        cb_pop_front(CB_ACC, HEADS * VT);
-        cb_pop_front(CB_Q, HEADS * DT);
-        cb_pop_front(CB_X, HEADS * NEAR_IN);
-        cb_pop_front(CB_SINK, HEADS);
-        if (SINGLE) {
-            cb_pop_front(CB_TABLE, NEAR_IN * WINDOW);
+        cb_pop_front(CB_K, DT * CHUNK);
+        cb_pop_front(CB_V, VT * CHUNK);
+        k = end;
+    }
+    for (uint32_t round = 0; (1u << round) < SHARDS && (shard >> round & 1) == 0; ++round) {
+        if (receives(shard, round, keys.jobs)) {
+            add_sums();
         }
+    }
+    cb_push_back(CB_ACC, SUMS);
+    if (shard != 0) {
+        return;  // the writer sends them
+    }
+    cb_wait_front(CB_ACC, SUMS);
+    for (uint32_t h = 0; h < HEADS; ++h) {
+        finish(h);
     }
 }

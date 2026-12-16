@@ -2,9 +2,13 @@
 
 Prefill and decode run the same code. A pass is a tile tensor of rows, and a `Pass` says which
 position of which sequence every row holds. A prefill pass holds consecutive positions of one sequence.
-A decode step holds one position of every sequence, sequence b in row b.
+A decode step holds up to `step_rows` consecutive positions of every lane, lane b from row b * step_rows on, so it can
+verify drafts. A lane is where a running sequence keeps its state.
 
-Both chips compute the attention. Each chip holds half of every expert and they add their halves.
+Each chip holds half of the attention heads and half of every expert, and the chips add their halves.
+
+Nothing needs a repair when a step wrote positions that are then rejected: the keys, the values and the inputs
+of the convolutions are stored by position, and the next step overwrites them.
 
 Names follow `reference.py`, which explains the architecture.
 """
@@ -13,6 +17,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import torch
 import ttnn
@@ -30,31 +35,33 @@ from tt_models.common.ops.norm import gamma_tile_row, rms_norm
 from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.routed_experts import routed_experts
-from tt_models.common.ops.router import route
+from tt_models.common.ops.router import route, route_rows
 from tt_models.common.timeline import scope
+from tt_models.models.inkling2.cache import KvPool
 from tt_models.models.inkling2.checkpoint import Checkpoint
 from tt_models.models.inkling2.config import Visit
 from tt_models.models.inkling2.ops.attend import (
     KV,
-    Part,
-    Ring,
+    STEP_ROWS,
+    Cache,
     attend,
     distance_table,
-    parts_page,
-    span,
-    step,
     store,
 )
-from tt_models.models.inkling2.ops.convolve import convolve_step
+from tt_models.models.inkling2.ops.convolve import TAPS, convolve, state_shape
+from tt_models.models.inkling2.ops.parts import (
+    Span,
+    parts_page,
+    prefill_parts,
+    step_parts,
+)
 from tt_models.models.inkling2.ops.read import Message, Read, read
-from tt_models.models.inkling2.ops.rows import from_rows, spread, to_rows
+from tt_models.models.inkling2.ops.rows import from_rows, to_rows
 
 PASS_ROWS = 256  # most rows of a prefill pass
-WIDTH = 4  # taps of every convolution: this token and the LAGS before it
-LAGS = WIDTH - 1
-STATE = LAGS * TILE  # rows of a convolution state: row (lag - 1) * 32 + slot
-MAX_SLOTS = 16
+MAX_STEP = 16  # most rows of a decode step: `read` keeps its numbers in one tile face
 EPSILON = 1e-6
+FEATURES = (5, 23, 41)  # visits before which the drafter reads the residual stream
 GATES = (
     "attn",
     "k",
@@ -68,67 +75,22 @@ BF16, F32, RM = ttnn.bfloat16, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 
 
-def history(
-    parts: list[Part], rows: int, start: int, end: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select the convolution inputs of a prefill pass from [state rows | pass rows].
-
-    Returns [4 T, 96 + T], the rows that each token reads at lags 0 to 3, and [96, 96 + T], the next state.
-    """
-    slot, base = parts[0].slot, start // TILE * TILE
-    reads = torch.zeros(WIDTH * rows, STATE + rows)
-    keep = torch.eye(STATE, STATE + rows)
-    keep[slot::TILE] = 0
-
-    def source(position: int) -> int | None:
-        if position < 0:
-            return None
-        if position >= start:
-            return STATE + position - base
-        return (start - position - 1) * TILE + slot
-
-    for position in range(start, end):
-        for lag in range(WIDTH):
-            if (column := source(position - lag)) is not None:
-                reads[lag * rows + position - base, column] = 1
-    for lag in range(1, WIDTH):
-        if (column := source(end - lag)) is not None:
-            keep[(lag - 1) * TILE + slot, column] = 1
-    return reads, keep
-
-
-def step_history(positions: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
-    """Like `history`, for a decode step of one tile row."""
-    reads = torch.zeros(WIDTH * TILE, STATE + TILE)
-    keep = torch.eye(STATE, STATE + TILE)
-    for slot, position in enumerate(positions):
-        if position < 0:
-            continue
-        reads[slot, STATE + slot] = 1
-        for lag in range(1, WIDTH):
-            older = (lag - 1) * TILE + slot
-            if position >= lag:
-                reads[lag * TILE + slot, older] = 1
-            keep[older] = 0
-            keep[older, STATE + slot if lag == 1 else older - TILE] = 1
-    return reads, keep
-
-
 @dataclass
 class Pass:
     """The device inputs of a pass, besides its embeddings."""
 
     parts: ttnn.Tensor  # the records of kernels/rows.hpp
-    reads: ttnn.Tensor
-    keep: ttnn.Tensor
     tau: ttnn.Tensor  # [1, 1, T, 1]: the score scale of the global layers
     rows: int
-    users: int | None  # of a decode step
+    step_rows: int | None  # rows per lane of a decode step
+    positions: ttnn.Tensor | None = (
+        None  # int32 [1, 1, 1, 32] of a step, -1 for idle rows
+    )
 
     @property
     def memory(self) -> ttnn.MemoryConfig:
         """Where the residual stream lies."""
-        return DRAM if self.users is None else ttnn.L1_MEMORY_CONFIG
+        return DRAM if self.step_rows is None else ttnn.L1_MEMORY_CONFIG
 
 
 class Norm:
@@ -258,35 +220,11 @@ def mix(sources: list[ttnn.Tensor], queries: ttnn.Tensor) -> list[ttnn.Tensor]:
     ]
 
 
-class Convolution:
-    """A causal convolution over four tokens, and the state of every visit that uses it."""
-
-    def __init__(self, taps: ttnn.Tensor, state: ttnn.Tensor) -> None:
-        """taps [1, 4, 1, C] by lag. state [1, 1, 96, C]."""
-        self.taps = taps
-        self.state = state
-
-    def __call__(
-        self, x: ttnn.Tensor, at: Pass, change: ttnn.Tensor | None = None
-    ) -> ttnn.Tensor:
-        """Convolve x [1, 1, T, C] and advance the state. change [1, 4, T, C] adds to the taps."""
-        if at.users is not None and change is None:
-            return convolve_step(x, self.state, self.taps, at.parts)
-        window = ttnn.concat([self.state, x], 2, memory_config=DRAM)
-        kwargs = {"compute_kernel_config": HIFI3, "memory_config": DRAM, "dtype": BF16}
-        lags = ttnn.matmul(at.reads, window, **kwargs)
-        lags = ttnn.reshape(lags, [1, WIDTH, at.rows, x.shape[3]])
-        taps = self.taps if change is None else ttnn.add(change, self.taps)
-        out = weighted(lags, taps, at.memory)
-        ttnn.matmul(at.keep, window, optional_output_tensor=self.state, **kwargs)
-        return out
-
-
 class Layer:
     """The weights of a layer."""
 
     def __init__(
-        self, i: int, ckpt: Checkpoint, load: WeightLoader, op: FeedForwardOp
+        self, i: int, ckpt: Checkpoint, load: WeightLoader, op: FeedForwardOp, tp: int
     ) -> None:
         """Upload the weights, or read them from the cache."""
         self.index = i
@@ -303,7 +241,7 @@ class Layer:
             name: str,
             build: Callable[[], torch.Tensor],
             dtype: ttnn.DataType = BF16,
-            **kwargs: ttnn.Layout,
+            **kwargs: Any,
         ) -> ttnn.Tensor:
             return load.put(f"L{i}.{name}", build, dtype, **kwargs)
 
@@ -322,8 +260,13 @@ class Layer:
         ] * (3 if self.local else 1)
         self.mlp_norm = Norm(put, "mlp_norm", lambda: get(p + "mlp_norm.weight"))
 
-        # One projection gives the queries, r, the sinks and the gates. Each head's r and sink
-        # fill a tile column of their own.
+        def by_chip(*parts: torch.Tensor) -> torch.Tensor:
+            """Columns for `shard_dim` 3: every chip's share of each part side by side."""
+            shares = zip(*(part.chunk(tp, -1) for part in parts), strict=True)
+            return torch.cat([x for share in shares for x in share], -1)
+
+        # One projection gives the queries, the gates, r and the sinks of a chip's heads. Each head's
+        # r and sink fill a tile column of their own.
         def from_q() -> torch.Tensor:
             a = p + "attn."
             q = get(a + "wq_du.weight") * get(a + "q_l2_clip.scale").view(-1, 1)
@@ -334,16 +277,27 @@ class Layer:
                 torch.nn.functional.pad(t, (0, 0, 0, TILE - t.shape[1])).flatten(0, 1)
                 for t in (r, sink)
             )
-            return torch.cat([q, get(a + "gate_attn.weight"), r, sink]).T[None, None]
+            parts = (q, get(a + "gate_attn.weight"), r, sink)
+            return by_chip(*(part.T for part in parts))[None, None]
 
-        self.w_q = put("w_q", from_q, KV)
+        self.w_q = put("w_q_split", from_q, KV, shard_dim=3)
         self.w_k, self.w_v = (
-            put(f"w_{s}", lambda s=s: get(f"{p}attn.w{s}_dv.weight").T[None, None], KV)
+            put(
+                f"w_{s}_split",
+                lambda s=s: get(f"{p}attn.w{s}_dv.weight").T[None, None],
+                KV,
+                shard_dim=3,
+            )
             for s in "kv"
         )
-        self.w_o = put("w_o", lambda: get(p + "attn.wo_ud.weight").T[None, None], KV)
+        self.w_o = put(
+            "w_o_split",
+            lambda: get(p + "attn.wo_ud.weight").T[None, None],
+            KV,
+            shard_dim=2,
+        )
         self.table = put(
-            "distance_table",
+            "distance_table_steps",
             lambda: distance_table(
                 get(p + "attn.rel_logits_proj.proj"), local=self.local
             )[None, None],
@@ -352,34 +306,31 @@ class Layer:
 
         def static(name: str) -> torch.Tensor:
             # the checkpoint has the oldest token first
-            return taps(get(name).squeeze(1).flip(1).T, WIDTH + 1)
+            return taps(get(name).squeeze(1).flip(1).T, TAPS + 1)
 
-        if self.local:
-            self.kv_taps = put(
-                "kv_taps",
-                lambda: torch.cat(
-                    [static(f"{p}attn.{s}_sconv.weight") for s in "kv"], -1
-                ),
-            )
-            self.w_change: list[ttnn.Tensor] | None = None
-        else:
-            self.kv_taps = put(
-                "kv_taps",
-                lambda: torch.cat(
-                    [
-                        taps(get(f"{p}attn.{s}_sconv.static_w"), 2 * WIDTH + 1)
-                        for s in "kv"
-                    ],
-                    -1,
-                ),
-            )
-            self.w_change = [
-                put(
-                    f"w_change_{s}",
-                    lambda s=s: get(f"{p}attn.{s}_sconv.weight_proj").T[None, None],
-                )
+        terms = 2 * TAPS + 1  # of a convolution whose taps change with the token
+
+        def kv_taps() -> torch.Tensor:
+            if self.local:
+                return by_chip(*(static(f"{p}attn.{s}_sconv.weight") for s in "kv"))
+            names = [f"{p}attn.{s}_sconv.static_w" for s in "kv"]
+            return by_chip(*(taps(get(name), terms) for name in names))
+
+        def change(stream: str) -> torch.Tensor:
+            # A chip's output has 4 columns per head, the keys' heads first. Either stream fills its half.
+            w = get(f"{p}attn.{stream}_sconv.weight_proj").T * terms**-0.5
+            empty = torch.zeros_like(w)
+            return by_chip(*((w, empty) if stream == "k" else (empty, w)))[None, None]
+
+        self.kv_taps = put("kv_taps_split", kv_taps, shard_dim=3)
+        self.w_change = (
+            None
+            if self.local
+            else [
+                put(f"w_change_{s}_split", lambda s=s: change(s), shard_dim=3)
                 for s in "kv"
             ]
+        )
         self.attn_taps = put("attn_taps", lambda: static(p + "attn_sconv.weight"))
         self.mlp_taps = put("mlp_taps", lambda: static(p + "mlp_sconv.weight"))
 
@@ -455,56 +406,44 @@ def taps(w: torch.Tensor, terms: int) -> torch.Tensor:
     """[4, C] by lag -> the factors [1, 4, 1, C] of a convolution with a residual path."""
     w = w.clone()
     w[0] += 1
-    return (w * terms**-0.5).view(1, WIDTH, 1, -1)
+    return (w * terms**-0.5).view(1, TAPS, 1, -1)
 
 
 class VisitState:
-    """What a visit keeps of every sequence: its keys and values and the last inputs of its convolutions."""
+    """The latest inputs of a visit's convolutions (kernels/convolve.hpp)."""
 
     def __init__(
-        self, layer: Layer, mesh: ttnn.MeshDevice, slots: int, tokens: int
+        self, layer: Layer, mesh: ttnn.MeshDevice, lanes: int, snapshots: int
     ) -> None:
-        """Reserve it for `slots` sequences of up to `tokens` positions."""
+        """Reserve it for the lanes and the snapshots."""
         cfg = layer.cfg
-        if layer.local:
-            tokens = min(tokens, cfg.sliding_window_size + TILE + PASS_ROWS)
-        self.ring = Ring.allocate(
-            mesh,
-            slots,
-            cfg.num_key_value_heads,
-            tokens,
-            cfg.head_dim,
-            local=layer.local,
-        )
 
         def state(channels: int) -> ttnn.Tensor:
-            return ttnn.zeros(
-                [1, 1, STATE, channels], BF16, ttnn.TILE_LAYOUT, mesh, DRAM
-            )
+            shape = state_shape(lanes, snapshots, channels)
+            return ttnn.zeros(shape, BF16, ttnn.TILE_LAYOUT, mesh, DRAM)
 
-        kv = 2 * cfg.num_key_value_heads * cfg.head_dim
-        self.kv = Convolution(layer.kv_taps, state(kv))
-        self.attn = Convolution(layer.attn_taps, state(cfg.hidden_size))
-        self.mlp = Convolution(layer.mlp_taps, state(cfg.hidden_size))
+        heads = 2 * cfg.num_key_value_heads // mesh.get_num_devices()
+        self.kv = state(heads * cfg.head_dim)
+        self.attn = state(cfg.hidden_size)
+        self.mlp = state(cfg.hidden_size)
 
 
 class Inkling2:
-    """The text model with a fixed number of sequence slots."""
+    """The text model with a fixed number of lanes."""
 
     def __init__(
         self,
         mesh: ttnn.MeshDevice,
         ckpt: Checkpoint,
         cache_root: Path = Path("cache"),
-        slots: int = 4,
+        lanes: int = 4,
         max_tokens: int = 8192,
-        visits: int | None = None,
+        snapshots: int = 0,
     ) -> None:
-        """Load the weights and reserve the sequences' memory. visits: stop after so many."""
-        if slots > MAX_SLOTS:
-            raise ValueError(f"at most {MAX_SLOTS} slots")
-        self.mesh, self.slots = mesh, slots
-        self.max_tokens = max_tokens = -(-max_tokens // TILE) * TILE
+        """Load the weights and reserve the state of the convolutions. `reserve` adds the KV cache."""
+        self.mesh, self.lanes, self.snapshots = mesh, lanes, snapshots
+        self.max_tokens = max_tokens
+        self.pool: KvPool | None = None
         self.cfg = cfg = ckpt.config
         self.place = place = Placement(mesh)
         tp = mesh.get_num_devices()
@@ -518,20 +457,21 @@ class Inkling2:
             ttnn.MathFidelity.LoFi,
             gate_cap=cfg.mlp_gate_softcap,
         )
-        self.visits = cfg.visits[:visits]
+        self.visits = cfg.visits
         self.layers = {
-            i: Layer(i, ckpt, load, self.op)
+            i: Layer(i, ckpt, load, self.op, tp)
             for i in sorted({v.layer for v in self.visits})
         }
         self.states = [
-            VisitState(self.layers[v.layer], mesh, slots, max_tokens)
+            VisitState(self.layers[v.layer], mesh, lanes, snapshots)
             for v in self.visits
         ]
+        # What the drafter reads of a pass, when a list is set: the residual stream before some visits.
+        self.features: list[ttnn.Tensor] | None = None
         self.ones = self.put(torch.ones(1, 1, TILE, TILE), KV)
         self.route_scale = self.put(
             torch.full((1, 1, 1, cfg.n_routed_experts), cfg.route_scale), layout=RM
         )
-        self.head_change = self._head_change()
         self.output_query = load.put(
             "output_query",
             lambda: query_columns(
@@ -572,18 +512,19 @@ class Inkling2:
             memory_config=None if host else DRAM,
         )
 
-    def _head_change(self) -> ttnn.Tensor:
-        """[1, 4, 64, 2048]: spread each head's change of a tap over the head's channels."""
-        cfg = self.cfg
-        heads, dim = 2 * cfg.num_key_value_heads, cfg.head_dim
-        out = torch.zeros(1, WIDTH, heads * WIDTH, heads * dim)
-        for lag in range(WIDTH):
-            for h in range(heads):
-                out[0, lag, h * WIDTH + lag, h * dim : (h + 1) * dim] = 1
-        return self.put(out * (2 * WIDTH + 1) ** -0.5)
+    def reserve(self, blocks: int) -> KvPool:
+        """Allocate the KV cache."""
+        self.pool = KvPool(self.mesh, self.cfg, self.lanes, self.max_tokens, blocks)
+        return self.pool
 
-    def logits(self, hidden: ttnn.Tensor, row: int) -> torch.Tensor:
-        """Soft-capped logits of the real vocabulary for a row of a pass's output."""
+    def reserve_all(self) -> None:
+        """Allocate a KV cache that holds `max_tokens` positions of every lane, without vLLM."""
+        window = self.cfg.sliding_window_size + PASS_ROWS
+        blocks = KvPool.needed(self.cfg, self.lanes, self.max_tokens, window)
+        self.reserve(blocks).assign(self.max_tokens, window)
+
+    def logits(self, hidden: ttnn.Tensor, row: int, count: int = 1) -> torch.Tensor:
+        """Soft-capped logits [count, V] of the real vocabulary for rows of a pass that share a tile."""
         tile = row // TILE * TILE
         rows = ttnn.slice(
             hidden,
@@ -597,7 +538,10 @@ class Inkling2:
             out, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=-1)
         )
         cap = self.cfg.final_logit_softcapping
-        logits = host.float()[0, 0, row - tile, : self.cfg.unpadded_vocab_size]
+        first = row - tile
+        logits = host.float()[
+            0, 0, first : first + count, : self.cfg.unpadded_vocab_size
+        ]
         return torch.tanh(logits / cap) * cap
 
     # -- passes ------------------------------------------------------------------
@@ -615,23 +559,30 @@ class Inkling2:
             1, 1, -1, 1
         )
 
-    def prefill(self, slot: int, ids: torch.Tensor, start: int = 0) -> ttnn.Tensor:
+    def prefill(
+        self,
+        lane: int,
+        ids: torch.Tensor,
+        start: int = 0,
+        resume: int = -1,
+        save: int = -1,
+        save_at: int = 0,
+    ) -> ttnn.Tensor:
         """Compute positions [start, start + len(ids)) of a sequence whose state ends at `start`.
 
-        At most a pass. Returns the output [1, 1, T, H], whose row 0 is position start // 32 * 32.
+        At most a pass. resume: continue from this snapshot and not from what the lane holds. save: the
+        snapshot to take at position `save_at` of the pass. Returns the output [1, 1, T, H], whose row 0 is
+        position start // 32 * 32.
         """
         base, end = start // TILE * TILE, start + len(ids)
         rows = -(-(end - base) // TILE) * TILE
         if rows > PASS_ROWS or end > self.max_tokens:
             raise ValueError(f"positions [{start}, {end}) do not fit a pass")
-        parts = span(slot, start, end)
+        span = Span(lane, start, len(ids), start - base, resume, save, save_at)
         padded = torch.zeros(rows, dtype=torch.long)
         padded[start - base : end - base] = ids
-        reads, keep = history(parts, rows, start, end)
         at = Pass(
-            self.put(parts_page(parts), ttnn.uint32, RM),
-            self.put(reads[None, None]),
-            self.put(keep[None, None]),
+            self.put(parts_page(prefill_parts(span)), ttnn.uint32, RM),
             self.put(self.tau(torch.arange(base, base + rows))),
             rows,
             None,
@@ -643,7 +594,10 @@ class Inkling2:
         cfg = self.cfg
         stream = Stream(x, self.unit)
         prelude, bank = stream, None
-        for visit, state in zip(self.visits, self.states, strict=True):
+        assert self.pool is not None, "reserve the KV cache first"
+        for visit, state, cache in zip(
+            self.visits, self.states, self.pool.visits, strict=True
+        ):
             if visit.layer == cfg.core_start:
                 if visit.loop == 0:
                     prelude = Stream(stream.partial, self.unit, list(stream.blocks))
@@ -652,8 +606,10 @@ class Inkling2:
                     stream = Stream(prelude.partial, self.unit, list(prelude.blocks))
             if visit.layer == cfg.core_end:
                 bank = None
+            if self.features is not None and visit.number in FEATURES:
+                self.features.append(ttnn.clone(stream.partial))
             with scope(f"visit {visit.number}"):
-                self._visit(visit, state, stream, bank, at)
+                self._visit(visit, state, cache, stream, bank, at)
         with scope("output"):
             return self.norm(mix(stream.sources(), self.output_query)[0])
 
@@ -661,19 +617,20 @@ class Inkling2:
         self,
         visit: Visit,
         state: VisitState,
+        cache: Cache,
         stream: Stream,
         bank: list[ttnn.Tensor] | None,
         at: Pass,
     ) -> None:
         cfg, layer = self.cfg, self.layers[visit.layer]
         messages = None
-        if bank is not None and at.users is None:
+        if bank is not None and at.step_rows is None:
             messages = mix(bank, layer.messages)
         with scope("read"):
             if layer.attn_queries is None:
                 inputs = [layer.attn_norms[0](stream.partial)] * 3
-            elif at.users is not None:
-                inputs = self._read(layer, stream, bank, at.users)
+            elif at.step_rows is not None:
+                inputs = self._read(layer, stream, bank, self.live(at))
             else:
                 reads = mix(stream.sources(), layer.attn_queries)
                 reads = reads * (3 // len(reads))
@@ -686,23 +643,40 @@ class Inkling2:
                     norm(x) for x, norm in zip(reads, layer.attn_norms, strict=True)
                 ]
         with scope("attention"):
-            attended = state.attn(self.attention(layer, state, inputs, at), at)
+            out = self.attention(layer, state, cache, inputs, at)
+            attended = self.convolve(out, state.attn, layer.attn_taps, at)
         if visit.layer % cfg.n_layers_per_attn_res_block == 0:
             stream.blocks.append(self.unit(stream.partial))
             stream.partial = attended
         else:
             stream.partial = ttnn.add(stream.partial, attended, memory_config=at.memory)
         with scope("read"):
-            if at.users is not None:
-                x = self._read(layer, stream, bank, at.users, mlp=True)[0]
+            if at.step_rows is not None:
+                x = self._read(layer, stream, bank, self.live(at), mlp=True)[0]
             else:
                 x = mix(stream.sources(), layer.mlp_query)[0]
                 if messages is not None:
                     x = self._blend(layer, "mlp", x, messages[3])
                 x = layer.mlp_norm(x)
         with scope("experts"):
-            out = state.mlp(self.experts(layer, x, at), at)
+            out = self.experts(layer, x, at)
+            out = self.convolve(out, state.mlp, layer.mlp_taps, at)
         stream.partial = ttnn.add(stream.partial, out, memory_config=at.memory)
+
+    def live(self, at: Pass) -> int:
+        """Rows of a decode step."""
+        return self.lanes * (at.step_rows or 0)
+
+    def convolve(
+        self,
+        x: ttnn.Tensor,
+        state: ttnn.Tensor,
+        taps: ttnn.Tensor,
+        at: Pass,
+        change: ttnn.Tensor | None = None,
+    ) -> ttnn.Tensor:
+        """`convolve` with the lanes of the model."""
+        return convolve(x, state, taps, at.parts, self.lanes, change, at.memory)
 
     def _read(
         self,
@@ -752,13 +726,20 @@ class Inkling2:
         return ttnn.add(kept, ttnn.multiply(gain, message))
 
     def attention(
-        self, layer: Layer, state: VisitState, inputs: list[ttnn.Tensor], at: Pass
+        self,
+        layer: Layer,
+        state: VisitState,
+        cache: Cache,
+        inputs: list[ttnn.Tensor],
+        at: Pass,
     ) -> ttnn.Tensor:
         """Attend with the normalized q, k and v inputs. Stores the keys and values."""
-        cfg = self.cfg
+        cfg, tp = self.cfg, self.mesh.get_num_devices()
+        assert self.pool is not None
+        pages, lanes = self.pool.tables, self.lanes
         heads, kv_heads, dim = (
-            cfg.num_attention_heads,
-            cfg.num_key_value_heads,
+            cfg.num_attention_heads // tp,
+            cfg.num_key_value_heads // tp,
             cfg.head_dim,
         )
         xq, xk, xv = inputs
@@ -777,29 +758,36 @@ class Inkling2:
         kv = [linear(xk, layer.w_k), linear(xv, layer.w_v)]
         change = None
         if layer.w_change is not None:
-            change = [
-                linear(x, w) for x, w in zip((xk, xv), layer.w_change, strict=True)
-            ]
-            change = ttnn.repeat(ttnn.concat(change, -1), [1, WIDTH, 1, 1])
-            change = ttnn.matmul(change, self.head_change, compute_kernel_config=HIFI3)
-        kv = state.kv(ttnn.concat(kv, -1, memory_config=DRAM), at, change)
+            change = ttnn.add(
+                *(linear(x, w) for x, w in zip((xk, xv), layer.w_change, strict=True))
+            )
+        kv = self.convolve(
+            ttnn.concat(kv, -1, memory_config=DRAM),
+            state.kv,
+            layer.kv_taps,
+            at,
+            change,
+        )
         kv = split_heads(kv, 2 * kv_heads)
         k = ttnn.slice(kv, [0, 0, 0, 0], [1, kv_heads, at.rows, dim])
         v = ttnn.slice(kv, [0, kv_heads, 0, 0], [1, 2 * kv_heads, at.rows, dim])
         k, v = clip(k, cfg.qk_l2_clip_threshold), rms(v)
-        store(state.ring, ttnn.typecast(k, KV), ttnn.typecast(v, KV), at.parts)
+        store(cache, ttnn.typecast(k, KV), ttnn.typecast(v, KV), at.parts, pages, lanes)
         out = attend(
             q,
             r,
             sink,
-            state.ring,
+            cache,
             layer.table,
             self.ones,
             at.parts,
-            single=at.users is not None,
+            pages,
+            lanes,
+            at.step_rows,
         )
         out = ttnn.experimental.nlp_concat_heads(out, memory_config=DRAM)
-        return linear(ttnn.multiply(out, ttnn.sigmoid(gate)), layer.w_o)
+        out = linear(ttnn.multiply(out, ttnn.sigmoid(gate)), layer.w_o)
+        return pair_reduce(self.place, out)
 
     def experts(self, layer: Layer, x: ttnn.Tensor, at: Pass) -> ttnn.Tensor:
         """Sum each row's experts."""
@@ -808,12 +796,14 @@ class Inkling2:
         keys = ttnn.add(ttnn.sigmoid(logits), layer.router_bias)
         both = ttnn.concat([keys, ttnn.log_sigmoid(logits)], -1, memory_config=DRAM)
         experts, top_k = cfg.n_routed_experts, cfg.num_experts_per_tok
-        routes = route(both, self.route_scale, top_k, ranked=experts, values_at=experts)
-        if at.users is None:
+        kwargs = {"ranked": experts, "values_at": experts}
+        if at.positions is None:
+            routes = route(both, self.route_scale, top_k, **kwargs)
             out = routed_experts(self.op, x, routes, layer.gate_up, layer.down, top_k)
             return pair_reduce(self.place, out)
-        dense = spread(self.place, routes, at.parts, experts, top_k)
-        rows = to_rows(self.place, x, at.users)
+        live = self.live(at)
+        dense = route_rows(both, self.route_scale, at.positions, live, top_k, **kwargs)
+        rows = to_rows(self.place, x, live)
         out = self.op(rows, dense, layer.gate_up, layer.down)
         return from_rows(self.place, out)
 
@@ -826,85 +816,99 @@ def split_heads(x: ttnn.Tensor, heads: int) -> ttnn.Tensor:
 
 
 class Decoder:
-    """The traced decode step of all slots."""
+    """The traced decode step of all lanes, with up to `step_rows` positions of each."""
 
-    def __init__(self, model: Inkling2) -> None:
-        """Allocate the inputs. Every slot starts idle."""
-        self.model = model
-        users = self.users = model.slots
-        self.positions = [-1] * users
+    def __init__(self, model: Inkling2, step_rows: int = 1) -> None:
+        """Allocate the inputs. Every lane starts idle."""
+        self.model, self.step_rows = model, step_rows
+        self.rows = model.lanes * step_rows
+        if self.rows > MAX_STEP or step_rows > STEP_ROWS:
+            raise ValueError(f"{model.lanes} lanes of {step_rows} rows")
         self.inputs = {
             name: model.put(value, dtype, layout)
-            for name, (value, dtype, layout) in self._host([0] * users).items()
-        } | self._history(host=False)
+            for name, (value, dtype, layout) in self._host({}, {}).items()
+        }
         i = self.inputs
-        self.at = Pass(i["parts"], i["reads"], i["keep"], i["tau"], TILE, users)
+        self.at = Pass(i["parts"], i["tau"], TILE, step_rows, i["positions"])
         self.trace: int | None = None
         self.best: ttnn.Tensor | None = None
 
     def _host(
-        self, tokens: list[int]
+        self, tokens: dict[int, list[int]], spans: dict[int, Span]
     ) -> dict[str, tuple[torch.Tensor, ttnn.DataType, ttnn.Layout]]:
-        """The inputs that change with every step."""
+        """The inputs of a step."""
         ids = torch.zeros(TILE, dtype=torch.long)
-        ids[: self.users] = torch.tensor(tokens)
-        positions = torch.zeros(TILE)
-        positions[: self.users] = torch.tensor(self.positions).clamp(min=0)
+        positions = torch.full([TILE], -1, dtype=torch.int32)
+        for lane, span in spans.items():
+            rows = slice(span.row, span.row + span.count)
+            ids[rows] = torch.tensor(tokens[lane])
+            positions[rows] = torch.arange(
+                span.start, span.start + span.count, dtype=torch.int32
+            )
+        parts = step_parts(
+            [
+                spans.get(lane, Span(lane, 0, 0, lane * self.step_rows))
+                for lane in range(self.model.lanes)
+            ]
+        )
         tile = ttnn.TILE_LAYOUT
         return {
             "x": (self.model.embed(ids), BF16, tile),
-            "tau": (self.model.tau(positions), BF16, tile),
-            "parts": (parts_page(step(self.positions)), ttnn.uint32, RM),
-        }
-
-    def _history(self, *, host: bool) -> dict[str, ttnn.Tensor]:
-        """The selections of the convolutions, which change when a slot starts or stops."""
-        reads, keep = step_history(self.positions)
-        return {
-            "reads": self.model.put(reads[None, None], host=host),
-            "keep": self.model.put(keep[None, None], host=host),
+            "tau": (self.model.tau(positions.clamp(min=0)), BF16, tile),
+            "positions": (positions.view(1, 1, 1, -1), ttnn.int32, RM),
+            "parts": (parts_page(parts), ttnn.uint32, RM),
         }
 
     def _graph(self) -> ttnn.Tensor:
         hidden = self.model.forward(self.inputs["x"], self.at)
         with scope("head"):
-            rows = to_rows(self.model.place, hidden, self.users)
+            rows = to_rows(self.model.place, hidden, self.rows)
             return self.model.lm_head(rows, self.model.unembed)
 
     def capture(self) -> None:
-        """Compile the step, then record it. Every slot must be idle."""
-        assert max(self.positions) < 0
+        """Compile the step, then record it. Every lane must be idle."""
         self._graph()
         mesh = self.model.mesh
         self.trace = ttnn.begin_trace_capture(mesh, cq_id=0)
         self.best = self._graph()
         ttnn.end_trace_capture(mesh, self.trace, cq_id=0)
 
-    def step(self, tokens: list[int], positions: list[int]) -> list[int]:
-        """Feed a token at a position to every slot, -1 for an idle one. Returns the best next tokens."""
-        near = [0 <= p < LAGS for p in (*positions, *self.positions)]
-        changed = [p < 0 for p in positions] != [p < 0 for p in self.positions]
-        self.positions = list(positions)
-        updates = {
-            name: self.model.put(value, dtype, layout, host=True)
-            for name, (value, dtype, layout) in self._host(tokens).items()
+    def step(
+        self,
+        tokens: dict[int, list[int]],
+        starts: dict[int, int],
+        snapshots: dict[int, tuple[int, int, int]] | None = None,
+    ) -> dict[int, list[int]]:
+        """Feed every lane its tokens from its start on. Returns the best token after each of them.
+
+        snapshots: (resume, save, save_at) of a lane, see `Inkling2.prefill`.
+        """
+        extra = snapshots or {}
+        spans = {
+            lane: Span(
+                lane,
+                starts[lane],
+                len(ids),
+                lane * self.step_rows,
+                *extra.get(lane, ()),
+            )
+            for lane, ids in tokens.items()
         }
-        if changed or any(near):
-            updates |= self._history(host=True)
-        for name, value in updates.items():
-            ttnn.copy_host_to_device_tensor(value, self.inputs[name])
+        for name, (value, dtype, layout) in self._host(tokens, spans).items():
+            host = self.model.put(value, dtype, layout, host=True)
+            ttnn.copy_host_to_device_tensor(host, self.inputs[name])
         if self.trace is None:
             self.best = self._graph()
         else:
             ttnn.execute_trace(self.model.mesh, self.trace, cq_id=0, blocking=False)
         assert self.best is not None
-        # every chip's best (logit bits, token) of each user
+        # every chip's best (logit bits, token) of each row
         pairs = torch.stack(
             [
-                ttnn.to_torch(t).to(torch.int64).view(-1, 2)[: self.users]
+                ttnn.to_torch(t).to(torch.int64).view(-1, 2)[: self.rows]
                 for t in ttnn.get_device_tensors(self.best)
             ]
         )
         values = pairs[..., 0].to(torch.int32).view(torch.float32)
-        chip = values.argmax(0)
-        return pairs[chip, torch.arange(self.users), 1].tolist()
+        best = pairs[values.argmax(0), torch.arange(self.rows), 1].tolist()
+        return {lane: best[s.row : s.row + s.count] for lane, s in spans.items()}

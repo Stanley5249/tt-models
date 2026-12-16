@@ -12,34 +12,23 @@ engine, so `tt-scope requests` works on the recording.
 """
 
 import argparse
-import gzip
 import json
 import random
 import statistics
 import time
 from dataclasses import dataclass, field
-from itertools import islice, pairwise
 from pathlib import Path
-from typing import cast
 
 import torch
 import ttnn
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from transformers import AutoTokenizer
 
 from tt_models.common.mesh import open_n300
+from tt_models.common.sessions import Turn, conversation
 from tt_models.models.inkling2.checkpoint import Checkpoint
-from tt_models.models.inkling2.model import LAGS, PASS_ROWS, Decoder, Inkling2
+from tt_models.models.inkling2.model import PASS_ROWS, TILE, Decoder, Inkling2
 
 SESSIONS = Path(__file__).parents[1] / "serve/sessions"
-TILE = 32
-
-
-@dataclass
-class Turn:
-    """One request: the conversation up to `prompt`, then `reply` tokens."""
-
-    prompt: int
-    reply: int
 
 
 @dataclass
@@ -63,38 +52,6 @@ class Agent:
         return f"agent{self.slot}-turn{self.turn}"
 
 
-def conversation(
-    tokenizer: PreTrainedTokenizerBase, path: Path, turns: int
-) -> tuple[torch.Tensor, list[Turn]]:
-    """The tokens of a captured session and its requests."""
-    prompts: list[list[int]] = []
-    replies: list[int] = []
-    with gzip.open(path, "rt") as lines:
-        records = [json.loads(line) for line in islice(lines, turns + 1)]
-    for record in records:
-        messages = record["request"]["messages"]
-        for message in messages:
-            for call in message.get("tool_calls") or []:
-                call["function"]["arguments"] = json.loads(
-                    call["function"]["arguments"]
-                )
-        prompt = tokenizer.apply_chat_template(
-            messages,
-            tools=record["request"].get("tools"),
-            add_generation_prompt=True,
-            tokenize=True,
-            return_dict=False,
-        )
-        prompts.append(cast("list[int]", prompt))
-        replies.append(record["completion_tokens"])
-    for a, b in pairwise(prompts):
-        assert b[: len(a)] == a, "a prompt does not continue the last one"
-    return torch.tensor(prompts[-1]), [
-        Turn(len(a), min(reply, len(b) - len(a)))
-        for a, b, reply in zip(prompts, prompts[1:], replies, strict=False)
-    ]
-
-
 class Events:
     """The events of a serving engine, when a flight recorder runs."""
 
@@ -116,7 +73,7 @@ class Events:
             )
 
 
-def run(  # noqa: PLR0912 - one loop, as in an engine
+def run(
     model: Inkling2, decoder: Decoder, agents: list[Agent], tool_time: float
 ) -> dict[str, float]:
     """Serve all turns of all agents."""
@@ -169,10 +126,10 @@ def run(  # noqa: PLR0912 - one loop, as in an engine
                 first_token(agent)
             agent.done = end
         if batch:
-            positions, tokens = [-1] * model.slots, [0] * model.slots
-            for a in batch:
-                positions[a.slot], tokens[a.slot] = a.done, int(a.ids[a.done])
-            decoder.step(tokens, positions)
+            decoder.step(
+                {a.slot: [int(a.ids[a.done])] for a in batch},
+                {a.slot: a.done for a in batch},
+            )
             steps += 1
             for a in batch:
                 a.done += 1
@@ -242,10 +199,11 @@ def main() -> None:
         model = Inkling2(
             mesh, checkpoint, args.cache, args.agents, max_tokens=args.max_tokens
         )
+        model.reserve_all()
         decoder = Decoder(model)
         decoder.capture()
         for rows in range(TILE, PASS_ROWS + 1, TILE):  # compile every pass size
-            model.logits(model.prefill(0, agents[0].ids[: rows - LAGS]), 0)
+            model.logits(model.prefill(0, agents[0].ids[:rows]), 0)
         print(json.dumps(run(model, decoder, agents, args.tool_time)), flush=True)
 
 

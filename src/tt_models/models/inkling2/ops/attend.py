@@ -1,7 +1,6 @@
-"""Relative attention, and the key/value rings it reads. Prefill and decode share both programs."""
+"""Relative attention, and the paged keys and values it reads. Prefill and decode share both programs."""
 
 from dataclasses import dataclass
-from typing import NamedTuple
 
 import torch
 import ttnn
@@ -15,36 +14,39 @@ from tt_models.common.ops.program import (
     grid_cores,
 )
 from tt_models.models.inkling2.ops import kernel
+from tt_models.models.inkling2.ops.parts import RECORD, TILE
 
-TILE = 32
 KV = ttnn.bfloat8_b
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 CHUNK = 8  # key tiles per step: what dest holds
 EXTENT = 1024  # distances with a learned bias, and the window of the local layers
-WINDOW = (
-    EXTENT // TILE + 1
-)  # key tiles that the queries of one tile can reach within the extent
-RECORD = 8  # words of a record in kernels/rows.hpp
+WINDOW = EXTENT // TILE + 2  # key tiles that the table covers, see kernels/attend.hpp
+STEP_ROWS = 8  # most rows per lane of a decode step
+PLACES = (
+    TILE + STEP_ROWS
+)  # places of a query: a step's rows may reach into the next tile
+BLOCK = 64  # positions of a block
+CORES = 64
 MASKED = -200.0  # exp of any score plus this is zero
 
 
 def distance_table(bias: torch.Tensor, *, local: bool) -> torch.Tensor:
     """The table of kernels/attend.hpp from the bias vectors [D, extent].
 
-    Its matmul with the diagonal of r and an identity adds to the score of query row i and key column
-    c of the window the bias for their distance, and a large negative number where the row must
+    Its matmul with the diagonal of r and an identity adds to the score of query place i and key column
+    c of the window the bias for their distance, and a large negative number where the query must
     not read the column.
     """
     d_rel, extent = bias.shape
-    inner = TILE * d_rel
-    out = torch.zeros(inner + TILE, WINDOW * TILE)
+    inner = PLACES * d_rel
+    out = torch.zeros(inner + 2 * TILE, WINDOW * TILE)
     keys = torch.arange(WINDOW * TILE)
-    for row in range(TILE):
-        distance = (WINDOW - 1) * TILE + row - keys
+    for place in range(PLACES):
+        distance = (WINDOW - 2) * TILE + place - keys
         near = (distance >= 0) & (distance < extent)
-        out[row * d_rel : (row + 1) * d_rel, near] = bias[:, distance[near]].float()
+        out[place * d_rel : (place + 1) * d_rel, near] = bias[:, distance[near]].float()
         hidden = ~near if local else distance < 0
-        out[inner + row, hidden] = MASKED
+        out[inner + place, hidden] = MASKED
     return transposed_tiles(out)
 
 
@@ -56,80 +58,16 @@ def transposed_tiles(x: torch.Tensor) -> torch.Tensor:
 
 
 @dataclass(frozen=True)
-class Ring:
-    """The keys and values of one visit: `slots` sequences with `tokens` positions each.
+class Cache:
+    """The keys and values of one visit: [blocks, heads, BLOCK, dim] each, see kernels/paged.hpp.
 
-    Position p lies in row p % tokens. Both tensors are [slots, heads, tokens, dim].
+    Page tables are one uint32 tensor [1, 1, groups * lanes, blocks of a sequence]. `group` is the visit's.
     """
 
     k: ttnn.Tensor
     v: ttnn.Tensor
+    group: int
     local: bool
-
-    @classmethod
-    def allocate(
-        cls,
-        mesh: ttnn.MeshDevice,
-        slots: int,
-        heads: int,
-        tokens: int,
-        dim: int,
-        *,
-        local: bool,
-    ) -> "Ring":
-        """Reserve the memory. It starts with whatever the memory held."""
-        shape = ttnn.Shape([slots, heads, tokens, dim])
-        k, v = (
-            ttnn.allocate_tensor_on_device(shape, KV, ttnn.TILE_LAYOUT, mesh, DRAM)
-            for _ in range(2)
-        )
-        return cls(k, v, local)
-
-    @property
-    def tiles(self) -> int:
-        """Tile rows per head."""
-        return self.k.shape[2] // TILE
-
-
-class Part(NamedTuple):
-    """Rows of a pass that lie in one tile row of a sequence (see kernels/rows.hpp)."""
-
-    slot: int
-    position: int  # tile row of the sequence
-    tile: int  # tile row of the pass
-    first: int  # first row in that tile
-    to: int  # first row in the sequence's tile
-    count: int
-
-
-def span(slot: int, start: int, end: int) -> list[Part]:
-    """The parts of a prefill pass over positions [start, end), whose row 0 is at start // 32 * 32."""
-    base = start // TILE
-    return [
-        Part(
-            slot,
-            tile,
-            tile - base,
-            first := max(start - tile * TILE, 0),
-            first,
-            min(end - tile * TILE, TILE) - first,
-        )
-        for tile in range(base, -(-end // TILE))
-    ]
-
-
-def step(positions: list[int]) -> list[Part]:
-    """The parts of a decode step, where row b holds the next token of slot b. -1 marks an idle one."""
-    return [
-        Part(b, max(p, 0) // TILE, b // TILE, b % TILE, max(p, 0) % TILE, int(p >= 0))
-        for b, p in enumerate(positions)
-    ]
-
-
-def parts_page(parts: list[Part]) -> torch.Tensor:
-    """The records as one row-major uint32 page."""
-    rows = [[*part, 0, 0] for part in parts]
-    return torch.tensor(rows, dtype=torch.int32).reshape(1, 1, 1, -1)
 
 
 def split(work: int, mesh: ttnn.MeshDevice) -> list[tuple[ttnn.CoreCoord, int, int]]:
@@ -140,7 +78,19 @@ def split(work: int, mesh: ttnn.MeshDevice) -> list[tuple[ttnn.CoreCoord, int, i
     return [(c, a, b - a) for c, a, b in zip(cores, [0, *ends], ends, strict=False)]
 
 
-def store(ring: Ring, k: ttnn.Tensor, v: ttnn.Tensor, parts: ttnn.Tensor) -> None:
+def scratch(pages: ttnn.Tensor) -> int:
+    """Bytes of a buffer for a row of a page table."""
+    return pages.shape[3] * 4 + 64
+
+
+def store(
+    cache: Cache,
+    k: ttnn.Tensor,
+    v: ttnn.Tensor,
+    parts: ttnn.Tensor,
+    pages: ttnn.Tensor,
+    lanes: int,
+) -> None:
     """Write the keys and values [1, heads, T, dim] of a pass. parts: a `parts_page` on the device."""
     heads, rows, dt = k.shape[1], k.shape[2] // TILE, k.shape[3] // TILE
     count = parts.shape[3] // RECORD
@@ -149,52 +99,68 @@ def store(ring: Ring, k: ttnn.Tensor, v: ttnn.Tensor, parts: ttnn.Tensor) -> Non
     size = TILE_BYTES[KV]
     kernels = []
     tensors = [
-        (k, ring.k, ttnn.ReaderConfigDescriptor()),
-        (v, ring.v, ttnn.WriterConfigDescriptor()),
+        (k, cache.k, ttnn.ReaderConfigDescriptor()),
+        (v, cache.v, ttnn.WriterConfigDescriptor()),
     ]
-    for i, (source, cache, config) in enumerate(tensors):
-        ct = [size, dt, ring.tiles, i, 2 + i, count, heads]
-        ct += accessor_args(source, cache, parts)
-        head = [t.buffer_address() for t in (source, cache, parts)]
-        rt = {c: [*head, rows, first, n] for c, first, n in work}
+    for i, (source, target, config) in enumerate(tensors):
+        ct = [size, dt, i, 2 + i, 4 + i, count, heads]
+        ct += accessor_args(source, target, parts, pages)
+        head = [t.buffer_address() for t in (source, target, parts, pages)]
+        rt = {c: [*head, rows, cache.group * lanes, first, n] for c, first, n in work}
         kernels.append(kernel("store.cpp", where, config, ct, rt))
     cbs = [cb(i, 2 * dt, KV, where) for i in range(2)]
     cbs += [cb(2 + i, 1, ttnn.uint32, where, 4 * RECORD * count) for i in range(2)]
+    # a part reaches into two blocks at most
+    cbs += [cb(4 + i, 1, ttnn.uint32, where, 128) for i in range(2)]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    ttnn.generic_op([k, v, parts, ring.k, ring.v], program)
+    ttnn.generic_op([k, v, parts, pages, cache.k, cache.v], program)
 
 
 def attend(
     q: ttnn.Tensor,
     r: ttnn.Tensor,
     sink: ttnn.Tensor,
-    ring: Ring,
+    cache: Cache,
     table: ttnn.Tensor,
     ones: ttnn.Tensor,
     parts: ttnn.Tensor,
-    *,
-    single: bool = False,
+    pages: ttnn.Tensor,
+    lanes: int,
+    step_rows: int | None = None,
 ) -> ttnn.Tensor:
-    """Attend from the rows of a pass, whose keys and values are in the ring already.
+    """Attend from the rows of a pass, whose keys and values are in the cache already.
 
     q [1, heads, T, dim] holds the queries times dim^-0.5, r [1, heads, T, 32] their 16 coefficients
     of the distance bias, and sink [1, heads, T, 32] the sink in its first column. ones: a tile of
-    ones in the format of the ring. parts: a `parts_page`. single: no part has more than one row. Returns [1, heads, T, dim], whose rows
-    outside the parts are undefined.
+    ones in the format of the cache. parts: a `parts_page`. step_rows: the most rows per lane of a decode
+    step, None for a prefill pass. Returns [1, heads, T, dim], whose rows outside the parts are undefined.
     """
     mesh = q.device()
     heads, rows, dt = q.shape[1], q.shape[2] // TILE, q.shape[3] // TILE
-    kv_heads = ring.k.shape[1]
+    kv_heads = cache.k.shape[1]
     shared = heads // kv_heads
     count = parts.shape[3] // RECORD
-    rt_tiles = 1 if single else table.shape[2] // TILE - 1
-    near_in, vt = rt_tiles + 1, dt + 1
+    table_rows = table.shape[2] // TILE - 2
+    if step_rows is None:
+        part_rows, rt_tiles, mask_tiles = TILE, TILE // 2, 1
+    else:
+        # r of `step_rows` places, from any place on
+        part_rows, rt_tiles = step_rows, step_rows // 2 + 1
+        mask_tiles = 1 if step_rows == 1 else 2
+    near_in, vt = rt_tiles + mask_tiles, dt + 1
     out = ttnn.allocate_tensor_on_device(
         q.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, DRAM
     )
-    work = split(kv_heads * count, mesh)
-    where = core_set(c for c, _, _ in work)
-    bf16, f32 = ttnn.bfloat16, ttnn.float32
+    units = kv_heads * count
+    if units > CORES:
+        raise ValueError(f"{units} units for {CORES} cores")
+    # The sums of every round take 60 KB, and a prefill pass needs more room for the table.
+    most = 8 if step_rows is None else 16
+    rounds = min(CORES // units, most).bit_length() - 1
+    shards = 1 << rounds
+    cores = grid_cores(mesh)[: units * shards]
+    where = core_set(cores)
+    bf16, f32, u32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32
     cbs = [
         cb(0, shared * dt, bf16, where),
         cb(1, shared * near_in, bf16, where),
@@ -205,38 +171,58 @@ def attend(
         cb(6, (2 + dt) * shared, bf16, where),
         cb(7, CHUNK, f32, where),
         cb(8, shared * vt, f32, where),
-        cb(9, 1, ttnn.uint32, where, 4 * RECORD * count),
-        cb(16, 2 * dt, bf16, where),
+        cb(9, 1, u32, where, 4 * RECORD * count),
+        cb(10, 1, u32, where, scratch(pages)),
+        cb(11, 1, u32, where, scratch(pages)),
+        cb(12, max(rounds, 1) * shared * vt, f32, where),
+        cb(16, shared * dt, bf16, where),
     ]
-    common = [shared, dt, rt_tiles, WINDOW, CHUNK, int(ring.local), int(single)]
-    cache = [ring.tiles, TILE_BYTES[KV], count, kv_heads]
-    read = [t.buffer_address() for t in (q, r, sink, ring.k, table, parts)]
-    write = [t.buffer_address() for t in (ring.v, ones, out)]
+    common = [shared, dt, rt_tiles, mask_tiles, WINDOW, CHUNK, int(cache.local)]
+    common += [part_rows, shards, count]
+    io = [TILE_BYTES[KV], kv_heads]
+    read = [t.buffer_address() for t in (q, r, sink, cache.k, table, parts, pages)]
+    write = [t.buffer_address() for t in (cache.v, ones, out, pages)]
+    jobs = [(c, i // shards, i % shards) for i, c in enumerate(cores)]
+    page = cache.group * lanes
+    noc = [mesh.worker_core_from_logical_core(c) for c in cores]
+    peers = [
+        [v for c in noc[u * shards : (u + 1) * shards] for v in (c.x, c.y)]
+        for u in range(units)
+    ]
     kernels = [
         kernel(
             "attend_reader.cpp",
             where,
             ttnn.ReaderConfigDescriptor(),
-            [*common, *cache, *accessor_args(q, r, sink, ring.k, table, parts)],
-            {c: [*read, rows, u, n] for c, u, n in work},
+            [
+                *common,
+                *io,
+                table_rows,
+                *accessor_args(q, r, sink, cache.k, table, parts, pages),
+            ],
+            {c: [*read, rows, u, s, page] for c, u, s in jobs},
         ),
         kernel(
             "attend_writer.cpp",
             where,
             ttnn.WriterConfigDescriptor(),
-            [*common, *cache, *accessor_args(ring.v, ones, out)],
-            {c: [*write, rows, u, n] for c, u, n in work},
+            [*common, *io, *accessor_args(cache.v, ones, out, pages)],
+            {c: [*write, rows, u, s, page, *peers[u]] for c, u, s in jobs},
         ),
         kernel(
             "attend_compute.cpp",
             where,
-            compute_config(ttnn.MathFidelity.HiFi3, full_sync=True, fp32_cbs=[8]),
-            [*common, count],
-            {c: [u, n] for c, u, n in work},
+            compute_config(ttnn.MathFidelity.HiFi3, full_sync=True, fp32_cbs=[8, 12]),
+            common,
+            {c: [u, s] for c, u, s in jobs},
             [("MM_FIDELITY", "MathFidelity::HiFi3")],
         ),
     ]
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    semaphores = [
+        ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, where, 0)
+        for i in range(rounds)
+    ]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
     return ttnn.generic_op(
-        [q, r, sink, ring.k, ring.v, table, ones, parts, out], program
+        [q, r, sink, cache.k, cache.v, table, ones, parts, pages, out], program
     )
