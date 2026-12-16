@@ -69,7 +69,7 @@ from tt_models.models.inkling2.tensors import (
     weighted,
 )
 
-PASS_ROWS = 256  # most rows of a prefill pass
+PASS_ROWS = 512  # most rows of a prefill pass
 KEPT_LOGITS = 16  # candidates per row and worker of the head
 IN_COLS, OUT_COLS = 7, 3  # width tiles per block of the projections in a step
 FEATURES = (5, 23, 41)  # visits before which the drafter reads the residual stream

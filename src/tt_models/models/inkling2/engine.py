@@ -175,13 +175,13 @@ class Engine:
         return next(d for d in self.decoders if d.groups >= count)
 
     def read(self, lane: int, tokens: Tokens) -> None:
-        """Add prompt tokens, in passes that end at multiples of `PASS_ROWS`."""
+        """Add prompt tokens in as few passes as possible."""
         own = self.lanes[lane]
         assert self.model.pool is not None
         self.model.pool.flush()
         while len(tokens):
             start = own.position
-            count = min(PASS_ROWS - start % PASS_ROWS, len(tokens))
+            count = min(PASS_ROWS - start % TILE, len(tokens))
             ids = torch.from_numpy(tokens[:count].astype(np.int64))
             resume, own.resume = own.resume, -1
             own.extend(tokens[:count])

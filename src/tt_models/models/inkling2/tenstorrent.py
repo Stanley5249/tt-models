@@ -52,7 +52,7 @@ class Inkling2Config(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    # Snapshots of convolution inputs for prefix reuse, 2.2 MB per chip each. A prompt fills one per 256 tokens.
+    # Snapshots of convolution inputs for prefix reuse, 2.2 MB per chip each. A prompt fills one per 512 tokens.
     snapshots: int = Field(default=128, ge=1)
     # DRAM per chip that the KV cache leaves for the tensors of a pass and the inputs and outputs of the steps.
     spare_mib: int = Field(default=400, gt=0)
