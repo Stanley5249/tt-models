@@ -11,6 +11,9 @@ from typing import TYPE_CHECKING, override
 import torch
 import ttnn
 from torch import nn
+from transformers.models.inkling2_loop.modeling_inkling2_loop import (
+    Inkling2LoopShortConvolution,
+)
 
 from tt_models.common.device import HIFI3
 from tt_models.common.ops.feed_forward import FeedForwardOp, down_blocks, gate_up_units
@@ -18,6 +21,7 @@ from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.routed_experts import routed_experts
 from tt_models.models.inkling2.attention import enable_attention
 from tt_models.models.inkling2.cache import DecoderCache
+from tt_models.models.inkling2.short_conv import ShortConvolution
 
 if TYPE_CHECKING:
     from transformers.cache_utils import Cache
@@ -174,6 +178,15 @@ class HybridDecoder(nn.Module):
             bridge = RoutedExperts(layer.mlp.experts, self.place)
             layer.mlp.experts = bridge
             experts.append(bridge)
+            layer.post_attention_convolution = ShortConvolution(
+                layer.post_attention_convolution, mesh
+            )
+            layer.post_mlp_convolution = ShortConvolution(
+                layer.post_mlp_convolution, mesh
+            )
+            for projection in (layer.self_attn.k_proj, layer.self_attn.v_proj):
+                if isinstance(projection.sconv, Inkling2LoopShortConvolution):
+                    projection.sconv = ShortConvolution(projection.sconv, mesh)
         self.experts = experts
         model.lm_head = OutputProjection(model.lm_head, mesh)
 

@@ -90,11 +90,13 @@ def test_hybrid_inkling_prefill_decode_logits(
     pages_seen = []
     updated = []
     written_slots = []
+    conv_sums = []
     projected_rows = []
     matmul = ttnn.matmul
     sdpa = ttnn.transformer.scaled_dot_product_attention
     decode = ttnn.transformer.paged_scaled_dot_product_attention_decode
     update = ttnn.experimental.paged_update_cache
+    reduce_sum = ttnn.sum
 
     def track_paged(
         q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, **kwargs: object
@@ -120,6 +122,10 @@ def test_hybrid_inkling_prefill_decode_logits(
         attended.append((q.shape[1], k.shape[1]))
         return sdpa(q, k, v, **kwargs)
 
+    def track_conv(x: ttnn.Tensor, **kwargs: object) -> ttnn.Tensor:
+        conv_sums.append((x.shape[-2], x.shape[-1], x.dtype))
+        return reduce_sum(x, **kwargs)
+
     def track_projection(
         x: ttnn.Tensor, weight: ttnn.Tensor, **kwargs: object
     ) -> ttnn.Tensor:
@@ -127,6 +133,7 @@ def test_hybrid_inkling_prefill_decode_logits(
         return matmul(x, weight, **kwargs)
 
     monkeypatch.setattr(ttnn, "matmul", track_projection)
+    monkeypatch.setattr(ttnn, "sum", track_conv)
     monkeypatch.setattr(
         ttnn.transformer, "scaled_dot_product_attention", track_attention
     )
@@ -177,6 +184,11 @@ def test_hybrid_inkling_prefill_decode_logits(
                 == [sliding_slot] * 10 + [total] * 10
             )
         assert projected_rows == [prefill, 1, 1, 1, 1, 1]
+        # Each of ten visits has post-attention/MLP convolution; five sliding
+        # visits also have static K/V convolution. Full-attention K/V is dynamic.
+        assert conv_sums.count((4, 128, ttnn.float32)) == 80
+        assert conv_sums.count((4, 64, ttnn.float32)) == 40
+        assert len(conv_sums) == 120
         assert len(got.cache.layers) == len(ref.cache.layers) == 10
         assert (
             got.cache.get_seq_length() == ref.cache.get_seq_length() == inputs.shape[1]
