@@ -124,6 +124,51 @@ def route(
     return ttnn.generic_op([logits, scale, out], program)
 
 
+def route_rows(
+    logits: ttnn.Tensor,
+    scale: ttnn.Tensor,
+    positions: ttnn.Tensor,
+    rows: int,
+    top_k: int,
+    ranked: int | None = None,
+    values_at: int | None = None,
+) -> ttnn.Tensor:
+    """`route` for the first `rows` tokens of one tile row, a data-movement RISC-V per token. Returns the dense
+    routing [1, 1, rows, E] in L1. positions: int32 [1, 1, 1, 32]; a token with a negative one routes nowhere."""
+    device, experts = logits.device(), scale.shape[3]
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, rows, experts]),
+        ttnn.bfloat16,
+        ttnn.ROW_MAJOR_LAYOUT,
+        device,
+        ttnn.L1_MEMORY_CONFIG,
+    )
+    cores = grid_cores(device)[: -(-rows // 2)]
+    where = core_set(cores)
+    cols = logits.shape[3] // TILE
+    cbs: list[ttnn.CBDescriptor] = []
+    kernels = []
+    defines = [*_rank_defines(ranked, gate=False, values_at=values_at)]
+    defines.append(("DENSE_ROWS", "1"))
+    io = [logits, scale, out, positions]
+    addresses = [t.buffer_address() for t in io]
+    for i, config in enumerate(
+        (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())
+    ):
+        cbs += [
+            cb(2 * i, cols, ttnn.float32, where),
+            cb(2 * i + 1, 1, ttnn.bfloat16, where, 4 * experts + 4 * TILE),
+        ]
+        ct = [2 * i, 2 * i + 1, cols, experts, top_k, *accessor_args(*io)]
+        rt = {
+            c: [*addresses[:3], 2 * j + i, int(2 * j + i < rows), addresses[3]]
+            for j, c in enumerate(cores)
+        }
+        kernels.append(kernel("router_topk.cpp", where, config, ct, rt, defines))
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    return ttnn.generic_op([logits, scale, positions, out], program)
+
+
 class DecodeRouter:
     """Routing of a decode step on cores that the program `FeedForwardOp` leaves idle.
 

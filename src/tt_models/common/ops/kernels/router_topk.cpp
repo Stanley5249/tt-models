@@ -1,6 +1,7 @@
 // Prefill ranks logits from memory and writes compact lists sorted by expert id.
 // Decode (DECODE_SEM) gets one tile row from the matmul cores and writes dense weights.
 // With CANDIDATES it merges their sorted lists (router_rank.hpp). Negative positions route nowhere.
+// DENSE_ROWS ranks the rows of one tile row from memory and writes dense weights as well.
 // Only the first RANKED logits compete. With VALUES_AT they only rank: the softmax is over the logits
 // that many columns to the right. GATE adds the shared expert at column RANKED last.
 #include "api/dataflow/dataflow_api.h"
@@ -17,6 +18,9 @@ constexpr uint32_t K = get_compile_time_arg_val(4);
 constexpr auto input_args = TensorAccessorArgs<5>();
 constexpr auto s_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
 constexpr auto o_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
+#ifdef DENSE_ROWS
+constexpr auto p_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
+#endif
 constexpr uint32_t TB = F32_TILE;
 #ifndef RANKED
 #define RANKED E
@@ -26,7 +30,10 @@ constexpr uint32_t K_OUT = K + 1;  // compact entries per token
 #else
 constexpr uint32_t K_OUT = K;
 #endif
-#ifndef DECODE_SEM
+#if defined(DECODE_SEM) || defined(DENSE_ROWS)
+#define DENSE
+#endif
+#ifndef DENSE
 // A core owns whole units of 8 tokens of a page of 32 and writes each unit at once: a token's
 // entries need not be a multiple of the DRAM write alignment, but 8 tokens' entries are.
 constexpr uint32_t OUT_BYTES = 32 * 4 * K_OUT;
@@ -95,14 +102,24 @@ void kernel_main() {
     const uint32_t scale_addr = get_write_ptr(CB_SCRATCH);
     const uint32_t out_addr = scale_addr + 2 * E;
     noc_async_read(s_s.get_noc_addr(0), scale_addr, 2 * E);
-#ifdef DECODE_SEM
+#ifdef DENSE
     const uint32_t pos_addr = out_addr + OUT_BYTES;
+#ifdef DECODE_SEM
     const auto s_p = TensorAccessor(input_args, input, 4 * TILE_H);
+#else
+    const auto s_p = TensorAccessor(p_args, get_arg_val<uint32_t>(5), 4 * TILE_H);
+#endif
     noc_async_read(s_p.get_noc_addr(0), pos_addr, 4 * TILE_H);
     volatile tt_l1_ptr int32_t* pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(pos_addr);
     volatile tt_l1_ptr uint32_t* out32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_addr);
-#else
+#endif
+#ifndef DECODE_SEM
     const auto s_l = TensorAccessor(input_args, input, TB);
+#endif
+#ifdef DENSE_ROWS
+    for (uint32_t c = 0; c < COLS; ++c) {
+        noc_async_read(s_l.get_noc_addr(c), logits + c * TB, TB);
+    }
 #endif
     noc_async_read_barrier();
     volatile tt_l1_ptr uint16_t* scale = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scale_addr);
@@ -111,11 +128,13 @@ void kernel_main() {
     // keeps the loads after those
     const uint32_t* lg = reinterpret_cast<const uint32_t*>(logits);
 
-#ifdef DECODE_SEM
+#ifdef DENSE
     // a dense row is zero but for the entries of its token, which the loop clears again
     for (uint32_t j = 0; j < E / 2; ++j) {
         out32[j] = 0;
     }
+#endif
+#ifdef DECODE_SEM
     volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(DECODE_SEM));
 #ifdef CANDIDATES
     noc_semaphore_wait(arrived, 2 * COLS);  // the writer and the reader of every matmul core
@@ -124,11 +143,13 @@ void kernel_main() {
 #endif
     noc_semaphore_set(arrived, 0);
     asm volatile("" ::: "memory");
+#elif defined(DENSE_ROWS)
+    asm volatile("" ::: "memory");
 #else
     uint32_t loaded = 0xFFFFFFFFu;
 #endif
     for (uint32_t t = first; t < first + count; ++t) {
-#ifdef DECODE_SEM
+#ifdef DENSE
         if (pos[t] < 0) {
             for (uint32_t j = 0; j < E / 2; ++j) {
                 out32[j] = 0;
@@ -203,7 +224,7 @@ void kernel_main() {
             sum += pn[s] < 32 ? p[s] >> pn[s] : 0;
         }
         const uint64_t recip = recip62(sum);
-#ifndef DECODE_SEM
+#ifndef DENSE
         // ascending expert order, by insertion
         for (uint32_t i = 1; i < K; ++i) {
             const uint32_t e = id[i], v = p[i], m = pn[i];
@@ -252,7 +273,7 @@ void kernel_main() {
         noc_async_write(out_addr, s_o.get_noc_addr(t), 2 * E);
 #endif
         noc_async_write_barrier();
-#ifdef DECODE_SEM
+#ifdef DENSE
         for (uint32_t s = 0; s < K; ++s) {
             out[id[s]] = 0;
         }
