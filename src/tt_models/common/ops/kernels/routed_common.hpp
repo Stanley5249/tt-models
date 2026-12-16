@@ -35,8 +35,7 @@ constexpr uint32_t MAX_JOBS = E + TOKENS * TOP_K / JOB_TOKENS + 1;
 
 // Job list memory: routing pages | per-expert counts | jobs | entries (all tokens of expert 0, 1, ...)
 struct Entry {
-    uint16_t place;   // token * 16 + rank of the expert among the token's experts
-    uint16_t weight;  // bf16
+    uint16_t place;  // token * 16 + rank of the expert among the token's experts
 };
 static_assert(TOKENS <= 4096 && TOP_K <= 16);
 // The units and blocks of an expert are visited from different starting points by different jobs, so the
