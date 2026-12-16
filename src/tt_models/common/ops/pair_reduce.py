@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 import ttnn
 
 from tt_models.common.ops.program import (
+    TILE_BYTES,
     accessor_args,
     cb,
     compute_config,
@@ -32,21 +33,24 @@ if TYPE_CHECKING:
     from tt_models.common.ops.placement import Fabric, Placement
 
 ADDERS = 8
-PACKET_TILES = 2  # bf16 tiles that fit one fabric packet
-MAX_PAGES = 64  # per adder and program; larger tensors take several programs
+PACKET_TILES = {ttnn.bfloat16: 2, ttnn.bfloat8_b: 4}  # tiles that fit one fabric packet
+RECEIVED = (
+    128 * 1024
+)  # bytes per adder and program; larger tensors take several programs
 
 
 def pair_reduce(place: Placement, x: ttnn.Tensor) -> ttnn.Tensor:
-    """x [1, 1, T, N] bf16 TILE interleaved, its tile count a multiple of 8 -> sum over both
-    chips, in DRAM; `x` is freed."""
+    """x [1, 1, T, N] TILE interleaved, its tile count a multiple of 8 -> sum over both chips as
+    bf16 in DRAM; `x` is freed. A bfp8 tensor takes half as long as a bf16 one."""
     fabric = place.require_fabric()
     out = ttnn.allocate_tensor_on_device(
         x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, place.mesh, ttnn.DRAM_MEMORY_CONFIG
     )
     pages = x.padded_shape[2] // 32 * (x.padded_shape[3] // 32)
     assert pages % ADDERS == 0, pages
-    for first in range(0, pages, ADDERS * MAX_PAGES):
-        count = min(pages - first, ADDERS * MAX_PAGES)
+    most = ADDERS * (RECEIVED // 2048 * PACKET_TILES[x.dtype] // 2)
+    for first in range(0, pages, most):
+        count = min(pages - first, most)
         program = ttnn.MeshProgramDescriptor()
         for chip in range(2):
             at = ttnn.MeshCoordinate(0, chip)
@@ -76,20 +80,20 @@ def _program(
     count = ttnn.get_global_semaphore_address(fabric.count)
     send_set, add_set = core_set([sender]), core_set(adders)
     both = core_set([sender] + adders)
-    bf16 = ttnn.bfloat16
-    depth = min(n + n % 2, 16)  # tiles of every circular buffer that only streams
+    dtype, per = x.dtype, PACKET_TILES[x.dtype]
+    packets = -(-n // per)
+    depth = min(packets * per, 16)  # tiles of every circular buffer that only streams
     cbs = [
-        cb(0, 4 * ADDERS * PACKET_TILES, bf16, both),  # sender: pages on their way out
-        cb(1, depth, bf16, both),  # adder: local pages
-        cb(2, n + n % 2, bf16, both),  # adder: received pages
-        cb(16, depth, bf16, both),
+        cb(0, 4 * ADDERS * per, dtype, both),  # sender: pages on their way out
+        cb(1, depth, dtype, both),  # adder: local pages
+        cb(2, packets * per, dtype, both),  # adder: received pages
+        cb(16, depth, ttnn.bfloat16, both),
     ]
     program = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=cbs)
     peer = place.noc(sender)
     coords = [v for a in adders for v in (place.noc(a).x, place.noc(a).y)]
     link = fabric.connect(program, chip, sender)
-    packets = -(-n // PACKET_TILES)
-    common = [n, PACKET_TILES, packets, ADDERS]
+    common = [n, per, packets, ADDERS, TILE_BYTES[dtype]]
     program.kernels = [
         kernel(
             "pair_send_reader.cpp",

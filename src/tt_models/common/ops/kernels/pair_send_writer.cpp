@@ -11,7 +11,7 @@ constexpr uint32_t PACKET_TILES = get_compile_time_arg_val(1);
 constexpr uint32_t PACKETS = get_compile_time_arg_val(2);
 constexpr uint32_t ADDERS = get_compile_time_arg_val(3);
 constexpr uint32_t CB_RECV = 2;
-constexpr uint32_t TB = 2048;
+constexpr uint32_t TB = get_compile_time_arg_val(4);
 
 void kernel_main() {
     const uint32_t ready_addr = get_arg_val<uint32_t>(0);

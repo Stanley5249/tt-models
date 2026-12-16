@@ -2,7 +2,7 @@
 #include "api/dataflow/dataflow_api.h"
 
 constexpr uint32_t N = get_compile_time_arg_val(0);
-constexpr auto out_args = TensorAccessorArgs<4>();
+constexpr auto out_args = TensorAccessorArgs<5>();
 constexpr uint32_t TB = 2048;
 
 void kernel_main() {
