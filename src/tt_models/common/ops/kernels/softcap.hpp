@@ -6,20 +6,12 @@
 #pragma once
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "tanh.hpp"
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_recip.h"
 
 namespace ckernel::sfpu {
-
-// tanh(|x|) / |x| up to 3.5, with a relative error below 0.0016. Beyond, the product with |x| exceeds 1.
-constexpr float TANH_C[6] = {
-    1.000862153783171f,
-    0.017223316503656834f,
-    -0.4631591823382982f,
-    0.2624816056682864f,
-    -0.06037722246613997f,
-    0.005149572523573318f};
 
 // The tiles lie `UP` and `WEIGHT` tiles behind the gate's. Each iteration computes 2 rows of 16 columns by halves.
 template <uint32_t UP, uint32_t WEIGHT, int ITERATIONS>

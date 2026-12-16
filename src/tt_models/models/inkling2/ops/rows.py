@@ -1,5 +1,6 @@
 """Conversions between the tensors of TTNN ops and those of the decode programs."""
 
+import torch
 import ttnn
 
 from tt_models.common.ops.placement import Placement
@@ -7,6 +8,18 @@ from tt_models.common.ops.program import accessor_args, cb, core_set
 from tt_models.models.inkling2.ops import kernel
 
 TILE = 32
+
+
+def pack_rows(x: torch.Tensor) -> torch.Tensor:
+    """[R, W] as the pages of a `row_tiles` tensor [1, 1, W / 32, 32 R]."""
+    rows = len(x)
+    return x.view(rows, -1, 2, 16).permute(1, 2, 0, 3).reshape(1, 1, -1, TILE * rows)
+
+
+def unpack_rows(x: torch.Tensor) -> torch.Tensor:
+    """The inverse of `pack_rows`."""
+    cols, rows = x.shape[-2], x.shape[-1] // TILE
+    return x.view(cols, 2, rows, 16).permute(2, 0, 1, 3).reshape(rows, cols * TILE)
 
 
 def _run(
