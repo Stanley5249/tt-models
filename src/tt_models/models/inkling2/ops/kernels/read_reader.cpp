@@ -68,6 +68,7 @@ void push_sources(uint32_t job) {
     }
 }
 
+// Starts the reads of a stream's weights, which `push_weights` hands over.
 void read_weights(uint32_t job, uint32_t c0) {
     const uint32_t s = stream_of(job) * PER_STREAM;
     cb_reserve_back(CB_WEIGHT, W);
@@ -96,6 +97,9 @@ void read_weights(uint32_t job, uint32_t c0) {
             at = read<GATE_TILE>(up, (i * 2 + 1) * WIDTH + c0, 1, W, at);
         }
     }
+}
+
+void push_weights() {
     noc_async_read_barrier();
     cb_push_back(CB_WEIGHT, W);
     if (BANK) {
@@ -104,31 +108,45 @@ void read_weights(uint32_t job, uint32_t c0) {
     }
 }
 
-void gather() {
-    const uint32_t stage = get_write_ptr(CB_STAGE);
-    for (uint32_t round = 0; round < ROUNDS; ++round) {
-        if (!has(round)) {
-            continue;
+// Copies ROWS numbers into a column. A load takes 8 cycles, but the next loads need not wait for it.
+FORCE_INLINE void copy_column(const tt_l1_ptr uint32_t* from, tt_l1_ptr uint32_t* to) {
+    constexpr uint32_t whole = ROWS / 8 * 8;
+    for (uint32_t row = 0; row < whole; row += 8, from += 8) {
+        const uint32_t a = from[0], b = from[1], c = from[2], d = from[3];
+        const uint32_t e = from[4], f = from[5], g = from[6], h = from[7];
+        tt_l1_ptr uint32_t* at = to + word_of(row);
+        at[0] = a;
+        at[16] = b;
+        at[32] = c;
+        at[48] = d;
+        at[64] = e;
+        at[80] = f;
+        at[96] = g;
+        at[112] = h;
+    }
+    for (uint32_t row = whole; row < ROWS; ++row) {
+        to[word_of(row)] = *from++;
+    }
+}
+
+void gather(uint32_t round) {
+    const uint32_t count = scalars_of(round);
+    cb_reserve_back(CB_ALL, SCALARS);
+    const uint32_t all = get_write_ptr(CB_ALL);
+    Words arrived = reinterpret_cast<Words>(get_semaphore(round));
+    noc_semaphore_wait_min(arrived, CORES);
+    noc_semaphore_set(arrived, 0);
+    invalidate_l1_cache();
+    const uint32_t stage = get_write_ptr(CB_STAGE) + round * CORES * BLOCK;
+    for (uint32_t core = 0; core < CORES; ++core) {
+        const tt_l1_ptr uint32_t* from = reinterpret_cast<const tt_l1_ptr uint32_t*>(stage + core * BLOCK);
+        for (uint32_t k = 0; k < count; ++k) {
+            copy_column(from + k * ROWS, reinterpret_cast<tt_l1_ptr uint32_t*>(all + k * F32) + core);
         }
-        const uint32_t count = scalars_of(round);
-        cb_reserve_back(CB_ALL, SCALARS);
-        const uint32_t all = get_write_ptr(CB_ALL);
-        Words arrived = reinterpret_cast<Words>(get_semaphore(round));
-        noc_semaphore_wait_min(arrived, CORES);
-        noc_semaphore_set(arrived, 0);
-        for (uint32_t core = 0; core < CORES; ++core) {
-            Words from = reinterpret_cast<Words>(stage + (round * CORES + core) * BLOCK);
-            for (uint32_t k = 0; k < count; ++k) {
-                Words tile = reinterpret_cast<Words>(all + k * F32) + core;
-                for (uint32_t row = 0; row < ROWS; ++row) {
-                    tile[word_of(row)] = from[k * ROWS + row];
-                }
-            }
-        }
-        cb_push_back(CB_ALL, SCALARS);
-        if (round == 1) {
-            cb_push_back(CB_INNERS, CORES * 2 * INNER);
-        }
+    }
+    cb_push_back(CB_ALL, SCALARS);
+    if (round == 1) {
+        cb_push_back(CB_INNERS, CORES * 2 * INNER);
     }
 }
 
@@ -144,13 +162,20 @@ void kernel_main() {
     }
     for (uint32_t job = 0; job < jobs; ++job) {
         push_sources(job);
+        // What comes next arrives while the first round computes.
         if (starts_stream(job)) {
-            // These arrive while the first round computes.
             read_weights(job, c0);
         }
         if (job + 1 < jobs) {
             read_sources(job + 1, c0);
         }
-        gather();
+        gather(0);
+        if (starts_stream(job)) {
+            push_weights();
+        }
+        if (BANK) {
+            gather(1);
+        }
+        gather(2);
     }
 }

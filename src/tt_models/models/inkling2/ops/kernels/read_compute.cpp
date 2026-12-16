@@ -137,6 +137,7 @@ void blend() {
     cb_wait_front(CB_SMALL, INNER);
 
     cb_reserve_back(CB_CHANGE, 2 * W);
+    tanh_init();
     for (uint32_t side = 0; side < 2; ++side) {
         reconfig_full_operand(CB_UP, CB_SMALL);
         matmul_block_init_fid<FIDELITY>(CB_SMALL, CB_UP, 0, W, 1, INNER);
@@ -144,7 +145,7 @@ void blend() {
         for (uint32_t i = 0; i < INNER; ++i) {
             matmul_block_fid<FIDELITY>(CB_SMALL, CB_UP, i, (2 * i + side) * W, 0, W, 1, INNER);
         }
-        for (uint32_t w = 0; w < W; ++w) {
+        for (uint32_t w = 0; w < W; w += 2) {
             tanh_live(w);
         }
         pack_to(CB_CHANGE, side * W, W);

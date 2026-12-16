@@ -108,11 +108,40 @@ inline void gate_face() {
     }
 }
 
+inline void tanh_constants() {
+    sfpi::vConstFloatPrgm0 = TANH_C[5];
+    sfpi::vConstFloatPrgm1 = TANH_C[4];
+    sfpi::vConstFloatPrgm2 = TANH_C[3];
+}
+
+// `tanh_of_absolute` for this tile and the next. Two values at a time share the constants, and each uses the cycle
+// that the other one's product needs to settle.
 template <int ITERATIONS>
-inline void tanh_face() {
+inline void tanh_pair_face() {
     for (int i = 0; i < ITERATIONS; ++i) {
-        const sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::dst_reg[0] = sfpi::copysgn(tanh_of_absolute(sfpi::abs(x)), x);
+        sfpi::vFloat a = sfpi::dst_reg[0];
+        sfpi::vFloat b = sfpi::dst_reg[SFPU_TILE];
+        a = sfpi::abs(a);
+        b = sfpi::abs(b);
+        sfpi::vFloat p = a * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;
+        sfpi::vFloat q = b * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;
+        p = p * a + sfpi::vConstFloatPrgm2;
+        q = q * b + sfpi::vConstFloatPrgm2;
+        sfpi::vFloat c = TANH_C[2];
+        p = p * a + c;
+        q = q * b + c;
+        c = TANH_C[1];
+        p = p * a + c;
+        q = q * b + c;
+        c = TANH_C[0];
+        p = p * a + c;
+        q = q * b + c;
+        p = p * a;
+        q = q * b;
+        p = sfpi::min(p, 1.0f);
+        q = sfpi::min(q, 1.0f);
+        sfpi::dst_reg[0] = sfpi::copysgn(p, sfpi::vFloat(sfpi::dst_reg[0]));
+        sfpi::dst_reg[SFPU_TILE] = sfpi::copysgn(q, sfpi::vFloat(sfpi::dst_reg[SFPU_TILE]));
         sfpi::dst_reg++;
     }
 }
@@ -165,6 +194,8 @@ ALWI void gate_live(uint32_t first) {
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gate_face, (FACE_STEPS, COUNT), first, LIVE_FACES));
 }
 
+ALWI void tanh_init() { MATH((sfpu::tanh_constants())); }
+// For `tile` and the next.
 ALWI void tanh_live(uint32_t tile) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, tanh_face, (FACE_STEPS), tile, LIVE_FACES));
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, tanh_pair_face, (FACE_STEPS), tile, LIVE_FACES));
 }
