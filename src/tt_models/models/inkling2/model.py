@@ -53,7 +53,7 @@ from tt_models.models.inkling2.ops.convolve import (
 )
 from tt_models.models.inkling2.ops.heads import Limits, prepare_heads
 from tt_models.models.inkling2.ops.parts import Span, parts_page, prefill_parts
-from tt_models.models.inkling2.ops.read import Message, Read, read
+from tt_models.models.inkling2.ops.read import Message, Read, Reads, read
 from tt_models.models.inkling2.ops.rows import from_rows
 from tt_models.models.inkling2.tensors import (
     BF16,
@@ -716,11 +716,7 @@ class Inkling2:
     ) -> None:
         cfg, layer = self.cfg, self.layers[visit.layer]
         with scope("read"):
-            if layer.attn_queries is None:
-                norm = layer.attn_norms[0]
-                inputs = [self._read_one([stream.partial], self.output_query, norm)]
-            else:
-                inputs = self._read(layer, stream, bank)
+            inputs = read(*self._inputs(layer, stream, bank))
             inputs = inputs * (3 // len(inputs))
         with scope("attention"):
             out = self.attention(layer, state, cache, inputs, at)
@@ -731,7 +727,7 @@ class Inkling2:
         else:
             stream.partial = ttnn.add(stream.partial, attended, memory_config=DRAM)
         with scope("read"):
-            x = self._read(layer, stream, bank, mlp=True)[0]
+            x = read(*self._inputs(layer, stream, bank, mlp=True))[0]
         with scope("experts"):
             out = self.experts(layer, x)
             out = self.convolve(out, state.mlp, layer.mlp_taps, at)
@@ -751,14 +747,14 @@ class Inkling2:
         assert self.pool is not None
         assert at.step_rows is not None
         pages, lanes = self.pool.tables, self.lanes
-        with scope("read"):
-            if layer.attn_queries is None:
-                norm = layer.attn_norms[0]
-                inputs = [self._read_one([stream.partial], self.output_query, norm)]
-            else:
-                inputs = self._read(layer, stream, bank)
         with scope("attention"):
-            flat = ops.w_in(inputs, layer.w_in)
+            inputs = self._inputs(layer, stream, bank)
+            if len(inputs[3]) == 1:
+                maker = Reads(*inputs, cores=ops.w_in.beside(), first_semaphore=1)
+                flat = ops.w_in(maker.outs, layer.w_in, maker=maker)
+            else:
+                # Three inputs would need cores that lie far apart, and take longer in one program.
+                flat = ops.w_in(read(*inputs), layer.w_in)
             prepared = prepare_heads(
                 flat,
                 ops.columns,
@@ -796,7 +792,7 @@ class Inkling2:
                 lanes,
             )
         with scope("read"):
-            x = self._read(layer, stream, bank, mlp=True)[0]
+            x = read(*self._inputs(layer, stream, bank, mlp=True))[0]
         with scope("experts"):
             routing = self._route_step(layer, x, at)
             out = ops.step_experts(x, routing, layer.gate_up, layer.down)
@@ -843,17 +839,20 @@ class Inkling2:
         """`convolve` with the lanes of the model."""
         return convolve(x, state, taps, at.parts, self.lanes, change)
 
-    def _read(
+    def _inputs(
         self,
         layer: Layer,
         stream: Stream,
         bank: list[ttnn.Tensor] | None,
         *,
         mlp: bool = False,
-    ) -> list[ttnn.Tensor]:
-        """The inputs of the attention (one, or q, k and v), or the one of the experts."""
+    ) -> tuple[list[ttnn.Tensor], list[ttnn.Tensor] | None, ttnn.Tensor, list[Read]]:
+        """What `read` takes for the inputs of the attention (one, or q, k and v), or the one of the experts."""
         queries = layer.mlp_query if mlp else layer.attn_queries
-        assert queries is not None, "the first layer reads no earlier output"
+        if queries is None:
+            # The first layer reads no earlier output.
+            own = [Read(0, layer.attn_norms[0].tiles)]
+            return [stream.partial], None, self.output_query, own
         norms = [layer.mlp_norm] if mlp else layer.attn_norms
         gates = GATES[3:] if mlp else GATES[:3]
         # Without messages, a local layer reads the same input three times.
@@ -872,7 +871,7 @@ class Inkling2:
             )
             for i, (norm, gate) in enumerate(zip(norms, gates, strict=True))
         ][:own]
-        return read([*stream.blocks, stream.partial], bank, queries, reads)
+        return [*stream.blocks, stream.partial], bank, queries, reads
 
     def attention(
         self,

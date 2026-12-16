@@ -206,6 +206,14 @@ class Placement:
         grid = self.grid
         return [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
 
+    def unused(self, used: list[ttnn.CoreCoord]) -> list[ttnn.CoreCoord]:
+        """The other cores of the chip, those outside of the decode columns first."""
+        own = {(c.x, c.y) for c in [*used, self.hub]}
+        g = self.mesh.compute_with_storage_grid_size()
+        spare = [(x, y) for y in range(g.y) for x in range(self.grid.x, g.x)]
+        decode = [(x, y) for y in range(g.y) for x in range(self.grid.x)]
+        return [ttnn.CoreCoord(*c) for c in spare + decode if c not in own]
+
     def semaphores(self, *ids: int) -> list[ttnn.SemaphoreDescriptor]:
         return [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.everywhere, 0)

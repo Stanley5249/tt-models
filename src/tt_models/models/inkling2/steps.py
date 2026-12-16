@@ -21,6 +21,7 @@ from tt_models.models.inkling2.tensors import BF16, F32, RM
 MAX_STEP = 16  # most rows of a decode step: `read` keeps its numbers in one tile face
 HEAD_ROWS = 16  # most rows of a run of the head
 
+
 class Job(NamedTuple):
     """What a lane does in a step: its next tokens from position `start` on."""
 

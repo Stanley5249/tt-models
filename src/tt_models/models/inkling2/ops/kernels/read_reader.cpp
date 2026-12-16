@@ -133,7 +133,7 @@ void gather(uint32_t round) {
     const uint32_t count = scalars_of(round);
     cb_reserve_back(CB_ALL, SCALARS);
     const uint32_t all = get_write_ptr(CB_ALL);
-    Words arrived = reinterpret_cast<Words>(get_semaphore(round));
+    Words arrived = reinterpret_cast<Words>(get_semaphore(FIRST_SEMAPHORE + round));
     noc_semaphore_wait_min(arrived, CORES);
     noc_semaphore_set(arrived, 0);
     invalidate_l1_cache();
