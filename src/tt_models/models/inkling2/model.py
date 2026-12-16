@@ -45,6 +45,7 @@ from tt_models.models.inkling2.ops.attend import (
     step,
     store,
 )
+from tt_models.models.inkling2.ops.read import Message, Read, read
 from tt_models.models.inkling2.ops.rows import from_rows, spread, to_rows
 
 PASS_ROWS = 256  # most rows of a prefill pass
@@ -53,6 +54,12 @@ LAGS = WIDTH - 1
 STATE = LAGS * TILE  # rows of a convolution state: row (lag - 1) * 32 + slot
 MAX_SLOTS = 16
 EPSILON = 1e-6
+GATES = (
+    "attn",
+    "k",
+    "v",
+    "mlp",
+)  # what a loop message changes, in the order of its queries
 BLOCK_TILES = 128  # most weight tiles of a matmul block on a core
 BF16, F32, RM = ttnn.bfloat16, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -114,6 +121,11 @@ class Pass:
     tau: ttnn.Tensor  # [1, 1, T, 1]: the score scale of the global layers
     rows: int
     users: int | None  # of a decode step
+
+    @property
+    def memory(self) -> ttnn.MemoryConfig:
+        """Where the residual stream lies."""
+        return DRAM if self.users is None else ttnn.L1_MEMORY_CONFIG
 
 
 class Norm:
@@ -193,10 +205,16 @@ def clip(x: ttnn.Tensor, threshold: float, scale: float = 1.0) -> ttnn.Tensor:
     return ttnn.multiply(x, ttnn.minimum(factor, scale))
 
 
-def weighted(values: ttnn.Tensor, weights: ttnn.Tensor) -> ttnn.Tensor:
+def weighted(
+    values: ttnn.Tensor, weights: ttnn.Tensor, memory: ttnn.MemoryConfig = DRAM
+) -> ttnn.Tensor:
     """Sum of values [1, N, T, C] times weights that broadcast to them, over N."""
     return ttnn.sum(
-        ttnn.multiply(values, weights), 1, keepdim=True, compute_kernel_config=HIFI3
+        ttnn.multiply(values, weights),
+        1,
+        keepdim=True,
+        compute_kernel_config=HIFI3,
+        memory_config=memory,
     )
 
 
@@ -238,7 +256,7 @@ class Convolution:
         lags = ttnn.matmul(at.reads, window, **kwargs)
         lags = ttnn.reshape(lags, [1, WIDTH, at.rows, x.shape[3]])
         taps = self.taps if change is None else ttnn.add(change, self.taps)
-        out = weighted(lags, taps)
+        out = weighted(lags, taps, at.memory)
         ttnn.matmul(at.keep, window, optional_output_tensor=self.state, **kwargs)
         return out
 
@@ -357,13 +375,13 @@ class Layer:
                         lambda c=c: get(c + "down_weight").T[None, None],
                     ),
                     put(
-                        f"up_{s}",
+                        f"up_{s}_signed",
                         lambda c=c: torch.cat(
-                            [get(c + "forget_weight").T, get(c + "gain_weight").T], -1
+                            [-get(c + "forget_weight").T, get(c + "gain_weight").T], -1
                         )[None, None],
                     ),
                 )
-                for s in ("attn", "k", "v", "mlp")
+                for s in GATES
                 for c in [f"{p}controllers.{s}."]
             }
 
@@ -621,35 +639,75 @@ class Inkling2:
         at: Pass,
     ) -> None:
         cfg, layer = self.cfg, self.layers[visit.layer]
-        messages = None if bank is None else mix(bank, layer.messages)
+        messages = None
+        if bank is not None and at.users is None:
+            messages = mix(bank, layer.messages)
         with scope("read"):
             if layer.attn_queries is None:
-                reads = [stream.partial]
+                inputs = [layer.attn_norms[0](stream.partial)] * 3
+            elif at.users is not None:
+                inputs = self._read(layer, stream, bank, at.users)
             else:
                 reads = mix(stream.sources(), layer.attn_queries)
-            reads = reads * (3 // len(reads))
-            if messages is not None:
-                names = ("attn", "k", "v")
-                reads = [
-                    self._blend(layer, s, read, message)
-                    for s, read, message in zip(names, reads, messages, strict=False)
+                reads = reads * (3 // len(reads))
+                if messages is not None:
+                    reads = [
+                        self._blend(layer, s, x, message)
+                        for s, x, message in zip(GATES, reads, messages, strict=False)
+                    ]
+                inputs = [
+                    norm(x) for x, norm in zip(reads, layer.attn_norms, strict=True)
                 ]
-            inputs = [norm(x) for x, norm in zip(reads, layer.attn_norms, strict=True)]
         with scope("attention"):
             attended = state.attn(self.attention(layer, state, inputs, at), at)
         if visit.layer % cfg.n_layers_per_attn_res_block == 0:
             stream.blocks.append(self.unit(stream.partial))
             stream.partial = attended
         else:
-            stream.partial = ttnn.add(stream.partial, attended)
+            stream.partial = ttnn.add(stream.partial, attended, memory_config=at.memory)
         with scope("read"):
-            read = mix(stream.sources(), layer.mlp_query)[0]
-            if messages is not None:
-                read = self._blend(layer, "mlp", read, messages[3])
-            read = layer.mlp_norm(read)
+            if at.users is not None:
+                x = self._read(layer, stream, bank, at.users, mlp=True)[0]
+            else:
+                x = mix(stream.sources(), layer.mlp_query)[0]
+                if messages is not None:
+                    x = self._blend(layer, "mlp", x, messages[3])
+                x = layer.mlp_norm(x)
         with scope("experts"):
-            out = state.mlp(self.experts(layer, read, at), at)
-        stream.partial = ttnn.add(stream.partial, out)
+            out = state.mlp(self.experts(layer, x, at), at)
+        stream.partial = ttnn.add(stream.partial, out, memory_config=at.memory)
+
+    def _read(
+        self,
+        layer: Layer,
+        stream: Stream,
+        bank: list[ttnn.Tensor] | None,
+        rows: int,
+        *,
+        mlp: bool = False,
+    ) -> list[ttnn.Tensor]:
+        """The inputs q, k and v of the attention, or the one of the experts, in a decode step."""
+        queries = layer.mlp_query if mlp else layer.attn_queries
+        norms = [layer.mlp_norm] if mlp else layer.attn_norms
+        gates = GATES[3:] if mlp else GATES[:3]
+        # Without messages, a local layer reads the same input three times.
+        own = len(gates) if bank else queries.shape[3] // TILE
+        reads = [
+            Read(
+                min(i, queries.shape[3] // TILE - 1),
+                norm.tiles,
+                Message(
+                    layer.messages,
+                    GATES.index(gate),
+                    *layer.controllers[gate],
+                )
+                if bank
+                else None,
+            )
+            for i, (norm, gate) in enumerate(zip(norms, gates, strict=True))
+        ][:own]
+        out = read([*stream.blocks, stream.partial], bank, queries, reads, rows)
+        return out * (len(gates) // own)
 
     def _blend(
         self, layer: Layer, name: str, dest: ttnn.Tensor, message: ttnn.Tensor
@@ -662,7 +720,7 @@ class Inkling2:
         change = ttnn.tanh(linear(linear(both, down), up))
         hidden = self.cfg.hidden_size
         forget, gain = columns(change, 0, hidden), columns(change, hidden, 2 * hidden)
-        kept = ttnn.subtract(dest, ttnn.multiply(forget, dest))
+        kept = ttnn.add(dest, ttnn.multiply(forget, dest))
         return ttnn.add(kept, ttnn.multiply(gain, message))
 
     def attention(
