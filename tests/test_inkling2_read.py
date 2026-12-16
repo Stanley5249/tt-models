@@ -31,10 +31,20 @@ def mixed(sources: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
 
 @pytest.mark.parametrize(
     ("blocks", "bank", "streams", "rows"),
-    [(0, 0, 1, 8), (1, 0, 1, 4), (4, 0, 3, 16), (2, 2, 3, 8), (2, 2, 3, 2)],
+    [
+        (0, 0, 1, 8),
+        (1, 0, 1, 4),
+        (4, 0, 3, 16),
+        (2, 2, 3, 8),
+        (2, 2, 3, 2),
+        (2, 0, 1, 32),
+        (2, 2, 3, 32),
+        (3, 3, 3, 256),
+        (3, 0, 1, 256),
+    ],
 )
 def test_read(mesh: ttnn.MeshDevice, blocks: int, bank: int, streams: int, rows: int):
-    """Streams with and without loop messages."""
+    """Streams with and without loop messages, of a step and of a prefill pass."""
     g = torch.Generator().manual_seed(1)
 
     def rand(*shape: int) -> torch.Tensor:
@@ -56,6 +66,8 @@ def test_read(mesh: ttnn.MeshDevice, blocks: int, bank: int, streams: int, rows:
         )
 
     def short(x: torch.Tensor) -> ttnn.Tensor:
+        if rows >= 32:
+            return put(x)
         layout, memory = ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG
         return put(pack_rows(x), layout=layout, memory=memory)
 
@@ -98,6 +110,7 @@ def test_read(mesh: ttnn.MeshDevice, blocks: int, bank: int, streams: int, rows:
     )
     for out, expected in zip(outs, want, strict=True):
         for chip in ttnn.get_device_tensors(out):
-            got = unpack_rows(ttnn.to_torch(chip).float())
+            got = ttnn.to_torch(chip).float()
+            got = got[0, 0] if rows >= 32 else unpack_rows(got)
             error = (got - expected).norm(dim=-1) / expected.norm(dim=-1)
             assert error.max() < 0.02

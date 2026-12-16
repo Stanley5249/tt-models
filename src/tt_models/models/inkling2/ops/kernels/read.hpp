@@ -1,8 +1,10 @@
-// The input of a sublayer in a decode step: layout shared by the kernels.
+// The input of a sublayer: layout shared by the kernels.
 //
-// Tiles of the tokens have only the ROWS live rows, so everything that moves or computes them takes less time.
+// In a decode step, tiles of the tokens have only the ROWS live rows, so everything that moves or computes them takes
+// less time. A prefill pass has several rows of whole tiles.
 //
-// A stream turns the residual stream into one normalized input. Its CORES cores each hold W of the width tiles.
+// A stream turns the residual stream into one normalized input. A job is one tile row of a stream. CORES cores share
+// it, and each holds W of the width tiles. They do several jobs after each other, those of a stream in a row.
 //
 //   round 1   weights of the sources: softmax of their products with a query. The last source is not normalized yet,
 //             so its norm comes along. dest = the weighted sum.
@@ -23,6 +25,7 @@ constexpr uint32_t CB_DOWN = 3;     // [2][W][INNER] for dest and for message
 constexpr uint32_t CB_UP = 4;       // [INNER][2][W]
 constexpr uint32_t CB_ONES = 5;     // ones in column 0: a matmul with it sums up rows
 constexpr uint32_t CB_SQUARE = 6;   // [1] sum of squared tiles
+// Every round takes all SCALARS tiles of the next two, so the tiles of a round are never split.
 constexpr uint32_t CB_PART = 7;     // this core's numbers of a round, one tile each, in column 0
 constexpr uint32_t CB_ALL = 8;      // those of all cores, core i in column i
 constexpr uint32_t CB_MIX = 9;      // [SOURCES + BANK] weights of the sources
@@ -43,7 +46,7 @@ constexpr uint32_t W = get_compile_time_arg_val(0);
 constexpr uint32_t CORES = get_compile_time_arg_val(1);
 constexpr uint32_t SOURCES = get_compile_time_arg_val(2);
 constexpr uint32_t BANK = get_compile_time_arg_val(3);
-constexpr uint32_t ROWS = get_compile_time_arg_val(4);  // live rows: the height of the tiles, at most 16
+constexpr uint32_t ROWS = get_compile_time_arg_val(4);  // height of the tiles: the live rows, at most 16, or 32
 
 constexpr uint32_t INNER = 2;
 constexpr uint32_t WIDTH = W * CORES;
@@ -56,3 +59,6 @@ constexpr bool has(uint32_t round) { return round != 1 || BANK != 0; }
 constexpr uint32_t BF16 = 2048;                          // a whole tile
 constexpr uint32_t SHORT = ROWS * 64, F32 = ROWS * 128;  // tiles of the live rows
 constexpr uint32_t BLOCK = SCALARS * ROWS * 4;  // bytes of a core's numbers
+
+// The first word of a row of an fp32 tile. Rows 16 to 31 are in the third face.
+inline uint32_t word_of(uint32_t row) { return row < 16 ? row * 16 : row * 16 + 256; }

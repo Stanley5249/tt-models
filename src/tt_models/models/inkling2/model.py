@@ -694,23 +694,13 @@ class Inkling2:
         at: Pass,
     ) -> None:
         cfg, layer = self.cfg, self.layers[visit.layer]
-        messages = None
-        if bank is not None:
-            messages = mix(bank, layer.messages)
         with scope("read"):
             if layer.attn_queries is None:
-                inputs = [layer.attn_norms[0](stream.partial)] * 3
+                norm = layer.attn_norms[0]
+                inputs = [self._read_one([stream.partial], self.output_query, norm)]
             else:
-                reads = mix(stream.sources(), layer.attn_queries)
-                reads = reads * (3 // len(reads))
-                if messages is not None:
-                    reads = [
-                        self._blend(layer, s, x, message)
-                        for s, x, message in zip(GATES, reads, messages, strict=False)
-                    ]
-                inputs = [
-                    norm(x) for x, norm in zip(reads, layer.attn_norms, strict=True)
-                ]
+                inputs = self._read(layer, stream, bank)
+            inputs = inputs * (3 // len(inputs))
         with scope("attention"):
             out = self.attention(layer, state, cache, inputs, at)
             attended = self.convolve(out, state.attn, layer.attn_taps, at)
@@ -720,10 +710,7 @@ class Inkling2:
         else:
             stream.partial = ttnn.add(stream.partial, attended, memory_config=DRAM)
         with scope("read"):
-            x = mix(stream.sources(), layer.mlp_query)[0]
-            if messages is not None:
-                x = self._blend(layer, "mlp", x, messages[3])
-            x = layer.mlp_norm(x)
+            x = self._read(layer, stream, bank, mlp=True)[0]
         with scope("experts"):
             out = self.experts(layer, x)
             out = self.convolve(out, state.mlp, layer.mlp_taps, at)
@@ -821,7 +808,7 @@ class Inkling2:
     def _read_one(
         sources: list[ttnn.Tensor], query: ttnn.Tensor, norm: Norm
     ) -> ttnn.Tensor:
-        """Mix the sources of a step, of which the last is not normalized yet, and norm the sum."""
+        """Mix the sources, of which the last is not normalized yet, and norm the sum."""
         return read(sources, None, query, [Read(0, norm.tiles)])[0]
 
     def convolve(
@@ -843,7 +830,7 @@ class Inkling2:
         *,
         mlp: bool = False,
     ) -> list[ttnn.Tensor]:
-        """The inputs of the attention (one, or q, k and v), or the one of the experts, in a step."""
+        """The inputs of the attention (one, or q, k and v), or the one of the experts."""
         queries = layer.mlp_query if mlp else layer.attn_queries
         assert queries is not None, "the first layer reads no earlier output"
         norms = [layer.mlp_norm] if mlp else layer.attn_norms
@@ -865,20 +852,6 @@ class Inkling2:
             for i, (norm, gate) in enumerate(zip(norms, gates, strict=True))
         ][:own]
         return read([*stream.blocks, stream.partial], bank, queries, reads)
-
-    def _blend(
-        self, layer: Layer, name: str, dest: ttnn.Tensor, message: ttnn.Tensor
-    ) -> ttnn.Tensor:
-        """Blend a loop message into a sublayer input."""
-        down, up = layer.controllers[name]
-        both = ttnn.concat(
-            [self.unit(dest), self.unit(message)], -1, memory_config=DRAM
-        )
-        change = ttnn.tanh(linear(linear(both, down), up))
-        hidden = self.cfg.hidden_size
-        forget, gain = columns(change, 0, hidden), columns(change, hidden, 2 * hidden)
-        kept = ttnn.add(dest, ttnn.multiply(forget, dest))
-        return ttnn.add(kept, ttnn.multiply(gain, message))
 
     def attention(
         self,
@@ -939,7 +912,7 @@ class Inkling2:
             lanes,
         )
         out = ttnn.experimental.nlp_concat_heads(out, memory_config=DRAM)
-        out = linear(ttnn.multiply(out, ttnn.sigmoid(gate)), layer.w_o)
+        out = linear(ttnn.multiply(out, ttnn.sigmoid(gate)), layer.w_o, KV)
         return pair_reduce(self.place, out)
 
     def experts(self, layer: Layer, x: ttnn.Tensor) -> ttnn.Tensor:
@@ -951,5 +924,5 @@ class Inkling2:
         experts, top_k = cfg.n_routed_experts, cfg.num_experts_per_tok
         routes = route(both, self.route_scale, top_k, ranked=experts, values_at=experts)
         op = self.ops.experts
-        out = routed_experts(op, x, routes, layer.gate_up, layer.down, top_k)
+        out = routed_experts(op, x, routes, layer.gate_up, layer.down, top_k, dtype=KV)
         return pair_reduce(self.place, out)

@@ -1,5 +1,6 @@
-"""The input of a sublayer in a decode step: mix, loop message and norm in one program (kernels/read.hpp)."""
+"""The input of a sublayer: mix, loop message and norm in one program (kernels/read.hpp)."""
 
+import functools
 from dataclasses import dataclass
 
 import ttnn
@@ -21,6 +22,7 @@ TILE = 32
 TILES = 8  # width tiles per core: what dest holds
 INNER = 2  # tiles of a gate's inner layer
 ROUNDS = 3
+MOST_JOBS = 8  # of a core: three streams of 16 tile rows on 7 groups of cores take 7
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,44 @@ class Read:
     message: Message | None = None
 
 
+@dataclass(frozen=True)
+class _Plan:
+    """The cores of a program, and what each of them does."""
+
+    cores: ttnn.CoreRangeSet
+    reader: dict[ttnn.CoreCoord, list[int]]
+    writer: dict[ttnn.CoreCoord, list[int]]
+    compute: dict[ttnn.CoreCoord, list[int]]
+
+
+@functools.cache
+def _plan(
+    mesh: ttnn.MeshDevice, n: int, streams: int, tiles: int, *, tall: bool
+) -> _Plan:
+    """Deal the tile rows of all streams to groups of `n` cores."""
+    grid = grid_cores(mesh)
+    jobs = [(s, t) for s in range(streams) for t in range(tiles)]
+    groups = min(len(grid) // n, len(jobs))
+    plan = _Plan(core_set(grid[: groups * n]), {}, {}, {})
+    for g in range(groups):
+        own = jobs[g * len(jobs) // groups : (g + 1) * len(jobs) // groups]
+        cores = grid[g * n : (g + 1) * n]
+        at = [mesh.worker_core_from_logical_core(c) for c in cores]
+        # The cached program of other pass lengths takes the same number of arguments.
+        none = [(0, 0)] * ((MOST_JOBS if tall else 1) - len(own))
+        flat = [v for job in own + none for v in job]
+        for j, core in enumerate(cores):
+            plan.reader[core] = [j * TILES, len(own), *flat]
+            plan.writer[core] = [
+                j,
+                len(own),
+                *(v for c in at for v in (c.x, c.y)),
+                *flat,
+            ]
+            plan.compute[core] = [len(own), *(s for s, _ in own + none)]
+    return plan
+
+
 def read(
     sources: list[ttnn.Tensor],
     bank: list[ttnn.Tensor] | None,
@@ -50,44 +90,51 @@ def read(
 ) -> list[ttnn.Tensor]:
     """Compute the inputs side by side.
 
-    sources: `row_tiles` tensors, normalized except for the last one. bank: normalized, or None without
-    messages. queries [1, 1, H, 32 Q] holds query q in column 32 q. Returns `row_tiles` tensors.
+    sources: `row_tiles` tensors of a step, or [1, 1, T, H] in tiles, normalized except for the last one. bank:
+    normalized, or None without messages. queries [1, 1, H, 32 Q] holds query q in column 32 q. Returns tensors
+    like the sources.
     """
     mesh = queries.device()
     width = queries.shape[2] // TILE
     n = width // TILES
     tensors = [*sources, *(bank or [])]
     rows = tile_rows(sources[0])
+    tall = rows == TILE
     sides = 2 if bank else 1
-    cores = grid_cores(mesh, n * len(reads))
-    where = core_set(cores)
-    outs = [row_tiles(mesh, width, rows) for _ in reads]
-    reader: dict[ttnn.CoreCoord, list[int]] = {}
-    writer: dict[ttnn.CoreCoord, list[int]] = {}
-    for i, (one, out) in enumerate(zip(reads, outs, strict=True)):
-        own = cores[i * n : (i + 1) * n]
-        noc = [mesh.worker_core_from_logical_core(c) for c in own]
+    if tall:
+        outs = [
+            ttnn.allocate_tensor_on_device(
+                sources[0].shape,
+                ttnn.bfloat16,
+                ttnn.TILE_LAYOUT,
+                mesh,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for _ in reads
+        ]
+    else:
+        outs = [row_tiles(mesh, width, rows) for _ in reads]
+    plan = _plan(
+        mesh, n, len(reads), sources[0].shape[2] // TILE if tall else 1, tall=tall
+    )
+    where, twice = plan.cores, 1 + int(tall)
+    addresses: list[int] = []
+    for one in reads:
         m = one.message
         extra = [m.queries, m.down, m.up] if m else [queries] * 3
-        head = [
+        addresses += [
             queries.buffer_address(),
             one.query,
             extra[0].buffer_address(),
             m.query if m else 0,
             one.weight.buffer_address(),
             *(t.buffer_address() for t in extra[1:]),
-            *(t.buffer_address() for t in tensors),
         ]
-        for j, core in enumerate(own):
-            reader[core] = [j * TILES, *head]
-            writer[core] = [
-                out.buffer_address(),
-                j,
-                *(v for c in noc for v in (c.x, c.y)),
-            ]
+    addresses += [t.buffer_address() for t in tensors]
     first = reads[0].message
     common = [TILES, n, len(sources), len(bank or []), rows]
     strides = [
+        len(reads),
         queries.shape[3] // TILE,
         first.queries.shape[3] // TILE if first else 1,
     ]
@@ -102,8 +149,8 @@ def read(
         return cb(index, tiles, fmt, where, rows=rows)
 
     cbs = [
-        buffer(0, count * TILES, bf16),
-        cb(1, sides * TILES, bf16, where),
+        buffer(0, twice * count * TILES, bf16),
+        cb(1, twice * sides * TILES, bf16, where),
         buffer(2, TILES, bf16),
         cb(5, 1, bf16, where),
         buffer(6, 1),
@@ -111,8 +158,8 @@ def read(
         buffer(8, scalars),
         buffer(9, count),
         buffer(10, TILES),
-        buffer(14, 3),
-        buffer(16, TILES, bf16),
+        buffer(14, 3 if bank else 1),
+        buffer(16, twice * TILES, bf16),
         cb(20, 1, f32, where, ROUNDS * n * block),
         cb(21, 1, f32, where, block),
     ]
@@ -138,23 +185,27 @@ def read(
             where,
             ttnn.ReaderConfigDescriptor(),
             [*common, *strides, TILE_BYTES[gate], *accessors],
-            reader,
+            plan.reader,
         ),
         kernel(
             "read_writer.cpp",
             where,
             ttnn.WriterConfigDescriptor(),
             [*common, *accessor_args(outs[0])],
-            writer,
+            plan.writer,
         ),
         kernel(
             "read_compute.cpp",
             where,
             compute_config(ttnn.MathFidelity.HiFi3, full_sync=True),
             common,
-            dict.fromkeys(cores, scale),
+            plan.compute,
         ),
     ]
+    for one, shared in zip(
+        kernels, (addresses, [t.buffer_address() for t in outs], scale), strict=True
+    ):
+        one.common_runtime_args = shared
     semaphores = [
         ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, where, 0)
         for i in range(ROUNDS)

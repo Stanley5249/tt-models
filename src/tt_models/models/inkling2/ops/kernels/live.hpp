@@ -1,4 +1,4 @@
-// SFPU functions for the live rows of a decode step, which lie in the upper faces.
+// SFPU functions for the ROWS live rows of a tile: up to 16 in a decode step, or all 32.
 //
 // The tile functions of tt-metal compute all 32 rows and 32 columns, and take one pass per step. An SFPU iteration
 // handles 4 rows and half of a face's 16 columns, so 8 rows of one column take 2 iterations and not 32.
@@ -14,6 +14,14 @@ namespace ckernel::sfpu {
 
 constexpr uint32_t SFPU_TILE = 32;  // SFPU rows of a tile
 
+// From four rows of column 0 to the next four. Rows 16 to 31 lie behind the right upper face.
+inline void next_fours(int i) {
+    // An increment holds at most 3.
+    for (int k = 0; k < (i == 3 ? 5 : 1); ++k) {
+        sfpi::dst_reg += 2;
+    }
+}
+
 // Column 0: x -> 1 / sqrt(x scale + epsilon).
 template <int FOURS>
 inline void inverse_norm_column(uint32_t scale, uint32_t epsilon) {
@@ -21,7 +29,7 @@ inline void inverse_norm_column(uint32_t scale, uint32_t epsilon) {
         sfpi::vFloat x = sfpi::dst_reg[0];
         x = x * Converter::as_float(scale) + Converter::as_float(epsilon);
         sfpi::dst_reg[0] = _calculate_sqrt_body_<false, true, true>(x);
-        sfpi::dst_reg += 2;
+        next_fours(i);
     }
 }
 
@@ -33,7 +41,7 @@ inline void clip_column(uint32_t scale, uint32_t epsilon, uint32_t factor, uint3
         x = x * Converter::as_float(scale) + Converter::as_float(epsilon);
         x = _calculate_sqrt_body_<false, true, true>(x);
         sfpi::dst_reg[0] = sfpi::min(sfpi::vFloat(x * Converter::as_float(factor)), Converter::as_float(most));
-        sfpi::dst_reg += 2;
+        next_fours(i);
     }
 }
 
@@ -42,7 +50,7 @@ template <int FOURS, int BY>
 inline void multiply_column() {
     for (int i = 0; i < FOURS; ++i) {
         sfpi::dst_reg[0] = sfpi::vFloat(sfpi::dst_reg[0]) * sfpi::vFloat(sfpi::dst_reg[BY * static_cast<int>(SFPU_TILE)]);
-        sfpi::dst_reg += 2;
+        next_fours(i);
     }
 }
 
@@ -61,7 +69,7 @@ inline void softmax_column() {
         for (uint32_t t = 0; t < COUNT; ++t) {
             sfpi::dst_reg[t * SFPU_TILE] = sfpi::vFloat(sfpi::dst_reg[t * SFPU_TILE]) * inverse;
         }
-        sfpi::dst_reg += 2;
+        next_fours(i);
     }
 }
 
@@ -113,7 +121,10 @@ inline void tanh_face() {
 #endif
 
 constexpr int FOURS = (ROWS + 3) / 4;
-static_assert(ROWS <= 16, "the live rows are in the upper faces");
+static_assert(ROWS <= 16 || ROWS == 32, "live rows in the upper faces, or all");
+// of the functions for whole faces
+#define LIVE_FACES (ROWS > 16 ? VectorMode::RC : VectorMode::R)
+constexpr int FACE_STEPS = ROWS > 16 ? 8 : 2 * FOURS;
 
 ALWI void inverse_norm_init() { MATH(SFPU_UNARY_INIT_FN(rsqrt, sfpu::rsqrt_init, (false))); }
 ALWI void inverse_norm_live(uint32_t tile, uint32_t scale, uint32_t epsilon) {
@@ -141,19 +152,19 @@ ALWI void softmax_live(uint32_t first) {
 
 // After softmax_init(), like the next two.
 ALWI void exp_live(uint32_t tile) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, exp_face, (2 * FOURS), tile, VectorMode::R));
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, exp_face, (FACE_STEPS), tile, LIVE_FACES));
 }
 
 template <uint32_t COUNT>
 ALWI void weigh_live(uint32_t first) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, weigh_face, (2 * FOURS, COUNT), first, VectorMode::R));
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, weigh_face, (FACE_STEPS, COUNT), first, LIVE_FACES));
 }
 
 template <uint32_t COUNT>
 ALWI void gate_live(uint32_t first) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gate_face, (2 * FOURS, COUNT), first, VectorMode::R));
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, gate_face, (FACE_STEPS, COUNT), first, LIVE_FACES));
 }
 
 ALWI void tanh_live(uint32_t tile) {
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, tanh_face, (2 * FOURS), tile, VectorMode::R));
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, tanh_face, (FACE_STEPS), tile, LIVE_FACES));
 }
