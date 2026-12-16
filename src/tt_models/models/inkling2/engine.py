@@ -136,6 +136,8 @@ class Engine:
         for rows in range(TILE, PASS_ROWS + 1, TILE):
             self.model.prefill(0, torch.zeros(rows, dtype=torch.long))
         capture([*self.decoders, *self.blocks])
+        # The inputs of a step are so small that waking other threads takes longer than the math.
+        torch.set_num_threads(1)
 
     def close(self) -> None:
         """Free the traces."""
