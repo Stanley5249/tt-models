@@ -70,7 +70,8 @@ def read(
         )
         for _ in reads
     ]
-    reader, writer = {}, {}
+    reader: dict[ttnn.CoreCoord, list[int]] = {}
+    writer: dict[ttnn.CoreCoord, list[int]] = {}
     for i, (one, out) in enumerate(zip(reads, outs, strict=True)):
         own = cores[i * n : (i + 1) * n]
         noc = [mesh.worker_core_from_logical_core(c) for c in own]

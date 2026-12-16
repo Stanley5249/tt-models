@@ -299,7 +299,12 @@ class Layer:
         def get(name: str) -> torch.Tensor:
             return ckpt.get(name).float()
 
-        def put(name: str, build, dtype=BF16, **kwargs) -> ttnn.Tensor:
+        def put(
+            name: str,
+            build: Callable[[], torch.Tensor],
+            dtype: ttnn.DataType = BF16,
+            **kwargs: ttnn.Layout,
+        ) -> ttnn.Tensor:
             return load.put(f"L{i}.{name}", build, dtype, **kwargs)
 
         def queries(name: str) -> torch.Tensor:
@@ -356,7 +361,7 @@ class Layer:
                     [static(f"{p}attn.{s}_sconv.weight") for s in "kv"], -1
                 ),
             )
-            self.w_change = None
+            self.w_change: list[ttnn.Tensor] | None = None
         else:
             self.kv_taps = put(
                 "kv_taps",
@@ -378,7 +383,8 @@ class Layer:
         self.attn_taps = put("attn_taps", lambda: static(p + "attn_sconv.weight"))
         self.mlp_taps = put("mlp_taps", lambda: static(p + "mlp_sconv.weight"))
 
-        self.messages = None
+        self.messages: ttnn.Tensor | None = None
+        self.controllers: dict[str, tuple[ttnn.Tensor, ttnn.Tensor]] = {}
         if i in cfg.core:
 
             def message_queries() -> torch.Tensor:
@@ -709,6 +715,7 @@ class Inkling2:
     ) -> list[ttnn.Tensor]:
         """The inputs q, k and v of the attention, or the one of the experts, in a decode step."""
         queries = layer.mlp_query if mlp else layer.attn_queries
+        assert queries is not None, "the first layer reads no earlier output"
         norms = [layer.mlp_norm] if mlp else layer.attn_norms
         gates = GATES[3:] if mlp else GATES[:3]
         # Without messages, a local layer reads the same input three times.

@@ -22,7 +22,16 @@ HEADS, SHARED, DIM, D_REL = 2, 3, 128, 16
 PASS = 256
 
 
-def expected(q, r, sink, k, v, bias, *, local: bool) -> torch.Tensor:
+def expected(
+    q: torch.Tensor,
+    r: torch.Tensor,
+    sink: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    bias: torch.Tensor,
+    *,
+    local: bool,
+) -> torch.Tensor:
     """The attention of whole sequences: q [QH, T, D], k and v [KH, T, D]."""
     tokens = q.shape[1]
     k, v = (t.repeat_interleave(SHARED, 0) for t in (k, v))

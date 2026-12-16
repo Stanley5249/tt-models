@@ -12,19 +12,20 @@ engine, so `tt-scope requests` works on the recording.
 """
 
 import argparse
+import gzip
 import json
 import random
 import statistics
 import time
 from dataclasses import dataclass, field
-from itertools import pairwise
+from itertools import islice, pairwise
 from pathlib import Path
+from typing import cast
 
 import torch
 import ttnn
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-from scripts.serve.replay import load
 from tt_models.common.mesh import open_n300
 from tt_models.models.inkling2.checkpoint import Checkpoint
 from tt_models.models.inkling2.model import LAGS, PASS_ROWS, Decoder, Inkling2
@@ -53,7 +54,7 @@ class Agent:
     turn: int = -1
     wake: float = 0.0
     arrived: float = 0.0
-    first: float | None = None
+    first: float = 0.0
     rows: list[dict[str, float]] = field(default_factory=list)
 
     @property
@@ -62,25 +63,29 @@ class Agent:
         return f"agent{self.slot}-turn{self.turn}"
 
 
-def conversation(tokenizer, path: Path, turns: int) -> tuple[torch.Tensor, list[Turn]]:
+def conversation(
+    tokenizer: PreTrainedTokenizerBase, path: Path, turns: int
+) -> tuple[torch.Tensor, list[Turn]]:
     """The tokens of a captured session and its requests."""
-    prompts, replies = [], []
-    for record in load(path)[: turns + 1]:
-        messages = json.loads(json.dumps(record["request"]["messages"]))
+    prompts: list[list[int]] = []
+    replies: list[int] = []
+    with gzip.open(path, "rt") as lines:
+        records = [json.loads(line) for line in islice(lines, turns + 1)]
+    for record in records:
+        messages = record["request"]["messages"]
         for message in messages:
             for call in message.get("tool_calls") or []:
                 call["function"]["arguments"] = json.loads(
                     call["function"]["arguments"]
                 )
-        prompts.append(
-            tokenizer.apply_chat_template(
-                messages,
-                tools=record["request"].get("tools"),
-                add_generation_prompt=True,
-                tokenize=True,
-                return_dict=False,
-            )
+        prompt = tokenizer.apply_chat_template(
+            messages,
+            tools=record["request"].get("tools"),
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=False,
         )
+        prompts.append(cast("list[int]", prompt))
         replies.append(record["completion_tokens"])
     for a, b in pairwise(prompts):
         assert b[: len(a)] == a, "a prompt does not continue the last one"
@@ -223,6 +228,7 @@ def main() -> None:
     args = parser.parse_args()
     checkpoint = Checkpoint()
     tokenizer = AutoTokenizer.from_pretrained(checkpoint.root)
+    assert tokenizer is not None
     paths = sorted(SESSIONS.glob("pi-*.jsonl.gz"))
     agents = [
         Agent(
