@@ -135,9 +135,11 @@ class Decoder(_Graph):
         """Run the graph and keep its outputs."""
         m = self.model
         x = ttnn.to_memory_config(self.inputs["x"], ttnn.L1_MEMORY_CONFIG)
-        self.hidden, self.net = m.forward(x, self.at)
+        hidden, self.net = m.forward(x, self.at)
         with scope("head"):
-            self.lists = m.head.top(self.hidden, m.head.weight)
+            self.lists = m.head.top(hidden, m.head.weight)
+            # for `logits`. A prefill pass needs all of L1.
+            self.hidden = ttnn.to_memory_config(hidden, ttnn.DRAM_MEMORY_CONFIG)
 
     def step(self, jobs: dict[int, Job]) -> dict[int, Scores]:
         """Run the jobs of some lanes. Returns the scores of every row."""

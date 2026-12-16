@@ -247,9 +247,10 @@ def attend(
         cb(10, 1, u32, where, scratch(pages)),
         cb(11, 1, u32, where, scratch(pages)),
         buffer(12, max(rounds, 1) * shared * vt, f32),
-        buffer(13, shared * dt, bf16),
         buffer(16, shared * dt, bf16),
     ]
+    if at:
+        cbs.append(buffer(13, shared * dt, bf16))
     common = [shared, dt, rt_tiles, mask_tiles, WINDOW, CHUNK, int(cache.local)]
     common += [part_rows, shards, count]
     io = [TILE_BYTES[KV], kv_heads]
