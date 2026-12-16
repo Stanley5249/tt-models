@@ -61,9 +61,7 @@ void kernel_main() {
     for (uint32_t t = 0; t < TOKENS; ++t) {
         tt_l1_ptr uint16_t* ids = route + t * 2 * TOP_K;
         for (uint32_t s = 0; s < TOP_K; ++s) {
-            tt_l1_ptr Entry* entry = entries + count[ids[s]]++;
-            entry->place = t * 16 + s;
-            entry->weight = ids[TOP_K + s];
+            entries[count[ids[s]]++].place = t * 16 + s;
         }
     }
     cb_push_back(CB_JOBS, 1);
@@ -84,7 +82,8 @@ void kernel_main() {
         cb_reserve_back(CB_RW, 2);
         volatile tt_l1_ptr uint32_t* rw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_RW));
         for (uint32_t r = 0; r < JOB_TOKENS; ++r) {  // rows without a token get weight 0
-            const uint32_t w = r < n ? entry[r].weight : 0;
+            const uint32_t place = r < n ? entry[r].place : 0;
+            const uint32_t w = r < n ? route[(place >> 4) * 2 * TOP_K + TOP_K + (place & 15)] : 0;
             const uint32_t ww = (w << 16) | w;
             volatile tt_l1_ptr uint32_t* p = rw + (r >> 5) * 512 + ((r & 31) >> 4) * 256 + (r & 15) * 8;
             for (uint32_t i = 0; i < 8; ++i) {

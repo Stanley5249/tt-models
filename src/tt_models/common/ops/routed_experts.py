@@ -85,7 +85,7 @@ def _jobs_program(
     bf16 = ttnn.bfloat16
     jobs = op.experts + tokens * top_k // JOB_TOKENS + 1
     jobs_bytes = (
-        tokens * top_k * 4 + 4 * op.experts + 64 + 8 * jobs + tokens * top_k * 4
+        tokens * top_k * 4 + 4 * op.experts + 64 + 8 * jobs + tokens * top_k * 2
     )
     cbs = [
         cb(0, 2 * op.h_t, bf16, where),
