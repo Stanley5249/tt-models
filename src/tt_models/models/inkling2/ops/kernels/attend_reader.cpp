@@ -1,5 +1,5 @@
 // Queries, the diagonal of r, the distance table, sinks and keys (see attend.hpp).
-// compile-time args: attend.hpp's, then [TILE_BYTES of keys and table, KV_HEADS, TABLE_ROWS]
+// compile-time args: attend.hpp's, then [TILE_BYTES of keys and table, KV_HEADS, TABLE_ROWS, WHOLE_PART]
 //   + accessors (q, r, sink, k, table, parts, pages)
 // runtime args: [q, r, sink, k, table, parts, pages, tile rows of the pass, unit, shard, page of lane 0]
 #include "api/dataflow/dataflow_api.h"
@@ -10,7 +10,8 @@
 constexpr uint32_t KB = get_compile_time_arg_val(10);
 constexpr uint32_t KV_HEADS = get_compile_time_arg_val(11);
 constexpr uint32_t TABLE_ROWS = get_compile_time_arg_val(12);  // tiles of r in the stored table, before the mask
-constexpr auto q_args = TensorAccessorArgs<13>();
+constexpr bool WHOLE_PART = get_compile_time_arg_val(13) == 1;  // every query reads what the part's last one does
+constexpr auto q_args = TensorAccessorArgs<14>();
 constexpr auto r_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
 constexpr auto s_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
 constexpr auto k_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
@@ -107,7 +108,7 @@ void kernel_main() {
                 }
             }
             copy32(r + source, diagonal + column / 2 * BF16 + (2 * below + (column & 1)) * FACE + line);
-            const uint32_t one = to + j;
+            const uint32_t one = to + (WHOLE_PART ? n - 1 : j);
             const uint32_t face = diagonal + (RT + one / 32) * BF16 + (2 * below + (one >> 4 & 1)) * FACE + line;
             reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face)[one & 15] = 0x3F80;
             const uint32_t value = *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sink + source);

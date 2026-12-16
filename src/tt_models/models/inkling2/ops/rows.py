@@ -35,11 +35,15 @@ def _run(
     return ttnn.generic_op(io, program)
 
 
-def to_rows(place: Placement, x: ttnn.Tensor, rows: int) -> ttnn.Tensor:
-    """The first rows of x [1, 1, 32, W] TILE as `Placement.row_tiles`."""
+def to_rows(
+    place: Placement, x: ttnn.Tensor, rows: int, *, lower: bool = False
+) -> ttnn.Tensor:
+    """The first rows of x [1, 1, 32, W] TILE as `Placement.row_tiles`, or those from row 16 on."""
     cols = x.shape[3] // TILE
     out = place.row_tiles(cols, rows)
-    return _run("rows.cpp", place, [rows, cols, 1], [x, out], cols * rows * 64)
+    return _run(
+        "rows.cpp", place, [rows, cols, 1, int(lower)], [x, out], cols * rows * 64
+    )
 
 
 def from_rows(place: Placement, x: ttnn.Tensor) -> ttnn.Tensor:
@@ -52,4 +56,4 @@ def from_rows(place: Placement, x: ttnn.Tensor) -> ttnn.Tensor:
         place.mesh,
         ttnn.DRAM_MEMORY_CONFIG,
     )
-    return _run("rows.cpp", place, [rows, cols, 0], [x, out], cols * rows * 64)
+    return _run("rows.cpp", place, [rows, cols, 0, 0], [x, out], cols * rows * 64)

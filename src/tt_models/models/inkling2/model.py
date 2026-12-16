@@ -2,8 +2,8 @@
 
 Prefill and decode run the same code. A pass is a tile tensor of rows, and a `Pass` says which
 position of which sequence every row holds. A prefill pass holds consecutive positions of one sequence.
-A decode step holds up to `step_rows` consecutive positions of every lane, lane b from row b * step_rows on, so it can
-verify drafts. A lane is where a running sequence keeps its state.
+A decode step holds up to `step_rows` consecutive positions of several lanes, so it can verify drafts (`steps.py`).
+A lane is where a running sequence keeps its state.
 
 Each chip holds half of the attention heads and half of every expert, and the chips add their halves.
 
@@ -22,16 +22,9 @@ from typing import Any
 import torch
 import ttnn
 
-from tt_models.common.device import (
-    HIFI3,
-    TILE,
-    WeightLoader,
-    matmul_config,
-    norm_weight,
-)
+from tt_models.common.device import HIFI3, TILE, WeightLoader
 from tt_models.common.ops.feed_forward import FeedForwardOp, down_blocks, gate_up_units
-from tt_models.common.ops.lm_head import LmHead
-from tt_models.common.ops.norm import gamma_tile_row, rms_norm
+from tt_models.common.ops.head import Head
 from tt_models.common.ops.pair_reduce import pair_reduce
 from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.routed_experts import routed_experts
@@ -40,27 +33,33 @@ from tt_models.common.timeline import scope
 from tt_models.models.inkling2.cache import KvPool
 from tt_models.models.inkling2.checkpoint import Checkpoint
 from tt_models.models.inkling2.config import Visit
+from tt_models.models.inkling2.draft import Angles, Drafter
 from tt_models.models.inkling2.ops.attend import (
     KV,
-    STEP_ROWS,
     Cache,
     attend,
     distance_table,
     store,
 )
 from tt_models.models.inkling2.ops.convolve import TAPS, convolve, state_shape
-from tt_models.models.inkling2.ops.parts import (
-    Span,
-    parts_page,
-    prefill_parts,
-    step_parts,
-)
+from tt_models.models.inkling2.ops.parts import Span, parts_page, prefill_parts
 from tt_models.models.inkling2.ops.read import Message, Read, read
 from tt_models.models.inkling2.ops.rows import from_rows, to_rows
+from tt_models.models.inkling2.tensors import (
+    BF16,
+    DRAM,
+    F32,
+    RM,
+    Norm,
+    clip,
+    columns,
+    linear,
+    rms,
+    split_heads,
+    weighted,
+)
 
 PASS_ROWS = 256  # most rows of a prefill pass
-MAX_STEP = 16  # most rows of a decode step: `read` keeps its numbers in one tile face
-EPSILON = 1e-6
 FEATURES = (5, 23, 41)  # visits before which the drafter reads the residual stream
 GATES = (
     "attn",
@@ -68,11 +67,6 @@ GATES = (
     "v",
     "mlp",
 )  # what a loop message changes, in the order of its queries
-GRID = 64  # cores
-WIDE = 32  # output tiles that are worth all cores
-BLOCK_TILES = 128  # most weight tiles of a matmul block on a core
-BF16, F32, RM = ttnn.bfloat16, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT
-DRAM = ttnn.DRAM_MEMORY_CONFIG
 
 
 @dataclass
@@ -82,47 +76,15 @@ class Pass:
     parts: ttnn.Tensor  # the records of kernels/rows.hpp
     tau: ttnn.Tensor  # [1, 1, T, 1]: the score scale of the global layers
     rows: int
-    step_rows: int | None  # rows per lane of a decode step
-    positions: ttnn.Tensor | None = (
-        None  # int32 [1, 1, 1, 32] of a step, -1 for idle rows
-    )
+    angles: Angles | None  # for the drafter
+    step_rows: int | None = None  # rows per lane of a decode step
+    live: int = 0  # rows of a decode step
+    positions: ttnn.Tensor | None = None  # int32 [1, 1, 1, 32] of a step, -1 for idle
 
     @property
     def memory(self) -> ttnn.MemoryConfig:
         """Where the residual stream lies."""
         return DRAM if self.step_rows is None else ttnn.L1_MEMORY_CONFIG
-
-
-class Norm:
-    """Scale rows to a mean square of one, and then by a weight."""
-
-    def __init__(
-        self,
-        put: Callable[..., ttnn.Tensor],
-        name: str,
-        weight: Callable[[], torch.Tensor],
-    ) -> None:
-        """Upload the weight [C] in the layout of each program."""
-        self.sticks = put(name, lambda: norm_weight(weight()), layout=RM)
-        self.tiles = put(f"{name}_tiles", lambda: gamma_tile_row(weight()))
-
-    def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """Normalize [1, 1, T, C]."""
-        if x.shape[2] == TILE:
-            # TTNN's program would run on one core.
-            return rms_norm(x, self.tiles, EPSILON)
-        return rms(x, self.sticks)
-
-
-def rms(x: ttnn.Tensor, weight: ttnn.Tensor | None = None) -> ttnn.Tensor:
-    """`Norm` for any shape."""
-    return ttnn.rms_norm(
-        x,
-        weight=weight,
-        epsilon=EPSILON,
-        memory_config=DRAM,
-        compute_kernel_config=HIFI3,
-    )
 
 
 @dataclass
@@ -136,73 +98,6 @@ class Stream:
     def sources(self) -> list[ttnn.Tensor]:
         """What a sublayer reads, normalized."""
         return [*self.blocks, self.unit(self.partial)]
-
-
-def linear(
-    x: ttnn.Tensor,
-    w: ttnn.Tensor,
-    dtype: ttnn.DataType = BF16,
-    activation: str | None = None,
-) -> ttnn.Tensor:
-    """x @ w for few or many rows."""
-    inner, cols = w.shape[2] // TILE, w.shape[3] // TILE
-    if x.shape[2] == TILE and cols >= WIDE:
-        # The 2D program gives a single row to 8 cores. This one splits the columns over all of them.
-        per = -(-cols // GRID)
-        config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-            compute_with_storage_grid_size=(8, 8),
-            in0_block_w=math.gcd(inner, 8),
-            out_subblock_h=1,
-            out_subblock_w=next(s for s in (4, 3, 2, 1) if per % s == 0),
-            per_core_M=1,
-            per_core_N=per,
-            fuse_batch=True,
-            fused_activation=None,
-            mcast_in0=True,
-        )
-    else:
-        config = matmul_config(x, w)
-        # The widest projections would not fit in L1 with the usual block.
-        config.in0_block_w = next(
-            b
-            for b in range(config.in0_block_w, 0, -1)
-            if inner % b == 0 and b * config.per_core_N <= BLOCK_TILES
-        )
-    return ttnn.linear(
-        x,
-        w,
-        program_config=config,
-        compute_kernel_config=HIFI3,
-        memory_config=DRAM,
-        dtype=dtype,
-        activation=activation,
-    )
-
-
-def clip(x: ttnn.Tensor, threshold: float, scale: float = 1.0) -> ttnn.Tensor:
-    """Shrink rows longer than the threshold, and scale all rows."""
-    square = ttnn.sum(ttnn.square(x), -1, keepdim=True, compute_kernel_config=HIFI3)
-    factor = ttnn.multiply(ttnn.rsqrt(ttnn.add(square, 1e-6)), threshold * scale)
-    return ttnn.multiply(x, ttnn.minimum(factor, scale))
-
-
-def weighted(
-    values: ttnn.Tensor, weights: ttnn.Tensor, memory: ttnn.MemoryConfig = DRAM
-) -> ttnn.Tensor:
-    """Sum of values [1, N, T, C] times weights that broadcast to them, over N."""
-    return ttnn.sum(
-        ttnn.multiply(values, weights),
-        1,
-        keepdim=True,
-        compute_kernel_config=HIFI3,
-        memory_config=memory,
-    )
-
-
-def columns(x: ttnn.Tensor, start: int, end: int) -> ttnn.Tensor:
-    """x[..., start:end]."""
-    s = x.shape
-    return ttnn.slice(x, [0, 0, 0, start], [s[0], s[1], s[2], end], memory_config=DRAM)
 
 
 def mix(sources: list[ttnn.Tensor], queries: ttnn.Tensor) -> list[ttnn.Tensor]:
@@ -439,6 +334,8 @@ class Inkling2:
         lanes: int = 4,
         max_tokens: int = 8192,
         snapshots: int = 0,
+        *,
+        drafter: bool = False,
     ) -> None:
         """Load the weights and reserve the state of the convolutions. `reserve` adds the KV cache."""
         self.mesh, self.lanes, self.snapshots = mesh, lanes, snapshots
@@ -466,8 +363,6 @@ class Inkling2:
             VisitState(self.layers[v.layer], mesh, lanes, snapshots)
             for v in self.visits
         ]
-        # What the drafter reads of a pass, when a list is set: the residual stream before some visits.
-        self.features: list[ttnn.Tensor] | None = None
         self.ones = self.put(torch.ones(1, 1, TILE, TILE), KV)
         self.route_scale = self.put(
             torch.full((1, 1, 1, cfg.n_routed_experts), cfg.route_scale), layout=RM
@@ -483,16 +378,26 @@ class Inkling2:
         self.unit = Norm(load.put, "unit", lambda: torch.ones(cfg.hidden_size))
         self.embed_weight = ckpt.get("embed.weight")
         self.embed_norm = ckpt.get("embed_norm.weight").float()
-        self.lm_head = LmHead(
-            place, cfg.hidden_size, cfg.vocab_size // tp, ttnn.bfloat8_b
-        )
 
-        def unembed() -> list[torch.Tensor]:
+        def unembed() -> torch.Tensor:
             w = ckpt.get("unembed.weight").float()
             w[cfg.unpadded_vocab_size :] = 0
-            return list(w.T.chunk(tp, dim=-1))
+            return w
 
-        self.unembed = self.lm_head.upload(load, "unembed", unembed)
+        shape = (cfg.vocab_size, cfg.hidden_size)
+        self.head = Head(
+            place,
+            load,
+            shape,
+            unembed,
+            name="unembed",
+            tokens=cfg.unpadded_vocab_size,
+        )
+        self.drafter = Drafter(place, ckpt, load, self.ones) if drafter else None
+        # Whether each visit reads a window only, and then each layer of the drafter.
+        self.locals = [cfg.is_local(v.layer) for v in self.visits]
+        if self.drafter:
+            self.locals += self.drafter.locals
 
     def put(
         self,
@@ -514,13 +419,15 @@ class Inkling2:
 
     def reserve(self, blocks: int) -> KvPool:
         """Allocate the KV cache."""
-        self.pool = KvPool(self.mesh, self.cfg, self.lanes, self.max_tokens, blocks)
+        self.pool = KvPool(
+            self.mesh, self.cfg, self.locals, self.lanes, self.max_tokens, blocks
+        )
         return self.pool
 
     def reserve_all(self) -> None:
         """Allocate a KV cache that holds `max_tokens` positions of every lane, without vLLM."""
         window = self.cfg.sliding_window_size + PASS_ROWS
-        blocks = KvPool.needed(self.cfg, self.lanes, self.max_tokens, window)
+        blocks = KvPool.needed(self.locals, self.lanes, self.max_tokens, window)
         self.reserve(blocks).assign(self.max_tokens, window)
 
     def logits(self, hidden: ttnn.Tensor, row: int, count: int = 1) -> torch.Tensor:
@@ -532,16 +439,20 @@ class Inkling2:
             [1, 1, tile + TILE, hidden.shape[3]],
             memory_config=DRAM,
         )
-        out = self.lm_head.allocate_logits(TILE)
-        self.lm_head(rows, self.unembed, out)
+        out = self.head.program.allocate_logits(TILE)
+        self.head.program(rows, self.head.weight, out)
         host = ttnn.to_torch(
             out, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=-1)
         )
-        cap = self.cfg.final_logit_softcapping
         first = row - tile
         logits = host.float()[
             0, 0, first : first + count, : self.cfg.unpadded_vocab_size
         ]
+        return self.soft_cap(logits)
+
+    def soft_cap(self, logits: torch.Tensor) -> torch.Tensor:
+        """The last step of the head."""
+        cap = self.cfg.final_logit_softcapping
         return torch.tanh(logits / cap) * cap
 
     # -- passes ------------------------------------------------------------------
@@ -585,18 +496,28 @@ class Inkling2:
             self.put(parts_page(prefill_parts(span)), ttnn.uint32, RM),
             self.put(self.tau(torch.arange(base, base + rows))),
             rows,
-            None,
+            self.angles(torch.arange(base, base + rows)),
         )
-        return self.forward(self.put(self.embed(padded)), at)
+        return self.forward(self.put(self.embed(padded)), at)[0]
 
-    def forward(self, x: ttnn.Tensor, at: Pass) -> ttnn.Tensor:
-        """Run every visit and return the normalized output."""
+    def angles(self, positions: torch.Tensor) -> Angles | None:
+        """The rotations of the drafter for the rows of a pass."""
+        if self.drafter is None:
+            return None
+        cos, sin = self.drafter.rope(positions)
+        return self.put(cos), self.put(sin)
+
+    def forward(
+        self, x: ttnn.Tensor, at: Pass
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor | None]:
+        """Run every visit. Returns the normalized output, and what `Drafter.context` gives."""
         cfg = self.cfg
         stream = Stream(x, self.unit)
         prelude, bank = stream, None
+        features: list[ttnn.Tensor] = []
         assert self.pool is not None, "reserve the KV cache first"
         for visit, state, cache in zip(
-            self.visits, self.states, self.pool.visits, strict=True
+            self.visits, self.states, self.pool.visits, strict=False
         ):
             if visit.layer == cfg.core_start:
                 if visit.loop == 0:
@@ -606,12 +527,24 @@ class Inkling2:
                     stream = Stream(prelude.partial, self.unit, list(prelude.blocks))
             if visit.layer == cfg.core_end:
                 bank = None
-            if self.features is not None and visit.number in FEATURES:
-                self.features.append(ttnn.clone(stream.partial))
+            if self.drafter and visit.number in FEATURES:
+                features.append(stream.partial)
             with scope(f"visit {visit.number}"):
                 self._visit(visit, state, cache, stream, bank, at)
         with scope("output"):
-            return self.norm(mix(stream.sources(), self.output_query)[0])
+            out = self.norm(mix(stream.sources(), self.output_query)[0])
+        if self.drafter is None or at.angles is None:
+            return out, None
+        with scope("draft context"):
+            before = self.drafter.context(
+                [*features, out],
+                self.pool.visits[len(self.visits) :],
+                at.angles,
+                at.parts,
+                self.pool.tables,
+                self.lanes,
+            )
+        return out, before
 
     def _visit(
         self,
@@ -630,7 +563,7 @@ class Inkling2:
             if layer.attn_queries is None:
                 inputs = [layer.attn_norms[0](stream.partial)] * 3
             elif at.step_rows is not None:
-                inputs = self._read(layer, stream, bank, self.live(at))
+                inputs = self._read(layer, stream, bank, at.live)
             else:
                 reads = mix(stream.sources(), layer.attn_queries)
                 reads = reads * (3 // len(reads))
@@ -652,7 +585,7 @@ class Inkling2:
             stream.partial = ttnn.add(stream.partial, attended, memory_config=at.memory)
         with scope("read"):
             if at.step_rows is not None:
-                x = self._read(layer, stream, bank, self.live(at), mlp=True)[0]
+                x = self._read(layer, stream, bank, at.live, mlp=True)[0]
             else:
                 x = mix(stream.sources(), layer.mlp_query)[0]
                 if messages is not None:
@@ -662,10 +595,6 @@ class Inkling2:
             out = self.experts(layer, x, at)
             out = self.convolve(out, state.mlp, layer.mlp_taps, at)
         stream.partial = ttnn.add(stream.partial, out, memory_config=at.memory)
-
-    def live(self, at: Pass) -> int:
-        """Rows of a decode step."""
-        return self.lanes * (at.step_rows or 0)
 
     def convolve(
         self,
@@ -801,114 +730,8 @@ class Inkling2:
             routes = route(both, self.route_scale, top_k, **kwargs)
             out = routed_experts(self.op, x, routes, layer.gate_up, layer.down, top_k)
             return pair_reduce(self.place, out)
-        live = self.live(at)
+        live = at.live
         dense = route_rows(both, self.route_scale, at.positions, live, top_k, **kwargs)
         rows = to_rows(self.place, x, live)
         out = self.op(rows, dense, layer.gate_up, layer.down)
         return from_rows(self.place, out)
-
-
-def split_heads(x: ttnn.Tensor, heads: int) -> ttnn.Tensor:
-    """[1, 1, T, heads * D] -> [1, heads, T, D] for a D of whole tiles."""
-    return ttnn.experimental.nlp_create_qkv_heads(
-        x, num_heads=heads, num_kv_heads=0, transpose_k_heads=False, memory_config=DRAM
-    )[0]
-
-
-class Decoder:
-    """The traced decode step of all lanes, with up to `step_rows` positions of each."""
-
-    def __init__(self, model: Inkling2, step_rows: int = 1) -> None:
-        """Allocate the inputs. Every lane starts idle."""
-        self.model, self.step_rows = model, step_rows
-        self.rows = model.lanes * step_rows
-        if self.rows > MAX_STEP or step_rows > STEP_ROWS:
-            raise ValueError(f"{model.lanes} lanes of {step_rows} rows")
-        self.inputs = {
-            name: model.put(value, dtype, layout)
-            for name, (value, dtype, layout) in self._host({}, {}).items()
-        }
-        i = self.inputs
-        self.at = Pass(i["parts"], i["tau"], TILE, step_rows, i["positions"])
-        self.trace: int | None = None
-        self.best: ttnn.Tensor | None = None
-
-    def _host(
-        self, tokens: dict[int, list[int]], spans: dict[int, Span]
-    ) -> dict[str, tuple[torch.Tensor, ttnn.DataType, ttnn.Layout]]:
-        """The inputs of a step."""
-        ids = torch.zeros(TILE, dtype=torch.long)
-        positions = torch.full([TILE], -1, dtype=torch.int32)
-        for lane, span in spans.items():
-            rows = slice(span.row, span.row + span.count)
-            ids[rows] = torch.tensor(tokens[lane])
-            positions[rows] = torch.arange(
-                span.start, span.start + span.count, dtype=torch.int32
-            )
-        parts = step_parts(
-            [
-                spans.get(lane, Span(lane, 0, 0, lane * self.step_rows))
-                for lane in range(self.model.lanes)
-            ]
-        )
-        tile = ttnn.TILE_LAYOUT
-        return {
-            "x": (self.model.embed(ids), BF16, tile),
-            "tau": (self.model.tau(positions.clamp(min=0)), BF16, tile),
-            "positions": (positions.view(1, 1, 1, -1), ttnn.int32, RM),
-            "parts": (parts_page(parts), ttnn.uint32, RM),
-        }
-
-    def _graph(self) -> ttnn.Tensor:
-        hidden = self.model.forward(self.inputs["x"], self.at)
-        with scope("head"):
-            rows = to_rows(self.model.place, hidden, self.rows)
-            return self.model.lm_head(rows, self.model.unembed)
-
-    def capture(self) -> None:
-        """Compile the step, then record it. Every lane must be idle."""
-        self._graph()
-        mesh = self.model.mesh
-        self.trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-        self.best = self._graph()
-        ttnn.end_trace_capture(mesh, self.trace, cq_id=0)
-
-    def step(
-        self,
-        tokens: dict[int, list[int]],
-        starts: dict[int, int],
-        snapshots: dict[int, tuple[int, int, int]] | None = None,
-    ) -> dict[int, list[int]]:
-        """Feed every lane its tokens from its start on. Returns the best token after each of them.
-
-        snapshots: (resume, save, save_at) of a lane, see `Inkling2.prefill`.
-        """
-        extra = snapshots or {}
-        spans = {
-            lane: Span(
-                lane,
-                starts[lane],
-                len(ids),
-                lane * self.step_rows,
-                *extra.get(lane, ()),
-            )
-            for lane, ids in tokens.items()
-        }
-        for name, (value, dtype, layout) in self._host(tokens, spans).items():
-            host = self.model.put(value, dtype, layout, host=True)
-            ttnn.copy_host_to_device_tensor(host, self.inputs[name])
-        if self.trace is None:
-            self.best = self._graph()
-        else:
-            ttnn.execute_trace(self.model.mesh, self.trace, cq_id=0, blocking=False)
-        assert self.best is not None
-        # every chip's best (logit bits, token) of each row
-        pairs = torch.stack(
-            [
-                ttnn.to_torch(t).to(torch.int64).view(-1, 2)[: self.rows]
-                for t in ttnn.get_device_tensors(self.best)
-            ]
-        )
-        values = pairs[..., 0].to(torch.int32).view(torch.float32)
-        best = pairs[values.argmax(0), torch.arange(self.rows), 1].tolist()
-        return {lane: best[s.row : s.row + s.count] for lane, s in spans.items()}

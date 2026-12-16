@@ -1,8 +1,9 @@
 """The paged keys and values of all visits, in the layout of vLLM's hybrid KV cache.
 
-vLLM hands out blocks of 64 positions. It pages the 40 visits of local layers as five groups of eight and the
-8 visits of global layers as one more, and each group has a page table of its own. A block belongs to one group at a
-time, so the i-th visits of all groups share a pair of buffers. A local group frees the blocks that left the window.
+vLLM hands out blocks of 64 positions. It pages the visits of local layers as several groups and the visits of global
+layers as one more, and each group has a page table of its own. With the drafter's layers, which follow the visits,
+the groups have 9, 9, 8, 8, 8 and 9 members. A block belongs to one group at a time, so the i-th members of all groups
+share a pair of buffers. A local group frees the blocks that left the window.
 """
 
 import torch
@@ -11,37 +12,49 @@ import ttnn
 from tt_models.common.kv_groups import kv_groups
 from tt_models.models.inkling2.config import Config
 from tt_models.models.inkling2.ops.attend import BLOCK, DRAM, KV, Cache
-from tt_models.models.inkling2.ops.parts import TILE
 
-BLOCK_BYTES = (
-    2 * BLOCK * 1088 // (TILE * TILE)
-)  # of one channel of keys and values: BFP8 tiles hold 1088 bytes
+
+def groups_of(locals_: list[bool]) -> list[int]:
+    """The group of every visit."""
+    return kv_groups(["local" if x else "global" for x in locals_])
+
+
+def members(locals_: list[bool]) -> int:
+    """The size of the largest group, which is the number of buffer pairs."""
+    groups = groups_of(locals_)
+    return max(groups.count(g) for g in groups)
 
 
 class KvPool:
     """The buffers and the page tables that a pass reads."""
 
     def __init__(
-        self, mesh: ttnn.MeshDevice, cfg: Config, lanes: int, tokens: int, blocks: int
+        self,
+        mesh: ttnn.MeshDevice,
+        cfg: Config,
+        locals_: list[bool],
+        lanes: int,
+        tokens: int,
+        blocks: int,
     ) -> None:
-        """Reserve `blocks` blocks for `lanes` sequences of at most `tokens` positions."""
+        """Reserve `blocks` blocks for `lanes` sequences of at most `tokens` positions.
+
+        locals_: whether each visit reads a window only.
+        """
         self.mesh, self.lanes, self.blocks = mesh, lanes, blocks
         self.width = (
             -(-tokens // BLOCK) + 1
         )  # the rows of a step may end past the limit
-        self.locals = [cfg.is_local(v.layer) for v in cfg.visits]
-        self.group_of = kv_groups(["local" if x else "global" for x in self.locals])
+        self.locals, self.group_of = locals_, groups_of(locals_)
         self.groups = max(self.group_of) + 1
         heads = cfg.num_key_value_heads // mesh.get_num_devices()
         shape = ttnn.Shape([blocks, heads, BLOCK, cfg.head_dim])
-        counts = [self.group_of.count(g) for g in range(self.groups)]
-        assert len(set(counts)) == 1, "every group uses every buffer"
         buffers = [
             [
                 ttnn.allocate_tensor_on_device(shape, KV, ttnn.TILE_LAYOUT, mesh, DRAM)
                 for _ in range(2)
             ]
-            for _ in range(counts[0])
+            for _ in range(members(locals_))
         ]
         seen = [0] * self.groups
         self.visits: list[Cache] = []
@@ -73,10 +86,9 @@ class KvPool:
         ttnn.copy_host_to_device_tensor(self._upload(device=False), self.tables)
 
     @staticmethod
-    def needed(cfg: Config, lanes: int, tokens: int, window: int) -> int:
+    def needed(locals_: list[bool], lanes: int, tokens: int, window: int) -> int:
         """Blocks for `assign`, with block 0 to spare."""
-        locals_ = [cfg.is_local(v.layer) for v in cfg.visits]
-        groups = kv_groups(["local" if x else "global" for x in locals_])
+        groups = groups_of(locals_)
         total = 0
         for g in range(max(groups) + 1):
             local = locals_[groups.index(g)]

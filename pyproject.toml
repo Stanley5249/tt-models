@@ -23,6 +23,11 @@ dependencies = [
 [project.entry-points."vllm_tenstorrent.models"]
 Gemma4ForConditionalGeneration = "tt_models.models.gemma4.tenstorrent:Gemma4"
 Qwen4MoeForConditionalGeneration = "tt_models.models.qwen4.tenstorrent:Qwen4"
+Inkling2LoopForConditionalGeneration = "tt_models.models.inkling2.tenstorrent:Inkling2Served"
+
+# vLLM's own classes for these architectures need CUDA to import.
+[project.entry-points."vllm.general_plugins"]
+tt-models = "tt_models.models.inkling2.interface:register"
 
 # pixi turns each group into a feature of the same name. The scripts' own
 # imports, httpx and pandas, are here too.
@@ -65,7 +70,7 @@ TT_METAL_PROFILER_DIR = "${TT_METAL_PROFILER_DIR:-$PIXI_PROJECT_ROOT/artifacts/p
 tt-models = { path = ".", editable = true }
 ttnn = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl" }
 # The vLLM platform: Model Runner V2 on Tenstorrent devices.
-vllm-tenstorrent = { git = "https://github.com/Stanley5249/vllm-tenstorrent.git", rev = "d922846d52e73021709a6473bc841810df94286e" }
+vllm-tenstorrent = { git = "https://github.com/Stanley5249/vllm-tenstorrent.git", rev = "a2892b6beb8072811a900453a9704bef51acfa4f" }
 # Upstream main d865a2 with Model Runner V2 and the Rust frontend, the
 # revision vllm-tenstorrent is tested with, as an `empty` target wheel.
 vllm = { url = "https://github.com/Stanley5249/vllm-tenstorrent/releases/download/vllm-build-d865a269/vllm-0.35.0rc1.dev271%2Bgd865a269a.empty-cp312-cp312-linux_x86_64.whl" }

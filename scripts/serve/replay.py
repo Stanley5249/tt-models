@@ -164,6 +164,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("session", type=Path)
     ap.add_argument("--url", default="http://127.0.0.1:8000/v1/chat/completions")
+    ap.add_argument("--model", help="served model, if not the captured one")
     ap.add_argument("--greedy", action="store_true", help="temperature 0")
     ap.add_argument("--limit", type=int, default=0, help="only the first N requests")
     ap.add_argument("--out", type=Path)
@@ -181,6 +182,8 @@ def main():
                 "include_usage": True,
                 "continuous_usage_stats": False,
             }
+            if args.model:
+                body["model"] = args.model
             if args.greedy:
                 body["temperature"] = 0
             got = replay(client, args.url, body)

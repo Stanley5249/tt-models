@@ -27,8 +27,9 @@ from transformers import AutoTokenizer
 from tt_models.common.mesh import open_n300
 from tt_models.common.sessions import conversation
 from tt_models.models.inkling2.checkpoint import Checkpoint
-from tt_models.models.inkling2.model import PASS_ROWS, TILE, Decoder, Inkling2
+from tt_models.models.inkling2.model import PASS_ROWS, TILE, Inkling2
 from tt_models.models.inkling2.reference import Reference
+from tt_models.models.inkling2.steps import Decoder, Job, capture
 
 if __package__:
     from .divergence import row_kl
@@ -123,9 +124,9 @@ def steps(
     draw: random.Random,
 ) -> None:
     """Read the second half of the texts in verify steps."""
-    decoder = Decoder(model, args.rows)
+    decoder = Decoder(model, args.lanes, args.rows)
     if args.trace:
-        decoder.capture()
+        capture([decoder])
     lanes = dict(enumerate(batch.values()))
     starts: dict[int, int] = {}
     for lane, text in lanes.items():
@@ -138,22 +139,23 @@ def steps(
     same = {lane: [0, 0, 0] for lane in lanes}  # rows, as the reference, as prefill
     times: list[float] = []
     while len(times) < args.steps:
-        tokens = {
-            lane: lanes[lane]["ids"][at : at + args.rows].tolist()
+        jobs = {
+            lane: Job(lanes[lane]["ids"][at : at + args.rows].tolist(), at)
             for lane, at in starts.items()
             if at + args.rows < len(lanes[lane]["ids"])
         }
-        if not tokens:
+        if not jobs:
             break
         t0 = time.perf_counter()
-        best = decoder.step(tokens, starts)
+        scores = decoder.step(jobs)
         times.append(time.perf_counter() - t0)
-        for lane, got in best.items():
+        for lane, score in scores.items():
+            got = score.tokens[:, 0]
             at, count = starts[lane], same[lane]
-            rows, ours = slice(at, at + len(got)), torch.tensor(got)
+            rows = slice(at, at + len(got))
             count[0] += len(got)
-            count[1] += int((lanes[lane]["logits"][rows].argmax(-1) == ours).sum())
-            count[2] += int((lanes[lane]["prefill"][rows] == ours).sum())
+            count[1] += int((lanes[lane]["logits"][rows].argmax(-1) == got).sum())
+            count[2] += int((lanes[lane]["prefill"][rows] == got).sum())
             starts[lane] += draw.randint(1, len(got))
     for name, (rows, as_reference, as_prefill) in zip(
         batch, same.values(), strict=True

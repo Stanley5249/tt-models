@@ -30,12 +30,14 @@ CORES = 64
 MASKED = -200.0  # exp of any score plus this is zero
 
 
-def distance_table(bias: torch.Tensor, *, local: bool) -> torch.Tensor:
+def distance_table(
+    bias: torch.Tensor, *, local: bool, window: int | None = None
+) -> torch.Tensor:
     """The table of kernels/attend.hpp from the bias vectors [D, extent].
 
     Its matmul with the diagonal of r and an identity adds to the score of query place i and key column
     c of the window the bias for their distance, and a large negative number where the query must
-    not read the column.
+    not read the column. window: how many positions a local query reads, if not the extent of the bias.
     """
     d_rel, extent = bias.shape
     inner = PLACES * d_rel
@@ -45,7 +47,9 @@ def distance_table(bias: torch.Tensor, *, local: bool) -> torch.Tensor:
         distance = (WINDOW - 2) * TILE + place - keys
         near = (distance >= 0) & (distance < extent)
         out[place * d_rel : (place + 1) * d_rel, near] = bias[:, distance[near]].float()
-        hidden = ~near if local else distance < 0
+        hidden = distance < 0
+        if local:
+            hidden |= distance >= (window or extent)
         out[inner + place, hidden] = MASKED
     return transposed_tiles(out)
 
@@ -127,13 +131,15 @@ def attend(
     pages: ttnn.Tensor,
     lanes: int,
     step_rows: int | None = None,
+    *,
+    block: bool = False,
 ) -> ttnn.Tensor:
     """Attend from the rows of a pass, whose keys and values are in the cache already.
 
     q [1, heads, T, dim] holds the queries times dim^-0.5, r [1, heads, T, 32] their 16 coefficients
     of the distance bias, and sink [1, heads, T, 32] the sink in its first column. ones: a tile of
     ones in the format of the cache. parts: a `parts_page`. step_rows: the most rows per lane of a decode
-    step, None for a prefill pass. Returns [1, heads, T, dim], whose rows outside the parts are undefined.
+    step, None for a prefill pass. block: the rows of a lane also read the later ones. Returns [1, heads, T, dim], whose rows outside the parts are undefined.
     """
     mesh = q.device()
     heads, rows, dt = q.shape[1], q.shape[2] // TILE, q.shape[3] // TILE
@@ -155,7 +161,7 @@ def attend(
     if units > CORES:
         raise ValueError(f"{units} units for {CORES} cores")
     # The sums of every round take 60 KB, and a prefill pass needs more room for the table.
-    most = 8 if step_rows is None else 16
+    most = 4 if step_rows is None else 16
     rounds = min(CORES // units, most).bit_length() - 1
     shards = 1 << rounds
     cores = grid_cores(mesh)[: units * shards]
@@ -198,6 +204,7 @@ def attend(
                 *common,
                 *io,
                 table_rows,
+                int(block),
                 *accessor_args(q, r, sink, cache.k, table, parts, pages),
             ],
             {c: [*read, rows, u, s, page] for c, u, s in jobs},
