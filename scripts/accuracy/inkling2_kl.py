@@ -197,7 +197,12 @@ def main() -> None:
     two.add_argument("--lanes", type=int, default=2)
     two.add_argument("--rows", type=int, default=8)
     two.add_argument("--steps", type=int, default=100)
-    two.add_argument("--pass-rows", type=int, default=PASS_ROWS, choices=range(TILE, PASS_ROWS + 1, TILE))
+    two.add_argument(
+        "--pass-rows",
+        type=int,
+        default=PASS_ROWS,
+        choices=range(TILE, PASS_ROWS + 1, TILE),
+    )
     two.add_argument("--texts", type=int, default=None)
     two.add_argument("--trace", action=argparse.BooleanOptionalAction, default=True)
     two.set_defaults(run=device)
