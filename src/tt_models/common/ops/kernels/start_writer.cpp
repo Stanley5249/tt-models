@@ -70,7 +70,7 @@ void kernel_main() {
             }
         }
     }
-    noc_semaphore_inc(get_noc_addr(gate_x, gate_y, get_semaphore(SEM_GATHER)), 1);
+    noc_semaphore_inc(get_noc_addr(gate_x, gate_y, get_semaphore(SEM_GATHER)), 1u << (q - own));
     }
     for (uint32_t c = 0; c < COLS; ++c) {
         noc_async_write(z + c * BF16_TILE, s_x.get_noc_addr(q * COLS + c), BF16_TILE);

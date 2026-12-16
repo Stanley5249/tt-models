@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 MAX_TOKENS = 32  # tile rows
 DIRECT_ROWS = (
-    16  # from this many rows on, the partials go straight from worker to worker
+    8  # from this many rows on, the partials go straight from worker to worker
 )
 PACKET = 4096  # payload bytes per fabric packet
 CB_PART, CB_REMOTE, CB_TX, CB_RX = 10, 11, 12, 13

@@ -16,7 +16,7 @@ constexpr uint32_t CB_PART = 10;    // fp32 partial for the writer to send
 constexpr uint32_t CB_REMOTE = 11;  // fp32 partial of the other chip, written by the gateway
 constexpr uint32_t CB_TX = 12;      // gateway: partials of all workers
 constexpr uint32_t CB_RX = 13;      // gateway: partials that arrived
-constexpr uint32_t SEM_GATHER = 6;  // gateway: workers whose partial has arrived
+constexpr uint32_t SEM_GATHER = 6;  // gateway: workers whose partial is ready (a bit per worker with EXCHANGE_DIRECT)
 constexpr uint32_t SEM_REMOTE = 7;  // worker: the counterpart's partial has arrived
 
 #if !defined(UCK_CHLKC_UNPACK) && !defined(UCK_CHLKC_MATH) && !defined(UCK_CHLKC_PACK)
@@ -28,7 +28,7 @@ FORCE_INLINE void exchange_partials(uint32_t q, uint32_t cols, uint32_t gate_x, 
     cb_wait_front(CB_PART, cols);
 #ifdef EXCHANGE_DIRECT
     // the gateway reads the partial from here, at the same address on every core
-    noc_semaphore_inc(get_noc_addr(gate_x, gate_y, get_semaphore(SEM_GATHER)), 1);
+    noc_semaphore_inc(get_noc_addr(gate_x, gate_y, get_semaphore(SEM_GATHER)), 1u << q);
     noc_async_atomic_barrier();
     volatile tt_l1_ptr uint32_t* received =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_REMOTE));
