@@ -4,12 +4,14 @@ The drafter keeps keys and values of the target's positions. They come from feat
 of the target also runs `context` on its rows. `block` then drafts after the last known token of each lane: it writes
 the keys and values of its own eight rows behind the context, where the next pass of the target overwrites them.
 
-The recurrent net that corrects the drafts from left to right runs on the host (`Markov`). It only looks at the
-tokens that the target's head ranks highest for the uncorrected drafts.
+The recurrent net that corrects the drafts from left to right runs on the host (`Markov`). Scoring the whole
+vocabulary there takes too long, so it looks at the tokens that the target's head ranks highest for the uncorrected
+draft, and at the tokens that its correction favors after the draft before (`successors`).
 """
 
 import math
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -42,7 +44,8 @@ from tt_models.models.inkling2.tensors import (
 
 # Drafting stops where the chance that all drafts so far are right falls below this. Every row of a step reads the
 # weights of more experts (about 1.8 ms), and such a draft rarely pays for that.
-LEAST_CHANCE = 0.4
+LEAST_CHANCE = 0.2
+SUCCESSORS = 128  # per token, see `successors`
 
 Angles = tuple[ttnn.Tensor, ttnn.Tensor]  # cosines and sines [1, 1, T, D]
 
@@ -175,7 +178,7 @@ class Drafter:
         self.no_bias = load.put("draft.no_bias", lambda: torch.zeros(shape))
         self.no_sink = load.put("draft.no_sink", lambda: torch.full(shape, MASKED))
         self.mask = host.w["mask_embed"]
-        self.markov = Markov(host)
+        self.markov = Markov(host, ckpt, load.cache_dir)
 
     @property
     def locals(self) -> list[bool]:
@@ -279,17 +282,53 @@ class Drafter:
         return hidden, linear(hidden, self.to_rnn)
 
 
+def successors(host: draft_reference.Drafter) -> torch.Tensor:
+    """The tokens [V, SUCCESSORS] that the correction favors most after each token.
+
+    The correction also depends on the block's output and on earlier drafts. An average of the output without any
+    context stands in for both.
+    """
+    w, r, (by_token, offset) = host.w, host.rank, host.correct
+    weight = w["markov_head.rnn_proj.weight"]
+    empty = torch.zeros(0, host.kv_heads, host.dim)
+    vocab, wide = len(by_token), len(w["norm.weight"])
+    hidden = torch.cat(
+        [
+            host.block(token, 0, [(empty, empty)] * host.layers)[1:]
+            for token in range(0, vocab, vocab // 32)
+        ]
+    ).mean(0)
+    fixed = weight[:, 2 * r : 2 * r + wide] @ hidden + w["markov_head.rnn_proj.bias"]
+    out = (
+        fixed[2 * r :]
+        + w["markov_head.markov_w1.weight"] @ weight[2 * r :, r : 2 * r].T
+    )
+    return torch.cat(
+        [
+            (part.tanh() @ by_token.T + offset).topk(SUCCESSORS).indices.int()
+            for part in out[:vocab].split(1024)
+        ]
+    )
+
+
 class Markov:
     """The recurrent net that makes each draft depend on the one before."""
 
-    def __init__(self, host: draft_reference.Drafter) -> None:
-        """Keep what the host needs."""
+    def __init__(
+        self, host: draft_reference.Drafter, ckpt: Checkpoint, cache: Path
+    ) -> None:
+        """Keep what the host needs. The first start computes `successors`, which takes a minute."""
         weight, r = host.w["markov_head.rnn_proj.weight"], host.rank
         self.rank, self.cap = r, host.cap
         self.past = weight[:, : 2 * r].T.contiguous()
         self.bias = host.w["markov_head.rnn_proj.bias"]
         self.tokens = host.w["markov_head.markov_w1.weight"]
         self.by_token, self.offset = host.correct
+        self.unembed = ckpt.get("unembed.weight")
+        path = cache / f"draft.successors{SUCCESSORS}.pt"
+        if not path.exists():
+            torch.save(successors(host), path)
+        self.successors = torch.load(path, mmap=True)
 
     def draft(
         self,
@@ -297,13 +336,15 @@ class Markov:
         fixed: torch.Tensor,
         values: torch.Tensor,
         tokens: torch.Tensor,
+        hidden: torch.Tensor,
         sampling: Sampling,
         first: int,
     ) -> tuple[list[int], list[Proposal | None]]:
         """Pick the tokens after the anchor, from left to right, until they are unlikely.
 
         fixed [D, 3 R]: the part of the net's input that does not depend on drafts, without the bias. values,
-        tokens [D, K]: the head's largest logits for each draft. first: the position of the first draft.
+        tokens [D, K]: the head's largest logits for each draft. hidden [D, H]: the head's input. first: the
+        position of the first draft.
         """
         state, token = torch.zeros(self.rank), anchor
         drafts: list[int] = []
@@ -314,9 +355,19 @@ class Markov:
             gate, new, out = (fixed[step] + x).chunk(3)
             gate = gate.sigmoid()
             state = gate * state + (1 - gate) * new.tanh()
-            near = tokens[step]
-            logits = values[step] + self.by_token[near] @ out.tanh() + self.offset[near]
+            more = self.successors[token].long()
+            near = torch.cat([tokens[step], more])
+            base = torch.cat(
+                [
+                    values[step],
+                    self.unembed.index_select(0, more).float() @ hidden[step],
+                ]
+            )
+            bias = self.by_token.index_select(0, near) @ out.tanh()
+            logits = base + bias + self.offset[near]
             logits = torch.tanh(logits / self.cap) * self.cap
+            twice = (more[:, None] == tokens[step]).any(1)
+            logits[len(tokens[step]) :][twice] = -math.inf
             chance *= float(logits.softmax(-1).max())
             if chance < LEAST_CHANCE:
                 break

@@ -39,6 +39,7 @@ class Scores:
     values: torch.Tensor
     tokens: torch.Tensor
     net: torch.Tensor | None  # [n, 3 R]: what the rows give the drafter's recurrent net
+    hidden: torch.Tensor | None = None  # [n, H]: the head's input, of a block only
 
 
 class _Graph:
@@ -192,6 +193,7 @@ class DraftBlock(_Graph):
         self.model = model
         super().__init__(model, self._host({}))
         self.lists: list[ttnn.Tensor] = []
+        self.hidden: ttnn.Tensor | None = None
         self.net: ttnn.Tensor | None = None
 
     def _host(self, anchors: dict[int, tuple[int, int]]) -> Inputs:
@@ -221,7 +223,7 @@ class DraftBlock(_Graph):
         assert m.drafter is not None
         assert m.pool is not None
         with scope("draft"):
-            hidden, self.net = m.drafter.block(
+            self.hidden, self.net = m.drafter.block(
                 i["x"],
                 m.pool.visits[len(m.visits) :],
                 (i["cos"], i["sin"]),
@@ -231,7 +233,9 @@ class DraftBlock(_Graph):
             )
             rows = min(self.groups * BLOCK, HEAD_ROWS)
             self.lists = [
-                m.head.top(to_rows(m.place, hidden, rows, lower=lower), m.head.weight)
+                m.head.top(
+                    to_rows(m.place, self.hidden, rows, lower=lower), m.head.weight
+                )
                 for lower in (False, True)[: -(-self.groups * BLOCK // HEAD_ROWS)]
             ]
 
@@ -246,8 +250,10 @@ class DraftBlock(_Graph):
         parts = [self.model.head.candidates(x, rows) for x in self.lists]
         values, tokens = (torch.cat(x) for x in zip(*parts, strict=True))
         net = self.first_chip(self.net).float()[0, 0]
+        assert self.hidden is not None
+        hidden = self.first_chip(self.hidden).float()[0, 0]
         return {
-            lane: Scores(values[at], tokens[at], net[at])
+            lane: Scores(values[at], tokens[at], net[at], hidden[at])
             for g, lane in enumerate(anchors)
             for at in [slice(g * BLOCK + 1, g * BLOCK + 1 + DRAFTS)]
         }

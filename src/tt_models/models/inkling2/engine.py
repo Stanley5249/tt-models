@@ -271,11 +271,13 @@ class Engine:
             own, got = self.lanes[lane], scores[lane]
             assert own.net is not None
             assert got.net is not None
+            assert got.hidden is not None
             out[lane], own.proposals = self.model.drafter.markov.draft(
                 token,
                 (got.net + own.net)[:count],
                 got.values,
                 got.tokens,
+                got.hidden,
                 sampling or Sampling(0.0, 0, 1.0, 0),
                 own.position + 1,
             )
