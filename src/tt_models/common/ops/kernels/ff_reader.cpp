@@ -5,6 +5,41 @@
 
 constexpr auto r_args = TensorAccessorArgs<NEXT_CT>();
 
+#ifdef EARLY_E
+// The dense MLP runs before the experts, and its weights come from the prefetcher. So once the router next to
+// it has chosen the experts, this worker reads the down blocks of their first batch to where the experts'
+// program looks for them.
+constexpr auto early_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
+
+FORCE_INLINE void read_early_blocks(uint32_t bank, uint32_t q, uint32_t arg) {
+    const auto s_r = TensorAccessor(early_args, get_arg_val<uint32_t>(arg + 3), 2 * EARLY_E);
+    const uint32_t d_addr = get_arg_val<uint32_t>(arg + 4);
+    uint32_t to = get_arg_val<uint32_t>(arg + 5);
+    volatile tt_l1_ptr uint32_t* routed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_ROUTED));
+    noc_semaphore_wait(routed, get_arg_val<uint32_t>(arg + 6));
+    noc_semaphore_set(routed, 0);
+    const DramClaim claim(arg);
+    const uint32_t route = get_write_ptr(CB_ROUTE);
+    for (uint32_t t = 0; t < TILE_H; ++t) {
+        noc_async_read(s_r.get_noc_addr(t), route + t * 2 * EARLY_E, 2 * EARLY_E);
+    }
+    noc_async_read_barrier();
+    uint32_t n = 0;
+    for (uint32_t e = 0; e < EARLY_E && n < EARLY_BLOCKS; ++e) {
+        for (uint32_t t = 0; t < TILE_H; ++t) {
+            if (reinterpret_cast<volatile tt_l1_ptr uint16_t*>(route)[t * EARLY_E + e] != 0) {
+                noc_async_read(
+                    get_noc_addr_from_bank_id<true>(bank, d_addr + (e * STRIDE + q) / BANKS * EARLY_BYTES),
+                    to + n++ * EARLY_BYTES,
+                    EARLY_BYTES);
+                break;
+            }
+        }
+    }
+    noc_async_read_barrier();
+}
+#endif
+
 void kernel_main() {
     const uint32_t route_addr = get_arg_val<uint32_t>(0);
     const uint32_t gu_addr = get_arg_val<uint32_t>(1);
@@ -90,7 +125,14 @@ void kernel_main() {
         if (q < DOWN_WORKERS) {
             cb_reserve_back(CB_D, nb * D_T);
             uint32_t p = get_write_ptr(CB_D);
-            for (uint32_t i = b; i < b + nb; ++i, p += d_bytes) {
+#ifdef READ_EARLY  // the program before this one has read the first blocks
+            const uint32_t there = b > 0 ? 0 : nb < READ_EARLY ? nb : READ_EARLY;
+            cb_push_back(CB_D, there * D_T);
+            p += there * d_bytes;
+#else
+            constexpr uint32_t there = 0;
+#endif
+            for (uint32_t i = b + there; i < b + nb; ++i, p += d_bytes) {
 #ifdef COMPACT_DOWN
                 const uint32_t shard = list[i] * DOWN_WORKERS + q;
                 const uint32_t down_bank = shard % BANKS;
@@ -103,7 +145,7 @@ void kernel_main() {
                     get_noc_addr_from_bank_id<true>(down_bank, d_addr + (shard / BANKS) * d_bytes), p, d_bytes);
             }
             // the blocks are used one by one, as they arrive
-            for (uint32_t i = 0; i < nb; ++i) {
+            for (uint32_t i = there; i < nb; ++i) {
                 noc_async_read_barrier_with_trid(1 + i);
                 cb_push_back(CB_D, D_T);
             }
@@ -116,4 +158,9 @@ void kernel_main() {
     ctl[0] = 0;
     ctl[1] = 0;
     cb_push_back(CB_CTL, 1);
+#ifdef EARLY_E
+    if (q < DOWN_WORKERS) {
+        read_early_blocks(bank, q, 14);
+    }
+#endif
 }

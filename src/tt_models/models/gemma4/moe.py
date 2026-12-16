@@ -37,6 +37,7 @@ from tt_models.common.ops.feed_forward import (
 )
 from tt_models.common.ops.norm import gamma_tile_row
 from tt_models.common.ops.pair_reduce import pair_reduce
+from tt_models.common.ops.program import tile_rows
 from tt_models.common.ops.routed_experts import routed_experts
 from tt_models.common.ops.router import PARTS, DecodeRouter, route, router_shards
 from tt_models.common.ops.tail import EXPERTS, MLP, Tail
@@ -313,6 +314,7 @@ class FeedForward:
             router_in, self.router_shards, self.per_expert_scale, cur_pos, self.top_k
         )
         routing = router.out
+        early = ops.experts.early(self.exp_d, tile_rows(exp_in)) if fetch else None
         (mlp,) = ops.mlp(
             mlp_in,
             None,
@@ -321,6 +323,7 @@ class FeedForward:
             tail=Tail(MLP, self.eps, [self.g_post_ff1]),
             router=router,
             fetch=fetch,
+            ahead=early,
         )
         mlp_in.deallocate(True)
         router_in.deallocate(True)
@@ -337,7 +340,10 @@ class FeedForward:
                 scalar,
             ),
             claim=fetch and fetch[0],
+            early=early,
         )
+        if early:
+            early.blocks.deallocate(True)
         for t in (exp_in, routing, mlp):
             t.deallocate(True)
         return out

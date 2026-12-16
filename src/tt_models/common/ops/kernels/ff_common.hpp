@@ -19,6 +19,7 @@ constexpr uint32_t SEM_X = 0;    // workers: x has arrived
 constexpr uint32_t SEM_CNT = 1;  // hub: h units received
 constexpr uint32_t SEM_H = 2;    // workers: number of h batches multicast
 constexpr uint32_t SEM_ACK = 3;  // hub: workers that finished reading the previous h batch
+constexpr uint32_t SEM_ROUTED = 12;  // workers: top-k cores of the router that have written their routing
 
 // x is one tile row of TILE_H tokens.
 constexpr uint32_t H_T = get_compile_time_arg_val(0);

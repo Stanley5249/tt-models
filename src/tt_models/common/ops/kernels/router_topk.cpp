@@ -255,4 +255,11 @@ void kernel_main() {
 #endif
 #endif
     }
+#ifdef ROUTED_SEM
+    for (uint32_t i = 5; i < 5 + ROUTED_CORES; ++i) {
+        const uint32_t at = get_arg_val<uint32_t>(i);
+        noc_semaphore_inc(get_noc_addr(at >> 16, at & 0xFFFF, get_semaphore(ROUTED_SEM)), 1);
+    }
+    noc_async_atomic_barrier();
+#endif
 }

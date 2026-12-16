@@ -21,6 +21,7 @@ The dense MLP is the special case of one always-selected expert.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -49,6 +50,27 @@ if TYPE_CHECKING:
 
 TILE = 32
 DOWN_COLS = 4
+EARLY_BLOCKS = 5  # down blocks that the MLP's program reads for the experts (`Early`)
+
+
+@dataclass(frozen=True)
+class Early:
+    """Down blocks of the first batch of routed experts, read by the program before theirs.
+
+    `FeedForwardOp.early` allocates `blocks`, which the experts' program uses as its buffer.
+    """
+
+    experts: FeedForwardOp
+    down: ttnn.Tensor
+    blocks: ttnn.Tensor
+
+    def defines(self) -> list[tuple[str, str]]:
+        block = self.experts.d_tiles * TILE_BYTES[self.experts.dtype]
+        return [
+            ("EARLY_E", str(self.experts.experts)),
+            ("EARLY_BLOCKS", str(EARLY_BLOCKS)),
+            ("EARLY_BYTES", str(block)),
+        ]
 
 
 def _tiles(m: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
@@ -140,6 +162,34 @@ class FeedForwardOp:
         self.gu_tiles = 2 * self.h_t
         self.d_tiles = self.i_t * DOWN_COLS
 
+    def _batch(self, rows: int) -> int:
+        """Experts per pass; full tiles of rows take half, which leaves L1 to the prefetcher's rings."""
+        return self.batch if rows < 32 or not self.routed else self.batch // 2
+
+    def early(self, down: ttnn.Tensor, rows: int) -> Early | None:
+        """Room in the L1 of every worker for the down blocks of the first batch, where that helps.
+
+        With fewer rows the MLP's exchange loses as much as the experts gain, and with more rows the
+        first blocks are a small part of the reads.
+        """
+        if not 4 <= rows <= 8:
+            return None
+        tiles = self._batch(rows) * self.d_tiles
+        place = self.place
+        spec = ttnn.ShardSpec(
+            place.everywhere, [TILE, tiles * TILE], ttnn.ShardOrientation.ROW_MAJOR
+        )
+        blocks = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, place.grid.x * place.grid.y * TILE, tiles * TILE]),
+            self.dtype,
+            ttnn.TILE_LAYOUT,
+            place.mesh,
+            ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec
+            ),
+        )
+        return Early(self, down, blocks)
+
     def _list_bytes(self) -> int:
         """The page of the selected experts: their number, then their ids (two bytes above 256)."""
         size = 2 if self.experts > 256 else 1
@@ -155,6 +205,8 @@ class FeedForwardOp:
         router: DecodeRouter | None = None,
         fetch: tuple[Prefetcher, Item, Item] | None = None,
         claim: Prefetcher | None = None,
+        ahead: Early | None = None,
+        early: Early | None = None,
     ):
         """x: one `row_tiles` tile row of tokens. routing [1, 1, >= T, E] bf16 ROW_MAJOR (zeros
         where not selected) or None.
@@ -162,7 +214,9 @@ class FeedForwardOp:
         Returns the sum of both chips' outputs, a `row_tiles` tensor like x, or with a tail the list
         of the tail's outputs. A `DecodeRouter` runs next to the program, on idle cores. fetch:
         (prefetcher, item of gate_up, item of down). claim: the `Prefetcher` that must not read
-        while the workers do.
+        while the workers do. ahead: the experts whose first down blocks this program reads while its
+        own weights come from the prefetcher, as soon as `router` has chosen them. early: the same
+        for the experts' program, which finds the blocks in place.
         """
         if fetch and self.down_stride != self.stride:
             raise ValueError("compact down blocks do not support prefetch")
@@ -178,9 +232,17 @@ class FeedForwardOp:
                     ttnn.L1_MEMORY_CONFIG,
                 )
             ]
+        if ahead:
+            assert router is not None
+            router.tell = [
+                [core for _, _, core in workers[: self.down_workers]]
+                for workers, _ in self.place.chips
+            ]
         io = [x, gate_up, down] + (tail.io() if tail else [])
         io += router.io() + [router.out] if router else []
         io += [fetch[0].ring] if fetch else []
+        io += [ahead.down, ahead.blocks] if ahead else []
+        io += [early.blocks] if early else []
         io += outs
         if self.routed:
             assert routing is not None
@@ -198,6 +260,8 @@ class FeedForwardOp:
                 router,
                 fetch,
                 claim,
+                ahead,
+                early,
                 outs,
                 chip,
                 workers,
@@ -216,6 +280,8 @@ class FeedForwardOp:
         router: DecodeRouter | None,
         fetch: tuple[Prefetcher, Item, Item] | None,
         claim: Prefetcher | None,
+        ahead: Early | None,
+        early: Early | None,
         outs: list[ttnn.Tensor],
         chip: int,
         workers: Workers,
@@ -230,8 +296,7 @@ class FeedForwardOp:
         work_set, hub_set = core_set(cores), core_set([hub_core])
         hub = place.noc(hub_core)
         bf16 = ttnn.bfloat16
-        # Experts per pass; full tiles of rows take half, which leaves L1 to the prefetcher's rings.
-        batch = self.batch if height < 32 or not self.routed else self.batch // 2
+        batch = self._batch(height)
         k_max = batch * self.i_t
         depth = 2 if height < 16 else 1  # units of gate/up weights, as L1 permits
         cbs = [
@@ -245,9 +310,17 @@ class FeedForwardOp:
             cb(self.CB_HM, k_max, bf16, everywhere, rows=height),
             fetch[0].buffer(self.CB_D)
             if fetch
+            else ttnn.cb_descriptor_from_sharded_tensor(self.CB_D, early.blocks)
+            if early
             else cb(self.CB_D, batch * self.d_tiles, self.dtype, everywhere),
             cb(self.CB_ACC, DOWN_COLS, ttnn.float32, everywhere, rows=height),
-            cb(self.CB_ROUTE, height, bf16, everywhere, 2 * max(16, self.experts)),
+            cb(
+                self.CB_ROUTE,
+                height,
+                bf16,
+                everywhere,
+                2 * max(16, ahead.experts.experts if ahead else self.experts),
+            ),
             cb(self.CB_LIST, 1, ttnn.uint32, everywhere, self._list_bytes()),
             cb(self.CB_OUT, 4 * DOWN_COLS, bf16, everywhere, rows=height),
         ]
@@ -272,15 +345,18 @@ class FeedForwardOp:
                 (self.silu, "USE_SILU"),
                 (self.down_stride != self.stride, "COMPACT_DOWN"),
                 (self.tilt, "TILT_UNITS"),
+                (fetch is not None, "PREFETCHED"),
+                (claim is not None, "CLAIM_DRAM"),
             )
             if enabled
         ]
         if self.listed is not None:
             defines.append(("ROUTE_LIST", str(self.listed)))
-        if fetch:
-            defines.append(("PREFETCHED", "1"))
-        if claim:
-            defines.append(("CLAIM_DRAM", "1"))
+        if early:
+            defines.append(("READ_EARLY", str(EARLY_BLOCKS)))
+        if ahead:
+            assert ahead.experts.down_stride == self.stride
+            defines += ahead.defines()
         tail_ct: list[int] = []
         tail_rt: list[int] = []
         if tail is not None:
@@ -309,6 +385,9 @@ class FeedForwardOp:
             *ex.gateway_args(chip),
         ]
         reader_ct = common + accessor_args(route)
+        if ahead:
+            assert router is not None
+            reader_ct += accessor_args(router.out)
         writer_ct = common + accessor_args(out) + tail_ct
         hub_ct = common + place.mcast_args() + accessor_args(x, route)
         reader_rt: dict[ttnn.CoreCoord, list[int]] = {}
@@ -336,6 +415,15 @@ class FeedForwardOp:
                 reader_rt[core] += prefetcher.reader_args(gu, chip, q)
                 compute_rt[core] += [
                     item.first[q] % prefetcher.slots * SLOT for item in (gu, d)
+                ]
+            if ahead:
+                assert router is not None
+                assert fetch is not None
+                reader_rt[core] += fetch[0].bank_args(chip, q) + [
+                    router.out.buffer_address(),
+                    ahead.down.buffer_address(),
+                    ahead.blocks.buffer_address(),
+                    len(router.cores(place, chip)[1]),
                 ]
         hub_rt = {hub_core: [x.buffer_address(), route.buffer_address()]}
         kernels = place.stream_kernels(

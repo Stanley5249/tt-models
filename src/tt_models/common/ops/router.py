@@ -31,6 +31,7 @@ TILE = 32
 CB_X, CB_W, CB_LOGIT, CB_LOGITS, CB_SCRATCH, CB_LISTS = 25, 26, 27, 28, 29, 30
 SEM_LOGITS = 10
 SEM_X = 11  # `DecodeRouter` with `after`: the router input is ready
+SEM_ROUTED = 12  # `DecodeRouter.tell`: a top-k core has written its routing
 PARTS = 4  # shards per column of the router weights
 
 
@@ -131,6 +132,7 @@ class DecodeRouter:
     cores rank the logits of their column tile, and the top-k cores merge those lists instead of
     ranking all experts (kernels/router_rank.hpp). listed: each routing row also holds, from column
     `listed` on, the number of the token's selected experts and their ids, for `FeedForwardOp`.
+    Set `tell` to the cores of each chip whose `SEM_ROUTED` every top-k core increments at its end.
     """
 
     def __init__(
@@ -157,6 +159,7 @@ class DecodeRouter:
         self.pushed = pushed
         self.lists = lists
         self.listed = listed
+        self.tell: list[list[ttnn.CoreCoord]] | None = None
         self.tokens = tile_rows(x)
         self.experts = scale.shape[3]
         self.cols = self.experts // TILE
@@ -211,9 +214,12 @@ class DecodeRouter:
         return self.cores(place, chip)[0]
 
     def semaphores(self, place: Placement) -> list[ttnn.SemaphoreDescriptor]:
+        ids = [SEM_LOGITS]
         if self.after:
-            return place.semaphores(SEM_LOGITS, SEM_X)
-        return place.semaphores(SEM_LOGITS)
+            ids.append(SEM_X)
+        if self.tell:
+            ids.append(SEM_ROUTED)
+        return place.semaphores(*ids)
 
     def _list_defines(self, topk: list[ttnn.CoreCoord]) -> list[tuple[str, str]]:
         """The defines of the kernels that rank and merge lists, if `lists`."""
@@ -253,6 +259,11 @@ class DecodeRouter:
         if self.after:
             x_defines = [("X_SEM", str(SEM_X)), ("X_COUNT", str(self.after))]
             x_defines += [("X_PUSHED", "1")] if self.pushed else []
+        tell = [place.noc(c) for c in self.tell[chip]] if self.tell else []
+        tell_defines = [
+            ("ROUTED_SEM", str(SEM_ROUTED)),
+            ("ROUTED_CORES", str(len(tell))),
+        ]
         topk_rt = {
             c: [
                 self.cur_pos.buffer_address(),
@@ -261,6 +272,7 @@ class DecodeRouter:
                 first,
                 count,
             ]
+            + [c.x << 16 | c.y for c in tell]
             for (first, count), c in zip(self.share(topk), topk)
         }
         return [
@@ -298,6 +310,7 @@ class DecodeRouter:
                 tile_h
                 + [("DECODE_SEM", str(SEM_LOGITS))]
                 + _rank_defines(self.ranked, self.gate, self.listed)
+                + (tell_defines if tell else [])
                 + lists,
             ),
         ]
