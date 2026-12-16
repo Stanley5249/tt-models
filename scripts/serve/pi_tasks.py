@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 HERE = Path(__file__).parent
 TASKS = HERE / "tasks"
+CPU_SECONDS = 60  # per process in the sandbox
 # Where the sandbox shows its own files, on a file system that nobody else sees.
 INSIDE = Path("/tmp")  # noqa: S108
 
@@ -63,6 +64,8 @@ def sandbox(work: Path, *args: str) -> list[str]:
         *("--bind", str(work.parent / "agent"), str(INSIDE / "agent")),
         *("--chdir", str(INSIDE / "work")),
         "--die-with-parent",
+        # A process of the agent may loop forever. Pi itself needs a few seconds.
+        *("prlimit", f"--cpu={CPU_SECONDS}"),
         *args,
     ]
 
