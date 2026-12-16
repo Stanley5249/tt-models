@@ -30,11 +30,13 @@ class Norm:
         self.sticks = put(name, lambda: norm_weight(weight()), layout=RM)
         self.tiles = put(f"{name}_tiles", lambda: gamma_tile_row(weight()))
 
-    def __call__(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def __call__(
+        self, x: ttnn.Tensor, memory: ttnn.MemoryConfig = DRAM
+    ) -> ttnn.Tensor:
         """Normalize [1, N, T, C]."""
         if x.shape[1] == 1 and x.shape[2] == TILE:
             # TTNN's program would run on one core.
-            return rms_norm(x, self.tiles, EPSILON)
+            return rms_norm(x, self.tiles, EPSILON, memory)
         return rms(x, self.sticks)
 
 

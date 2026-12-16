@@ -29,7 +29,12 @@ def gamma_tile_row(w: torch.Tensor) -> torch.Tensor:
     return w.float().reshape(1, 1, 1, -1).expand(1, 1, TILE, -1).contiguous()
 
 
-def rms_norm(x: ttnn.Tensor, gamma: ttnn.Tensor, eps: float) -> ttnn.Tensor:
+def rms_norm(
+    x: ttnn.Tensor,
+    gamma: ttnn.Tensor,
+    eps: float,
+    memory: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
+) -> ttnn.Tensor:
     """Apply the final norm to a bf16 tile tensor [1, 1, T <= 32, W]."""
     device = x.device()
     width = x.shape[3]
@@ -39,7 +44,7 @@ def rms_norm(x: ttnn.Tensor, gamma: ttnn.Tensor, eps: float) -> ttnn.Tensor:
     n = cols_t // per
     recv_t = -(-n // TILE)
     out = ttnn.allocate_tensor_on_device(
-        x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.L1_MEMORY_CONFIG
+        x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, memory
     )
     cores = grid_cores(device, n)
     where = core_set(cores)

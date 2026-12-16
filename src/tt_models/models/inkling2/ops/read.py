@@ -99,6 +99,8 @@ def read(
     n = width // TILES
     tensors = [*sources, *(bank or [])]
     rows = tile_rows(sources[0])
+    # The kernels find all of them in the way that they find the first.
+    assert all(t.memory_config() == sources[0].memory_config() for t in tensors)
     tall = rows == TILE
     sides = 2 if bank else 1
     if tall:

@@ -94,7 +94,7 @@ def device(args: argparse.Namespace) -> None:
             while at < len(ids):
                 # passes that start inside a tile, too
                 end = min(
-                    at // TILE * TILE + PASS_ROWS - draw.choice((0, 13)), len(ids)
+                    at // TILE * TILE + args.pass_rows - draw.choice((0, 13)), len(ids)
                 )
                 hidden = model.prefill(args.lanes - 1, ids[at:end], at)
                 first = at % TILE
@@ -197,6 +197,7 @@ def main() -> None:
     two.add_argument("--lanes", type=int, default=2)
     two.add_argument("--rows", type=int, default=8)
     two.add_argument("--steps", type=int, default=100)
+    two.add_argument("--pass-rows", type=int, default=PASS_ROWS, choices=range(TILE, PASS_ROWS + 1, TILE))
     two.add_argument("--texts", type=int, default=None)
     two.add_argument("--trace", action=argparse.BooleanOptionalAction, default=True)
     two.set_defaults(run=device)
