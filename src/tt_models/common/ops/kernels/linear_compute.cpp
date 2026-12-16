@@ -18,7 +18,12 @@ void kernel_main() {
     const uint32_t scalar_bits = get_arg_val<uint32_t>(1);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_X, CB_W, EXCHANGE ? CB_ACC : CB_OUT);
     matmul_block_init_fid<MM_FIDELITY>(CB_X, CB_W, 0, COLS, 1, K_T);
-    cb_wait_front(CB_X, K_T);
+    cb_wait_front(CB_X, INPUTS * K_T);
+#if INPUTS > 1
+    const uint32_t x = get_arg_val<uint32_t>(3) * K_T;
+#else
+    constexpr uint32_t x = 0;
+#endif
 #ifdef PREFETCHED
     UNPACK((get_local_cb_interface(CB_W).fifo_rd_ptr +=
             get_arg_val<uint32_t>(2) * get_local_cb_interface(CB_W).fifo_page_size));
@@ -28,7 +33,7 @@ void kernel_main() {
         for (uint32_t k = 0; k < K_T; k += CHUNK) {
             cb_wait_front(CB_W, CHUNK_T);
             for (uint32_t j = 0; j < CHUNK && k + j < K_T; ++j) {
-                matmul_block_fid<MM_FIDELITY>(CB_X, CB_W, k + j, j * COLS, 0, COLS, 1, K_T);
+                matmul_block_fid<MM_FIDELITY>(CB_X, CB_W, x + k + j, j * COLS, 0, COLS, 1, K_T);
             }
             cb_pop_front(CB_W, CHUNK_T);
         }
@@ -58,7 +63,7 @@ void kernel_main() {
         matmul_block_init_fid<MM_FIDELITY>(CB_X, CB_W, 0, COLS, 1, K_T);
 #endif
     }
-    cb_pop_front(CB_X, K_T);
+    cb_pop_front(CB_X, INPUTS * K_T);
     if constexpr (EXCHANGE) {
         publish_partial(CB_ACC, COLS);
         add_remote(CB_ACC, ROUNDS > 0 ? CB_Y : CB_OUT, COLS);

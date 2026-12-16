@@ -70,8 +70,10 @@ class DramLinear:
         dtype: ttnn.DataType,
         out_dtype: ttnn.DataType = ttnn.bfloat16,
         exchange: bool = False,
+        uses: list[int] | None = None,
     ):
-        """exchange: the output is a partial sum, and the program adds the other chip's partial."""
+        """exchange: the output is a partial sum, and the program adds the other chip's partial. uses: the
+        number of the input that each block multiplies, if calls pass several."""
         self.place = place
         self.k_t, self.n_t = k // TILE, -(-n // TILE)
         self.n = n
@@ -80,6 +82,8 @@ class DramLinear:
         self.out_dtype = out_dtype
         self.exchange = exchange
         self.blocks = -(-self.n_t // cols)
+        self.uses = uses
+        assert uses is None or len(uses) == self.blocks <= place.stride
         assert not exchange or self.blocks <= place.stride
         self.block_tiles = self.k_t * cols
         # K rows per read; a block that is alone on its worker still streams in pieces.
@@ -108,7 +112,7 @@ class DramLinear:
     @overload
     def __call__(
         self,
-        x: ttnn.Tensor,
+        x: ttnn.Tensor | list[ttnn.Tensor],
         weight: ttnn.Tensor,
         tail: None = None,
         fetch: Fetch | None = None,
@@ -125,18 +129,19 @@ class DramLinear:
 
     def __call__(
         self,
-        x: ttnn.Tensor,
+        x: ttnn.Tensor | list[ttnn.Tensor],
         weight: ttnn.Tensor,
         tail: Tail | None = None,
         fetch: Fetch | None = None,
     ):
-        """x: `row_tiles` tensor of K / 32 columns -> `row_tiles` tensor of N / 32 columns.
+        """x: `row_tiles` tensor of K / 32 columns, or one per number in `uses` -> `row_tiles` tensor of N / 32 columns.
 
         With a tail (needs `exchange`), the list of its outputs; without one, an `exchange` output is
         the sum of both chips' partials. With `fetch` the weights come from
         the prefetcher.
         """
-        mesh, rows = self.place.mesh, tile_rows(x)
+        xs = x if isinstance(x, list) else [x]
+        mesh, rows = self.place.mesh, tile_rows(xs[0])
         assert tail is None or self.exchange
         if tail is not None:
             outs = tail.allocate(self.place, self.n_t, rows)
@@ -144,13 +149,13 @@ class DramLinear:
             outs = [
                 row_tiles(mesh, self.n_t, rows, self.out_dtype, ttnn.L1_MEMORY_CONFIG)
             ]
-        io = [x, weight] + (tail.io() if tail else []) + outs
+        io = [*xs, weight] + (tail.io() if tail else []) + outs
         if fetch:
-            io.insert(2, fetch[1].ring)
+            io.insert(len(xs) + 1, fetch[1].ring)
         self.place.run(
             io,
             lambda chip, w, hub: self._program(
-                x, weight, tail, fetch, outs, chip, w, hub
+                xs, weight, tail, fetch, outs, chip, w, hub
             ),
         )
         return outs if tail else outs[0]
@@ -174,7 +179,7 @@ class DramLinear:
 
     def _program(
         self,
-        x: ttnn.Tensor,
+        xs: list[ttnn.Tensor],
         weight: ttnn.Tensor,
         tail: Tail | None,
         fetch: Fetch | None,
@@ -185,6 +190,7 @@ class DramLinear:
     ):
         place, out = self.place, outs[0]
         hub = place.noc(hub_core)
+        x = xs[0]
         rows = tile_rows(x)
         active = workers[: min(self.blocks, len(workers))]
         work_set = core_set([c for _, _, c in active])
@@ -193,7 +199,7 @@ class DramLinear:
         w_tiles = min(depth * self.block_tiles, max(self.block_tiles, 900))
         w_tiles -= w_tiles % self.block_tiles
         cbs = [
-            cb(self.CB_X, self.k_t, ttnn.bfloat16, everywhere, rows=rows),
+            cb(self.CB_X, len(xs) * self.k_t, ttnn.bfloat16, everywhere, rows=rows),
             fetch[1].buffer(self.CB_W)
             if fetch
             else cb(self.CB_W, w_tiles, self.dtype, everywhere),
@@ -219,6 +225,10 @@ class DramLinear:
         )
         if fetch:
             defines.append(("PREFETCHED", "1"))
+        uses = self.uses if len(xs) > 1 else None
+        if uses:
+            assert tail is None
+            defines.append(("INPUTS", str(len(xs))))
         tail_ct: list[int] = []
         tail_rt: list[int] = []
         if tail is not None:
@@ -247,6 +257,9 @@ class DramLinear:
                 f32_bits(tail.scalar if tail else 1.0),
                 first_tile,
             ]
+            if uses:
+                writer_rt[core].append(uses[q])
+                compute_rt[core].append(uses[q])
         hub_ct = common + place.mcast_args() + accessor_args(x)
         kernels = place.stream_kernels(
             active,
@@ -275,7 +288,7 @@ class DramLinear:
                 core_set([hub_core]),
                 ttnn.WriterConfigDescriptor(),
                 hub_ct,
-                {hub_core: [x.buffer_address()]},
+                {hub_core: [one.buffer_address() for one in xs]},
                 defines,
             ),
         ]
