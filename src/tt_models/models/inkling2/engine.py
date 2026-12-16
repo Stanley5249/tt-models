@@ -123,7 +123,7 @@ class Engine:
         self.model = model
         self.lanes = [Lane() for _ in range(model.lanes)]
         self.snapshots = Snapshots(model.snapshots)
-        shapes = [(1, 8), (2, 8), (4, 4), (8, 1), (16, 1)]
+        shapes = [(1, 4), (1, 8), (2, 8), (4, 4), (8, 1), (16, 1)]
         if model.drafter is None:
             shapes = [(1, 8), (2, 1), (4, 1), (8, 1), (16, 1)]
         most = next(g for g, _ in shapes if g >= model.lanes)
@@ -131,7 +131,7 @@ class Engine:
         self.decoders = [Decoder(model, g, r) for g, r in shapes if g <= most]
         self.blocks = [
             DraftBlock(model, g)
-            for g, _ in shapes
+            for g in sorted({g for g, _ in shapes})
             if model.drafter and g <= min(most, DRAFT_LANES)
         ]
 
@@ -171,10 +171,15 @@ class Engine:
 
     def width(self, count: int) -> int:
         """The rows that each of `count` lanes may have in a step."""
-        return self._decoder(count).step_rows
+        groups = min(d.groups for d in self.decoders if d.groups >= count)
+        return max(d.step_rows for d in self.decoders if d.groups == groups)
 
-    def _decoder(self, count: int) -> Decoder:
-        return next(d for d in self.decoders if d.groups >= count)
+    def _decoder(self, rows: Sequence[Row]) -> Decoder:
+        """The first of the smallest groups that holds the rows. Idle rows cost about 0.2 ms each."""
+        most = max(len(row.tokens) for row in rows)
+        return next(
+            d for d in self.decoders if d.groups >= len(rows) and d.step_rows >= most
+        )
 
     def read(self, lane: int, tokens: Tokens) -> None:
         """Add prompt tokens in as few passes as possible."""
@@ -216,7 +221,7 @@ class Engine:
 
     def step(self, rows: Sequence[Row]) -> list[Result]:
         """Run one step. Lanes whose caller samples wait for `accept`."""
-        decoder = self._decoder(len(rows))
+        decoder = self._decoder(rows)
         scores = decoder.step({row.lane: self._job(row) for row in rows})
         results = []
         for group, row in enumerate(rows):
