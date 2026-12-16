@@ -12,7 +12,7 @@ import ttnn
 
 from tt_models.common.timeline import scope
 from tt_models.models.inkling2.draft_reference import BLOCK, DRAFTS
-from tt_models.models.inkling2.model import Inkling2, Pass
+from tt_models.models.inkling2.model import Inkling2, Inputs, Pass
 from tt_models.models.inkling2.ops.attend import STEP_ROWS
 from tt_models.models.inkling2.ops.parts import TILE, Span, parts_page, step_parts
 from tt_models.models.inkling2.ops.rows import pack_rows, to_rows
@@ -20,9 +20,6 @@ from tt_models.models.inkling2.tensors import BF16, F32, RM
 
 MAX_STEP = 16  # most rows of a decode step: `read` keeps its numbers in one tile face
 HEAD_ROWS = 16  # most rows of a run of the head
-
-Inputs = dict[str, tuple[torch.Tensor, ttnn.DataType, ttnn.Layout]]
-
 
 class Job(NamedTuple):
     """What a lane does in a step: its next tokens from position `start` on."""
@@ -165,6 +162,24 @@ class Decoder(_Graph):
         return self.model.logits(self.hidden, group * self.step_rows, count)
 
 
+class Reader(_Graph):
+    """A pass of `rows` rows over a part of a prompt."""
+
+    def __init__(self, model: Inkling2, rows: int) -> None:
+        """Allocate the inputs."""
+        self.rows = rows
+        super().__init__(model, model.pass_inputs(rows, 0, torch.zeros(0).long()))
+
+    @override
+    def build(self) -> None:
+        """Run the pass. All that it leaves is in the state of the lane."""
+        self.model.run_pass(self.inputs).deallocate()
+
+    def read(self, lane: int, ids: torch.Tensor, start: int, *state: int) -> None:
+        """Read tokens as `Inkling2.prefill` does."""
+        self.run(self.model.pass_inputs(self.rows, lane, ids, start, *state))
+
+
 class DraftBlock(_Graph):
     """A run of the drafter for `groups` lanes."""
 
@@ -237,7 +252,7 @@ class DraftBlock(_Graph):
         }
 
 
-def capture(graphs: Sequence[Decoder | DraftBlock]) -> None:
+def capture(graphs: Sequence[_Graph]) -> None:
     """Compile all graphs with idle lanes, then record them: compiling may not touch the buffers of a trace."""
     for graph in graphs:
         graph.build()

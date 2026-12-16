@@ -24,10 +24,13 @@ from tt_models.models.inkling2.steps import (
     Decoder,
     DraftBlock,
     Job,
+    Reader,
     Scores,
     capture,
 )
 
+# Rows of the recorded passes. A shorter part of a prompt leaves the last rows idle.
+PASSES = (32, 64, 96, 128, 192, 256, 384, PASS_ROWS)
 MARKS = 2  # snapshots that a lane keeps while it writes a reply
 DRAFT_LANES = 4  # beyond this, every lane gets one row
 REACH = 16  # a lane holds the inputs of its last 32 positions, which include the rows of the step
@@ -113,10 +116,10 @@ class Result:
 
 
 class Engine:
-    """The lanes of a model, and the graphs that its steps use."""
+    """The lanes of a model, and the graphs that its passes and steps use."""
 
     def __init__(self, model: Inkling2) -> None:
-        """Prepare a step for every number of running lanes. Needs the KV cache."""
+        """Prepare passes, and a step for every number of running lanes. Needs the KV cache."""
         self.model = model
         self.lanes = [Lane() for _ in range(model.lanes)]
         self.snapshots = Snapshots(model.snapshots)
@@ -124,6 +127,7 @@ class Engine:
         if model.drafter is None:
             shapes = [(1, 8), (2, 1), (4, 1), (8, 1), (16, 1)]
         most = next(g for g, _ in shapes if g >= model.lanes)
+        self.readers = [Reader(model, rows) for rows in PASSES]
         self.decoders = [Decoder(model, g, r) for g, r in shapes if g <= most]
         self.blocks = [
             DraftBlock(model, g)
@@ -132,16 +136,14 @@ class Engine:
         ]
 
     def warm_up(self) -> None:
-        """Compile the passes of every length, then record the steps."""
-        for rows in range(TILE, PASS_ROWS + 1, TILE):
-            self.model.prefill(0, torch.zeros(rows, dtype=torch.long))
-        capture([*self.decoders, *self.blocks])
+        """Compile and record all graphs."""
+        capture([*self.readers, *self.decoders, *self.blocks])
         # The inputs of a step are so small that waking other threads takes longer than the math.
         torch.set_num_threads(1)
 
     def close(self) -> None:
         """Free the traces."""
-        for graph in (*self.decoders, *self.blocks):
+        for graph in (*self.readers, *self.decoders, *self.blocks):
             graph.release()
 
     # -- sequences ---------------------------------------------------------------
@@ -190,7 +192,9 @@ class Engine:
                 key = own.keys[boundary // BLOCK - 1]
                 if self.snapshots.find(key) is None:
                     save = self.snapshots.take(key)
-            self.model.prefill(lane, ids, start, resume, save, boundary)
+            rows = start % TILE + count
+            reader = next(r for r in self.readers if r.rows >= rows)
+            reader.read(lane, ids, start, resume, save, boundary)
             tokens = tokens[count:]
 
     def _job(self, row: Row) -> Job:

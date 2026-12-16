@@ -39,12 +39,16 @@ class Part(NamedTuple):
     save_at: int
 
 
-def prefill_parts(span: Span) -> list[Part]:
-    """The parts of a pass whose row 0 is at position start // 32 * 32: one per tile row."""
+def prefill_parts(span: Span, tiles: int = 0) -> list[Part]:
+    """The parts of a pass whose row 0 is at position start // 32 * 32: one per tile row.
+
+    Idle ones fill up a pass of `tiles` tile rows.
+    """
     start, end = span.start, span.start + span.count
     assert span.row == start % TILE
     base = start // TILE
-    return [
+    last = -(-end // TILE)
+    parts = [
         Part(
             span.lane,
             tile,
@@ -58,7 +62,12 @@ def prefill_parts(span: Span) -> list[Part]:
             span.save if tile == base else -1,
             span.save_at,
         )
-        for tile in range(base, -(-end // TILE))
+        for tile in range(base, last)
+    ]
+    idle = range(last, base + tiles)
+    return parts + [
+        Part(span.lane, tile, tile - base, 0, 0, 0, start, end, -1, -1, 0)
+        for tile in idle
     ]
 
 

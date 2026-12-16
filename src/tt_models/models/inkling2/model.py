@@ -81,6 +81,9 @@ GATES = (
 )  # what a loop message changes, in the order of its queries
 
 
+Inputs = dict[str, tuple[torch.Tensor, ttnn.DataType, ttnn.Layout]]
+
+
 @dataclass
 class Pass:
     """The device inputs of a pass, besides its embeddings."""
@@ -607,27 +610,45 @@ class Inkling2:
         snapshot to take at position `save_at` of the pass. Returns the output [1, 1, T, H], whose row 0 is
         position start // 32 * 32.
         """
+        rows = -(-(start % TILE + len(ids)) // TILE) * TILE
+        hosts = self.pass_inputs(rows, lane, ids, start, resume, save, save_at)
+        i = {name: self.put(*value) for name, value in hosts.items()}
+        return self.run_pass(i)
+
+    def pass_inputs(
+        self,
+        rows: int,
+        lane: int,
+        ids: torch.Tensor,
+        start: int = 0,
+        resume: int = -1,
+        save: int = -1,
+        save_at: int = 0,
+    ) -> Inputs:
+        """The inputs of `prefill` in a pass of `rows` rows, of which the last ones may be idle."""
         base, end = start // TILE * TILE, start + len(ids)
-        rows = -(-(end - base) // TILE) * TILE
-        if rows > PASS_ROWS or end > self.max_tokens:
+        if end - base > rows or rows > PASS_ROWS or end > self.max_tokens:
             raise ValueError(f"positions [{start}, {end}) do not fit a pass")
         span = Span(lane, start, len(ids), start - base, resume, save, save_at)
         padded = torch.zeros(rows, dtype=torch.long)
         padded[start - base : end - base] = ids
-        at = Pass(
-            self.put(parts_page(prefill_parts(span)), ttnn.uint32, RM),
-            self.put(self.tau(torch.arange(base, base + rows)).view(1, 1, -1, 1)),
-            rows,
-            self.angles(torch.arange(base, base + rows)),
-        )
-        return self.forward(self.put(self.embed(padded)), at)[0]
+        positions, tile = torch.arange(base, base + rows), ttnn.TILE_LAYOUT
+        page = parts_page(prefill_parts(span, rows // TILE))
+        out: Inputs = {
+            "x": (self.embed(padded), BF16, tile),
+            "parts": (page, ttnn.uint32, RM),
+            "tau": (self.tau(positions).view(1, 1, -1, 1), BF16, tile),
+        }
+        if self.drafter:
+            cos, sin = self.drafter.rope(positions)
+            out |= {"cos": (cos, BF16, tile), "sin": (sin, BF16, tile)}
+        return out
 
-    def angles(self, positions: torch.Tensor) -> Angles | None:
-        """The rotations of the drafter for the rows of a pass."""
-        if self.drafter is None:
-            return None
-        cos, sin = self.drafter.rope(positions)
-        return self.put(cos), self.put(sin)
+    def run_pass(self, i: dict[str, ttnn.Tensor]) -> ttnn.Tensor:
+        """Run a pass on its inputs."""
+        angles = (i["cos"], i["sin"]) if self.drafter else None
+        at = Pass(i["parts"], i["tau"], i["x"].shape[2], angles)
+        return self.forward(i["x"], at)[0]
 
     def forward(
         self, x: ttnn.Tensor, at: Pass

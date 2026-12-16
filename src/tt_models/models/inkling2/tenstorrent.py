@@ -43,7 +43,7 @@ from tt_models.models.inkling2.model import Inkling2
 from tt_models.models.inkling2.ops.attend import BLOCK
 
 BFP8_BYTES = 1088 / 1024  # per value
-TRACE_REGION_BYTES = 120_000_000
+TRACE_REGION_BYTES = 180_000_000
 MAX_LANES = 16
 
 
