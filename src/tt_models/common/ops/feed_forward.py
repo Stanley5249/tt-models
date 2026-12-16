@@ -297,7 +297,9 @@ class FeedForwardOp:
             batch, slots = batch // 2, 4
             # They come last, so the other buffers have one address on all cores.
             gu_cores, d_cores = core_set(cores[: self.stride]), core_set(downs[chip])
-            depth = deep = 8 if height < 16 else 6
+            # The down projections run late. Reading them far ahead would take DRAM time from the gate/up units,
+            # which everything waits for.
+            depth, deep = 8 if height < 16 else 6, 4
         k_max = batch * self.i_t
         cbs = [
             cb(self.CB_X, self.h_t, bf16, everywhere, rows=height),
@@ -331,7 +333,7 @@ class FeedForwardOp:
                 ("TILE_H", str(height)),
                 ("SLOTS", str(slots)),
                 ("UNIT_DEPTH", "3"),
-                ("DOWN_DEPTH", "4"),
+                ("DOWN_DEPTH", "2" if self.apart else "4"),
             ]
             + on_hub(x)
         )
