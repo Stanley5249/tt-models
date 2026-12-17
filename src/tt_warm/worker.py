@@ -1,0 +1,204 @@
+"""The process that stays alive, holds the card and runs one command after another.
+
+Every command runs as `python` would run it: in the main thread, with its own arguments, environment, folder, output
+and source files. Installed packages stay imported. Modules from source trees do not, so edits always count.
+"""
+
+import contextlib
+import json
+import os
+import queue
+import signal
+import socket
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from tt_warm import CorruptError
+
+GRACE = 20  # seconds that an interrupted command, or the cleanup after one, may take
+IDLE = float(os.environ.get("TT_WARM_IDLE_SECONDS", "900"))
+
+
+@dataclass
+class Job:
+    """A command that a client sent, with its terminal."""
+
+    request: dict[str, Any]
+    files: list[int]
+    client: socket.socket
+    gone: threading.Event = field(default_factory=threading.Event)
+    ended: threading.Event = field(default_factory=threading.Event)
+
+
+class Worker:
+    """Accept commands and run them in order."""
+
+    def __init__(self, address: Path) -> None:
+        """Listen before the slow imports, so that clients can wait in line."""
+        self.address = address
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        address.unlink(missing_ok=True)
+        self.server.bind(str(address))
+        self.server.listen()
+        self.jobs: queue.Queue[Job | None] = queue.Queue()
+        self.current: Job | None = None
+        self.lock = threading.Lock()  # of `current` and the signals to the main thread
+        threading.Thread(target=self._accept, name="tt-warm", daemon=True).start()
+
+    # -- clients, in threads of their own ------------------------------------------
+
+    def _accept(self) -> None:
+        while True:
+            client, _ = self.server.accept()
+            threading.Thread(
+                target=self._talk, args=(client,), name="tt-warm", daemon=True
+            ).start()
+
+    def _talk(self, client: socket.socket) -> None:
+        data, files, _, _ = socket.recv_fds(client, 1 << 20, 3)
+        while not data.endswith(b"\n"):
+            if not (more := client.recv(1 << 20)):
+                return
+            data += more
+        request = json.loads(data)
+        if request["do"] == "status":
+            now = self.current
+            state: dict[str, Any] = {"pid": os.getpid(), "waiting": self.jobs.qsize()}
+            state["running"] = now.request["argv"] if now else None
+            _send(client, state)
+            return
+        if request["do"] == "stop":
+            self.jobs.put(None)
+            return
+        job = Job(request, files, client)
+        self.jobs.put(job)
+        while client.recv(
+            1
+        ):  # a client says nothing more, so this returns when it is gone
+            pass
+        job.gone.set()
+        with self.lock:
+            if self.current is job:
+                _watch(job.ended, "the command did not stop")
+                signal.pthread_kill(threading.main_thread().ident or 0, signal.SIGINT)
+
+    # -- commands, in the main thread ------------------------------------------------
+
+    def serve(self) -> None:
+        """Run commands until nobody sends one for a while."""
+        import ttnn  # noqa: F401
+
+        from tt_warm.device import Resident
+        from tt_warm.interpreter import Interpreter
+
+        resident = Resident(self.address.with_name("open"))
+        resident.install()
+        interpreter = Interpreter()
+        while True:
+            try:
+                job = self.jobs.get(timeout=IDLE)
+            except queue.Empty:
+                job = None
+            if job is None:
+                break
+            if change := interpreter.outdated():
+                _send(job.client, {"again": change})
+                break
+            if not self._run(job, resident, interpreter):
+                break
+        # New clients must start a new worker from here on.
+        self.address.unlink(missing_ok=True)
+        _watch(threading.Event(), "the mesh did not close")
+        resident.shut()
+
+    def _run(self, job: Job, resident: Any, interpreter: Any) -> bool:
+        """Run a command. Returns whether this process can run another one."""
+        with self.lock:
+            if job.gone.is_set():
+                return True
+            self.current = job
+        with contextlib.suppress(OSError):  # the client may be gone
+            _send(job.client, {"begin": True})
+        begin = time.perf_counter()
+        resident.begin()
+        with _terminal(job.files):
+            try:
+                code = interpreter.run(job.request)
+            finally:
+                with self.lock:
+                    self.current = None
+            job.ended.set()
+            ran = time.perf_counter()
+            done = threading.Event()
+            _watch(done, "the device did not finish")
+            problem = ""
+            try:
+                interpreter.clean()
+                resident.end()
+            except CorruptError as error:
+                problem, code = str(error), 70
+            except Exception as error:  # noqa: BLE001, any of them makes this process useless
+                problem = str(error).splitlines()[0]
+            done.set()
+        if problem:
+            problem += ", so the next command gets a new process"
+        stats = resident.stats
+        answer = {
+            "code": code,
+            "seconds": round(ran - begin, 2),
+            "cleanup": round(time.perf_counter() - ran, 2),
+            "mesh_reused": stats.mesh_reused,
+            "weights_reused": stats.weights_reused,
+            "weights_loaded": stats.weights_loaded,
+            "kernels": len(stats.kernels),
+            "problem": problem,
+        }
+        if problem:
+            self.address.unlink(missing_ok=True)
+        print(job.request["argv"], answer, flush=True)  # in the log
+        with contextlib.suppress(OSError):  # the client may be gone
+            _send(job.client, answer)
+        job.client.close()
+        return not problem
+
+
+def _send(client: socket.socket, message: dict[str, Any]) -> None:
+    client.sendall(json.dumps(message).encode() + b"\n")
+
+
+def _watch(done: threading.Event, reason: str) -> None:
+    """End the process unless `done` is set in time. A call into a hung device never returns."""
+
+    def wait() -> None:
+        if not done.wait(GRACE):
+            os.write(
+                2, f"tt-warm: {reason} in {GRACE} s, so its process ends\n".encode()
+            )
+            os._exit(70)
+
+    threading.Thread(target=wait, name="tt-warm", daemon=True).start()
+
+
+@contextlib.contextmanager
+def _terminal(files: list[int]) -> Any:
+    """Use a client's input and output for all code of this process, native code too."""
+    own = [os.dup(n) for n in range(3)]
+    for n, file in enumerate(files):
+        os.dup2(file, n)
+        os.close(file)
+    try:
+        yield
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        for n, file in enumerate(own):
+            os.dup2(file, n)
+            os.close(file)
+
+
+if __name__ == "__main__":
+    Worker(Path(sys.argv[1])).serve()

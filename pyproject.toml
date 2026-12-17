@@ -19,6 +19,9 @@ dependencies = [
   "xgrammar>=0.2.9,<0.3",
 ]
 
+[project.scripts]
+tt-warm = "tt_warm.__main__:main"
+
 # vllm-tenstorrent runs the model registered for the checkpoint's architecture.
 [project.entry-points."vllm_tenstorrent.models"]
 Gemma4ForConditionalGeneration = "tt_models.models.gemma4.tenstorrent:Gemma4"
@@ -44,6 +47,9 @@ dev = [
 [build-system]
 requires = ["uv_build>=0.9.0,<0.10"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = ["tt_models", "tt_warm"]
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
@@ -97,7 +103,7 @@ project-excludes = ["scripts/serve/tasks"]
 # attributes; treat it as untyped rather than report every op.
 replace-imports-with-any = ["ttnn"]
 # Resolve local helpers the same way scripts and pytest do.
-search-path = ["src", "scripts", "scripts/accuracy", "scripts/serve", "tests"]
+search-path = ["src", "scripts", "scripts/accuracy", "scripts/bench", "scripts/serve", "tests"]
 
 [tool.pytest.ini_options]
 addopts = "-m 'not device and not server'"
@@ -153,6 +159,7 @@ convention = "google"
 # required, and scripts print.
 "scripts/**" = ["ANN", "D", "T201", "INP001", "SLF001"]
 "tests/**" = ["ANN", "D", "INP001", "SLF001"]
+"src/tt_warm/{__main__,interpreter,worker}.py" = ["T201"] # a command line and a log
 "tests/serve/**" = ["T201"] # the checks report each comparison as it runs
 # The timed lambdas run within their own loop iteration.
 "scripts/kernels/*" = ["B023"]
