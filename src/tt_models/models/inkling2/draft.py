@@ -324,11 +324,12 @@ class Markov:
         self.bias = host.w["markov_head.rnn_proj.bias"]
         self.tokens = host.w["markov_head.markov_w1.weight"]
         self.by_token, self.offset = host.correct
-        self.unembed = ckpt.get("unembed.weight")
+        # Each draft reads rows of these two at random, and a page fault in a mapped file takes longer than the math.
+        self.unembed = ckpt.get("unembed.weight").clone()
         path = cache / f"draft.successors{SUCCESSORS}.pt"
         if not path.exists():
             torch.save(successors(host), path)
-        self.successors = torch.load(path, mmap=True)
+        self.successors = torch.load(path)
 
     def draft(
         self,

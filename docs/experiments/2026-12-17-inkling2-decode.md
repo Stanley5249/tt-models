@@ -33,7 +33,9 @@ The cause was the list of candidates. The drafter's block ranks the vocabulary, 
 | 128 from the block | 88, 84, 78, 72, 74, 71% |
 | 64 from the block, 128 likely successors of the draft before | 99.7, 99.3, 98.6, 98.2, 97.7, 96.9% |
 
-The successors come from a table of 128 tokens for every token of the vocabulary, computed once from the weights. The host scores them with the block's output, which takes 71 us per draft.
+The successors come from a table of 128 tokens for every token of the vocabulary, computed once from the weights. The host scores them with the block's output, which takes 71 us per draft. The table and the output embedding stay in memory.
+
+In a recording of four busy clients, the host took 500 us per draft, but the same code took 200 us in a benchmark. Both tensors were files mapped into memory, so every new token cost page faults. In the server, the lookup in the table alone took 37 to 150 us per draft, and it takes 5 us from memory. A draft now takes about 250 us with any text. Four clients that write code decode at 43.6 tokens per second each instead of 43.1 with a warm page cache, which is close to noise. New text gains more.
 
 | 30 recorded Pi prompts, temperature 1 | Before | After |
 | --- | --: | --: |
