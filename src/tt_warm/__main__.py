@@ -218,7 +218,9 @@ def main() -> int:
         argv = ["-m", "tt_warm.serving", "serve", *args.argv]
         os.execv(sys.executable, [sys.executable, *argv])  # noqa: S606
     if args.m or args.c:
-        argv = ["-m", *args.m] if args.m else ["-c", *args.c]
+        # argparse gives the words after a `--` to `argv`, but they belong to the module or the code.
+        rest = ["--", *argv] if args.argv else []
+        argv = ["-m", *args.m, *rest] if args.m else ["-c", *args.c, *rest]
     if not argv:
         parser.error("nothing to run")
     if args.tree:  # as compare does for each variant
