@@ -333,7 +333,8 @@ class FeedForwardOp:
                 ("TILE_H", str(height)),
                 ("SLOTS", str(slots)),
                 ("UNIT_DEPTH", "3"),
-                ("DOWN_DEPTH", "2" if self.apart else "4"),
+                # Reads of the down projections compete with the gate/up units for the same DRAM banks.
+                ("DOWN_DEPTH", "2" if self.apart else "1"),
             ]
             + on_hub(x)
         )
