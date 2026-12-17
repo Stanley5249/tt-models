@@ -154,6 +154,10 @@ class Placement:
             Fabric(mesh, self.everywhere) if mesh.get_num_devices() == 2 else None
         )
 
+    def __reduce__(self) -> tuple[type[Placement], tuple[ttnn.MeshDevice, int]]:
+        """Build it again on the mesh of another process. Its sub-devices and semaphores belong to this one."""
+        return Placement, (self.mesh, self.per_bank)
+
     def spread(
         self, chip: int, streams: list[list[tuple[int, float]]]
     ) -> list[tuple[ttnn.CoreCoord, int]]:
