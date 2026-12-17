@@ -29,6 +29,11 @@ from tt_models.common.mesh import open_n300
 from tt_models.models.gemma4.config import Precision
 from tt_models.models.gemma4.model import GREEDY, LOGITS, SAMPLE, Gemma4TT
 
+if __package__:
+    from .report import report
+else:
+    from report import report
+
 if TYPE_CHECKING:
     from bench.schemas import Decode
 
@@ -109,6 +114,7 @@ def main() -> int:
                     "tokens": produced,
                 }
                 results.append(row)
+                report(f"{args.kind} {batch} {mode}", ms, produced)
                 print(
                     json.dumps({k: v for k, v in row.items() if k != "tokens"}),
                     flush=True,
