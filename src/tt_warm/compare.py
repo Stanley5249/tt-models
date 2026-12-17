@@ -100,6 +100,8 @@ class Comparison:
             f"{name} {sum(case.ms[-1]) / len(case.ms[-1]):.3f} ms".strip()
             for name, case in tried.cases.items()
         )
+        if any(c.output != self.base.cases[n].output for n, c in tried.cases.items()):
+            times += ", OUTPUT DIFFERS"
         seconds = time.monotonic() - self.started
         print(
             f"{seconds:4.0f} s  {tried.name}: {tried.error or times}",
