@@ -55,9 +55,13 @@ class TensorIndex:
             stride = size // shape[0]
             offset, size = offset + first * stride, (last - first) * stride
             shape = [last - first, *shape[1:]]
-        buffer = bytearray(size)
-        with path.open("rb") as file:
+        # A bytearray would be filled with zeros first, which takes longer than the read.
+        out = torch.empty(shape, dtype=dtype)
+        with path.open("rb", buffering=0) as file:
             file.seek(offset)
-            if file.readinto(buffer) != size:
-                raise EOFError(f"Truncated tensor {name} in {path}")
-        return torch.frombuffer(buffer, dtype=dtype).reshape(shape)
+            buffer = memoryview(out.view(-1).view(torch.uint8).numpy())
+            while buffer:
+                if not (count := file.readinto(buffer)):
+                    raise EOFError(f"Truncated tensor {name} in {path}")
+                buffer = buffer[count:]
+        return out
