@@ -18,6 +18,7 @@ import ttnn
 
 from tt_warm import CorruptError, kernels
 from tt_warm.checksum import Range, checksum
+from tt_warm.client import users
 from tt_warm.deadline import deadline
 
 type FileKey = tuple[str, int, int, int]
@@ -66,6 +67,7 @@ class Resident:
         self.stats = Stats()
         self.cores = os.sched_getaffinity(0)
         self.core = max(self.cores, key=_speed)
+        self.others: set[int] = set()  # processes that used the card before
         self.reader = 0  # TTNN's thread that waits for the device
         self._real: dict[str, Callable[..., Any]] = {}
 
@@ -129,6 +131,7 @@ class Resident:
                 *self.wanted_fabric[0], **self.wanted_fabric[1]
             )
         self.marker.touch()
+        self.others = set(users())
         self.mesh = self._real["open_mesh_device"](*args, **kwargs)
         self.options, self.fabric = options, self.wanted_fabric
         self.base = self._allocated()

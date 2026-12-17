@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from tt_warm import CorruptError, deadline
+from tt_warm.client import users
 
 IDLE = float(os.environ.get("TT_WARM_IDLE_SECONDS", "900"))
 
@@ -97,11 +98,7 @@ class Worker:
         resident.install()
         interpreter = Interpreter()
         while True:
-            try:
-                job = self.jobs.get(timeout=IDLE)
-            except queue.Empty:
-                job = None
-            if job is None:
+            if (job := self._next(resident.others)) is None:
                 break
             if change := interpreter.outdated():
                 _send(job.client, {"again": change})
@@ -112,6 +109,23 @@ class Worker:
         self.address.unlink(missing_ok=True)
         with deadline.deadline():
             resident.shut()
+
+    def _next(self, others: set[int]) -> Job | None:
+        """The next command, or None when this process should close the card.
+
+        others: processes that used the card before this one opened it, such as a monitor.
+        """
+        end = time.monotonic() + IDLE
+        before: set[int] = set()
+        while time.monotonic() < end:
+            with contextlib.suppress(queue.Empty):
+                return self.jobs.get(timeout=1)
+            # Another program waits for the card. One that only looks at it is gone the second time.
+            now = set(users()) - others - {os.getpid()}
+            if now & before:
+                break
+            before = now
+        return None
 
     def _run(self, job: Job, resident: Any, interpreter: Any) -> bool:
         """Run a command. Returns whether this process can run another one."""
