@@ -24,13 +24,11 @@ def compare(args: argparse.Namespace, argv: list[str]) -> int:
         sys.exit(f"tt-warm: {error}")
     folder = os.open(os.devnull, os.O_RDONLY)
 
-    def one(env: dict[str, str], log: Path) -> int:
+    def one(env: dict[str, str], log: Path, limit: float) -> int:
         with log.open("wb") as file:
-            return client.run(
-                argv, args.timeout, env, (folder, file.fileno(), file.fileno())
-            )
+            return client.run(argv, limit, env, (folder, file.fileno(), file.fileno()))
 
-    comparison = Comparison(args.tree.resolve(), one, args.least / 100)
+    comparison = Comparison(args.tree.resolve(), one, args.least / 100, args.timeout)
     try:
         comparison.go(variants, args.rounds)
     except EditError as error:
@@ -179,7 +177,9 @@ def main() -> int:
         "--rounds", type=int, default=4, help="the most runs of an unclear variant"
     )
     sub.add_argument(
-        "--timeout", type=float, default=300, help="seconds that a run may take"
+        "--timeout",
+        type=float,
+        help="seconds that a run may take (three times the base's and 45 more)",
     )
     sub.add_argument("--note", default="", help="what you expect, for the history")
     sub.add_argument("--json", action="store_true")

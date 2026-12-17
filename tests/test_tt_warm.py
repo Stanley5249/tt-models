@@ -137,8 +137,9 @@ def test_one_slow_step_is_no_change():
 # -- comparisons -----------------------------------------------------------------------
 
 
-def fake_run(env: dict[str, str], log: Path) -> int:
+def fake_run(env: dict[str, str], log: Path, limit: float) -> int:
     """A benchmark whose step takes as many ms as `depth`."""
+    assert limit > 0
     source = Path(env["PYTHONPATH"].split(os.pathsep)[0]) / "p/m.hpp"
     text = source.read_text()
     log.write_text("noise\nkernel.cpp:3: error: no such depth\nmore\n")

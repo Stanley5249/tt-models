@@ -159,7 +159,7 @@ convention = "google"
 # required, and scripts print.
 "scripts/**" = ["ANN", "D", "T201", "INP001", "SLF001"]
 "tests/**" = ["ANN", "D", "INP001", "SLF001"]
-"src/tt_warm/{__main__,interpreter,worker}.py" = ["T201"] # a command line and a log
+"src/tt_warm/{__main__,compare,interpreter,worker}.py" = ["T201"] # a command line and a log
 "tests/serve/**" = ["T201"] # the checks report each comparison as it runs
 # The timed lambdas run within their own loop iteration.
 "scripts/kernels/*" = ["B023"]

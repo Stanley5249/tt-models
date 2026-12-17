@@ -181,6 +181,9 @@ def worker() -> socket.socket:
         return client
 
 
+LATE = 124  # the exit code of a command that its time limit ended, as for `timeout`
+
+
 def run(
     argv: list[str],
     timeout: float | None = None,
@@ -209,7 +212,7 @@ def run(
             answer = next(answers, died)
             if timeout and late.finished.is_set():
                 late_note = f"no end after {timeout} s"
-                answer |= {"code": 124, "problem": answer["problem"] or late_note}
+                answer |= {"code": LATE, "problem": answer["problem"] or late_note}
         finally:  # also after Ctrl-C, when closing tells the worker to stop
             late.cancel()
             client.close()

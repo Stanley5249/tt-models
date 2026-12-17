@@ -19,7 +19,7 @@ from typing import Any
 
 from tt_warm import CorruptError
 
-GRACE = 20  # seconds that an interrupted command, or the cleanup after one, may take
+GRACE = 8  # seconds that an interrupted command, or the cleanup after one, may take
 IDLE = float(os.environ.get("TT_WARM_IDLE_SECONDS", "900"))
 
 

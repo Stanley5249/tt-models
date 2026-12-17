@@ -11,6 +11,7 @@ steps computed, and a variant that changes it is reported. `name` tells several 
 import json
 import os
 import shutil
+import sys
 import tempfile
 import time
 from collections.abc import Callable
@@ -19,9 +20,15 @@ from pathlib import Path
 from typing import Any
 
 from tt_warm import decide
+from tt_warm.client import LATE
 from tt_warm.variants import Variant, make
 
-type Run = Callable[[dict[str, str], Path], int]  # environment and log -> exit code
+# environment, log and time limit in seconds -> exit code
+type Run = Callable[[dict[str, str], Path, float], int]
+
+
+# A variant that takes much longer than the base hangs. It may compile every kernel and load the weights again.
+FIRST_LIMIT, SPARE, FACTOR = 600.0, 45.0, 3.0
 
 
 @dataclass
@@ -46,14 +53,20 @@ class Tried:
 class Comparison:
     """Run the base and its variants until every verdict is clear."""
 
-    def __init__(self, root: Path, run: Run, least: float) -> None:
-        """root: the base checkout. least: the smallest change that matters, as a share of the step."""
+    def __init__(
+        self, root: Path, run: Run, least: float, limit: float | None = None
+    ) -> None:
+        """root: the base checkout. least: the smallest change that matters, as a share of the step.
+
+        limit: seconds that a run may take. Without it, the base's run decides.
+        """
         self.root, self.run, self.least = root, run, least
         self.folder = Path(tempfile.mkdtemp(prefix="tt-warm-"))
         self.base = self._make(Variant("base"))
         self.tried: list[Tried] = []
         self.started = time.monotonic()
         self.runs = 0
+        self.fixed, self.limit = limit, limit or FIRST_LIMIT
 
     def _make(self, variant: Variant) -> Tried:
         folder = self.folder / f"{len(list(self.folder.iterdir()))}"
@@ -66,7 +79,9 @@ class Comparison:
         self._measure(self.base)
         self.base.cases.clear()
         if not self.base.error:
+            began = time.monotonic()
             self._measure(self.base)
+            self.limit = self.fixed or SPARE + FACTOR * (time.monotonic() - began)
         if self.base.error:
             return
         for number in range(rounds):
@@ -79,11 +94,30 @@ class Comparison:
             self._measure(self.base)
 
     def _measure(self, tried: Tried) -> None:
+        """Run one version and say at once what came out."""
+        self._read(tried)
+        times = ", ".join(
+            f"{name} {sum(case.ms[-1]) / len(case.ms[-1]):.3f} ms".strip()
+            for name, case in tried.cases.items()
+        )
+        seconds = time.monotonic() - self.started
+        print(
+            f"{seconds:4.0f} s  {tried.name}: {tried.error or times}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _read(self, tried: Tried) -> None:
         report, log = tried.folder / "report", tried.folder / "log"
         report.unlink(missing_ok=True)
         path = f"{tried.folder / 'src'}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
-        code = self.run({"PYTHONPATH": path, "TT_WARM_REPORT": str(report)}, log)
+        code = self.run(
+            {"PYTHONPATH": path, "TT_WARM_REPORT": str(report)}, log, self.limit
+        )
         self.runs += 1
+        if code == LATE:
+            tried.error = f"no end after {self.limit:.0f} s, so it may hang"
+            return
         if code or not report.exists():
             tried.error = f"exit code {code}: {_reason(log)}"
             return

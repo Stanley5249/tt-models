@@ -25,7 +25,8 @@ pixi run tt-warm compare --note "how far to read ahead" \
 - `--try NAME EDIT...` is one variant. An edit is `FILE:OLD=>NEW`, a patch made with `git diff`, or the folder of another checkout. FILE is the end of a path in `src`, and OLD must occur exactly once in it.
 - `--grid EDIT VALUE...` makes one variant per value, which replaces `{}`.
 - `--least 0.3` is the smallest change that matters to you, in percent of the step.
-- The command blocks until all verdicts are known. Expect 6 to 10 s per run, and 2 to 3 runs per variant.
+- The command blocks until all verdicts are known. Expect 6 to 10 s per run, and 2 to 3 runs per variant. Every finished run prints a line.
+- A run that takes three times as long as the base plus 45 s counts as a hang. That variant fails, and the others go on. `--timeout` sets another limit.
 
 The result has one row per variant:
 
