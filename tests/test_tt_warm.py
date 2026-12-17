@@ -150,6 +150,10 @@ def fake_run(env: dict[str, str], log: Path, limit: float) -> int:
     log.write_text("noise\nkernel.cpp:3: error: no such depth\nmore\n")
     if "bad" in text:
         return 1
+    if "wide = 5" in text:  # only the first case works
+        row = {"name": "x", "ms": [4.0] * 50, "output": False}
+        Path(env["TT_WARM_REPORT"]).write_text(json.dumps(row) + "\n")
+        return 1
     depth = float(text.split("depth = ")[1].split(";")[0])
     steps = 49 if "wide = 9" in text else 50
     row = {"name": "x", "ms": [depth] * steps, "output": "wide = 3" in text}
@@ -164,10 +168,13 @@ def test_a_comparison_judges_every_variant(checkout: Path):
             *grid("m.hpp:depth = 3=>depth = {}", ["4", "2", "bad"]),
             Variant("output", ("m.hpp:wide = 3=>wide = 4",)),
             Variant("nothing"),
+            Variant("half", ("m.hpp:wide = 3=>wide = 5",)),
             Variant("short", ("m.hpp:wide = 3=>wide = 9",)),
         ],
         rounds=4,
     )
+    half = [row["verdict"] for row in comparison.rows() if row["variant"] == "half"]
+    assert half == ["failed", "slower"]
     rows = {row["variant"]: row for row in comparison.rows()}
     assert rows["depth = 4"]["verdict"] == "slower"
     assert rows["depth = 2"]["verdict"] == "faster"

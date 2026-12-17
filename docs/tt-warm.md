@@ -35,7 +35,7 @@ The result has one row per variant:
 | `faster`, `slower` | The whole interval `change_ms` +/- `margin_ms` lies beyond `--least`. |
 | `same`             | The whole interval lies within `--least`.                             |
 | `unclear`          | Four rounds did not settle it, so the change is close to `--least`.   |
-| `failed`           | The note has the first error. The other variants still ran.           |
+| `failed`           | The note has the first error. Cases that ended before it have rows.   |
 
 `OUTPUT DIFFERS` means that the steps computed something else than the base, so the change also affects the results.
 

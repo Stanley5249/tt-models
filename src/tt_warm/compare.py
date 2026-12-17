@@ -117,14 +117,15 @@ class Comparison:
         self.runs += 1
         if code == LATE:
             tried.error = f"no end after {self.limit:.0f} s, so it may hang"
-            return
-        if code or not report.exists():
+        elif code or not report.exists():
             tried.error = f"exit code {code}: {_reason(log)}"
-            return
-        lines = [json.loads(line) for line in report.read_text().splitlines()]
+        text = report.read_text() if report.exists() else ""
+        lines = [json.loads(line) for line in text.splitlines()]
         steps = {found.get("name", ""): len(found["ms"]) for found in lines}
         wanted = {name: len(case.ms[0]) for name, case in self.base.cases.items()}
-        if len(steps) < len(lines) or (wanted and steps != wanted):
+        if tried.error:  # the cases before the failure still count
+            wanted = {name: n for name, n in wanted.items() if name in steps}
+        if len(steps) < len(lines) or (self.base.cases and steps != wanted):
             tried.error = f"reported the steps {steps} and not {wanted} as the base"
             return
         for found in lines:
@@ -141,6 +142,7 @@ class Comparison:
         return {
             name: decide.change(base.ms[: len(runs) + 1], runs)
             for name, base in self.base.cases.items()
+            if name in tried.cases
             for runs in [tried.cases[name].ms]
         }
 
@@ -168,7 +170,6 @@ class Comparison:
                 out.append(
                     {"variant": tried.name, "verdict": "failed", "note": tried.error}
                 )
-                continue
             for name, change in self.changes(tried).items():
                 same = tried.cases[name].output == self.base.cases[name].output
                 row = {
