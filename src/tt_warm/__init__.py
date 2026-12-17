@@ -1,4 +1,4 @@
-"""Keep a Tenstorrent card open between the runs of Python scripts.."""
+"""Keep a Tenstorrent card open between the runs of Python scripts. See docs/tt-warm.md.."""
 
 
 class CorruptError(RuntimeError):

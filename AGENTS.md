@@ -18,11 +18,15 @@ Reset only an idle card. Record the reason, action and outcome in the session no
 | Qwen4 code that must keep its numerics | `py scripts/suite.py kl <out> --baseline <base>`, which fails unless the device logits repeat | 30 s |
 | Qwen4 model or serving code | `py scripts/suite.py quick <out> --baseline <base>` | 2.5 min |
 | Gemma 4 or shared code | `py scripts/suite.py quick <out> --model gemma4 --baseline <base>` | 2 min |
-| Kernels and ops | `pixi run pytest -m device` | 50 s |
+| Kernels and ops | `pixi run tt-warm run -m pytest -q -m device` | 40 s |
 | Serving, chat templates or the [Pi provider](scripts/serve/pi/models.json) | `pixi run pytest tests/serve/test_pi.py -m server --serve-model <name>` with that model's server running, for each model | 10 s |
 | Before merging to main, or a performance claim | `py scripts/suite.py full <out> --baseline <base>` | 26 min |
 
 Make the baseline from `main` with a worktree and `--src .agents/worktrees/baseline`. To check a vllm-tenstorrent change before pinning it, prefix the command with `PYTHONPATH=<vllm-tenstorrent checkout>/src`, so the server imports that checkout instead of the pinned copy; a change to its dependencies or entry points needs a real install. The suite exits nonzero on a failed step or a regression, and keeps every log in `<out>`. It prints each step's output as it arrives and a heartbeat every minute with the engine's steps and requests from `/metrics`. A step whose requests see no engine step for 5 minutes stops as stalled. This needs `/metrics` to answer; otherwise the step's timeout applies. Before stopping, the suite asks EngineCore to print its stacks into `server.log`. Record which runner each side of a comparison loaded, and use the same one for both. Use its `results.json` to extract the metrics for the record.
+
+## Optimization
+
+Collect every idea for a program or a step first, then test all of them with one [`tt-warm compare`](docs/tt-warm.md#compare-many-ideas-with-one-command). It blocks until the verdicts are known, so you need no polling. Read `tt-warm history` before you repeat an idea.
 
 ## Configuration
 
