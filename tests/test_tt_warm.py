@@ -2,14 +2,17 @@
 
 import json
 import os
+import random
 import sys
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from tt_warm import kernels
+from tt_warm import decide, kernels
+from tt_warm.compare import Comparison
 from tt_warm.interpreter import Interpreter
+from tt_warm.variants import EditError, Variant, grid, make
 
 # -- kernels ---------------------------------------------------------------------------
 
@@ -60,6 +63,117 @@ def test_an_edit_of_an_indirect_header_gives_a_new_path(tmp_path: Path):
 def test_a_header_that_a_macro_names_takes_all_neighbors(tmp_path: Path):
     root = tree(tmp_path, k_cpp="#include CONFIG\n", any_hpp="int x;\n")
     assert kernels.freeze(root / "k.cpp").with_name("any.hpp").exists()
+
+
+# -- variants --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def checkout(tmp_path: Path) -> Path:
+    return tree(tmp_path / "base", src__p__m_hpp="depth = 3;\nwide = 3;\n")
+
+
+def test_edits_change_the_copy_alone(checkout: Path, tmp_path: Path):
+    [variant] = grid("p/m.hpp:depth = 3=>depth = {}", ["5"])
+    diff = make(variant, checkout, tmp_path / "copy")
+    assert variant.name == "depth = 5"
+    assert (tmp_path / "copy/src/p/m.hpp").read_text() == "depth = 5;\nwide = 3;\n"
+    assert (checkout / "src/p/m.hpp").read_text().startswith("depth = 3")
+    assert "+depth = 5;" in diff
+
+
+def test_a_patch_file_is_an_edit(checkout: Path, tmp_path: Path):
+    patch = tmp_path / "x.patch"
+    patch.write_text(
+        "--- a/src/p/m.hpp\n+++ b/src/p/m.hpp\n@@ -1,2 +1,2 @@\n depth = 3;\n-wide = 3;\n+wide = 4;\n"
+    )
+    make(Variant("x", (str(patch),)), checkout, tmp_path / "copy")
+    assert "wide = 4" in (tmp_path / "copy/src/p/m.hpp").read_text()
+
+
+@pytest.mark.parametrize(
+    "edit", ["m.hpp:3=>4", "m.hpp:absent=>4", "none.hpp:depth=>x", "m.hpp", "m.hpp:=>4"]
+)
+def test_an_edit_that_does_not_fit_is_an_error(
+    edit: str, checkout: Path, tmp_path: Path
+):
+    with pytest.raises(EditError):
+        make(Variant("x", (edit,)), checkout, tmp_path / "copy")
+
+
+# -- decisions -------------------------------------------------------------------------
+
+
+def noisy(
+    rng: random.Random, offset: float, spread: float, runs: int
+) -> list[list[float]]:
+    moved = [rng.gauss(offset, spread) for _ in range(runs)]
+    return [[10 + m + rng.gauss(0, 0.05) for _ in range(60)] for m in moved]
+
+
+@pytest.mark.parametrize("real", [-0.3, 0.0, 0.3])
+def test_verdicts_are_seldom_wrong(real: float):
+    """With twice the usual spread, a wrong side is rare whatever the number of runs."""
+    rng = random.Random(1)
+    wrong = 0
+    for _ in range(400):
+        for runs in (1, 2, 4):
+            found = decide.change(
+                noisy(rng, 0, 0.02, runs + 1), noisy(rng, real, 0.02, runs)
+            )
+            verdict = found.verdict(0.03)
+            wrong += verdict not in {
+                "unclear",
+                {-0.3: "faster", 0.0: "same", 0.3: "slower"}[real],
+            }
+    assert wrong <= 12  # of 1200
+
+
+def test_one_slow_step_is_no_change():
+    base = [[10.0] * 60] * 2
+    assert decide.change(base, [[10.0] * 59 + [500.0]]).verdict(0.03) == "same"
+
+
+# -- comparisons -----------------------------------------------------------------------
+
+
+def fake_run(env: dict[str, str], log: Path) -> int:
+    """A benchmark whose step takes as many ms as `depth`."""
+    source = Path(env["PYTHONPATH"].split(os.pathsep)[0]) / "p/m.hpp"
+    text = source.read_text()
+    log.write_text("noise\nkernel.cpp:3: error: no such depth\nmore\n")
+    if "bad" in text:
+        return 1
+    depth = float(text.split("depth = ")[1].split(";")[0])
+    steps = 49 if "wide = 9" in text else 50
+    row = {"name": "x", "ms": [depth] * steps, "output": "wide = 3" in text}
+    Path(env["TT_WARM_REPORT"]).write_text(json.dumps(row) + "\n")
+    return 0
+
+
+def test_a_comparison_judges_every_variant(checkout: Path):
+    comparison = Comparison(checkout, fake_run, least=0.003)
+    comparison.go(
+        [
+            *grid("m.hpp:depth = 3=>depth = {}", ["4", "2", "bad"]),
+            Variant("output", ("m.hpp:wide = 3=>wide = 4",)),
+            Variant("nothing"),
+            Variant("short", ("m.hpp:wide = 3=>wide = 9",)),
+        ],
+        rounds=4,
+    )
+    rows = {row["variant"]: row for row in comparison.rows()}
+    assert rows["depth = 4"]["verdict"] == "slower"
+    assert rows["depth = 2"]["verdict"] == "faster"
+    assert rows["depth = bad"]["verdict"] == "failed"
+    assert "error: no such depth" in rows["depth = bad"]["note"]
+    assert rows["short"]["verdict"] == "failed"
+    assert rows["output"]["note"] == "OUTPUT DIFFERS"
+    assert (rows["nothing"]["verdict"], rows["nothing"]["note"]) == (
+        "same",
+        "no difference from the base",
+    )
+    comparison.close()
 
 
 # -- the interpreter -------------------------------------------------------------------
