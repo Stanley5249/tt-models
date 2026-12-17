@@ -260,8 +260,13 @@ class DraftBlock(_Graph):
 
 
 def capture(graphs: Sequence[_Graph]) -> None:
-    """Compile all graphs with idle lanes, then record them: compiling may not touch the buffers of a trace."""
+    """Compile all graphs with idle lanes, then record them.
+
+    A replay reuses the memory that its graph had free, so it can overwrite a program that was compiled later.
+    """
     for graph in graphs:
         graph.build()
+        if isinstance(graph, Decoder):
+            graph.logits(0, 1)
     for graph in graphs:
         graph.record()
