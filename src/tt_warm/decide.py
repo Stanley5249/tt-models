@@ -10,6 +10,19 @@ SURE = 2.6  # standard errors, about 99%
 
 
 @dataclass(frozen=True)
+class Least:
+    """The smallest change that matters, such as `0.3%` of a step or `0.1ms`."""
+
+    text: str
+
+    def ms(self, step: float) -> float:
+        """The same in ms, for a step that takes `step` ms."""
+        if self.text.endswith("ms"):
+            return float(self.text.removesuffix("ms"))
+        return float(self.text.removesuffix("%")) / 100 * step
+
+
+@dataclass(frozen=True)
 class Change:
     """How a variant's time differs from the base, in ms."""
 

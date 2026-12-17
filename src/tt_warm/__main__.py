@@ -12,6 +12,7 @@ from typing import Any
 from tt_warm import client
 from tt_warm.compare import Comparison
 from tt_warm.compare import __doc__ as compare_help
+from tt_warm.decide import Least
 from tt_warm.variants import EditError, Variant, grid
 
 
@@ -28,7 +29,7 @@ def compare(args: argparse.Namespace, argv: list[str]) -> int:
         with log.open("wb") as file:
             return client.run(argv, limit, env, (folder, file.fileno(), file.fileno()))
 
-    comparison = Comparison(args.tree.resolve(), one, args.least / 100, args.timeout)
+    comparison = Comparison(args.tree.resolve(), one, args.least, args.timeout)
     try:
         comparison.go(variants, args.rounds)
     except EditError as error:
@@ -41,7 +42,7 @@ def compare(args: argparse.Namespace, argv: list[str]) -> int:
     else:
         table(rows)
         print(
-            f"{comparison.runs} runs in {seconds:.0f} s. A change below {args.least}% counts as same."
+            f"{comparison.runs} runs in {seconds:.0f} s. A change below {args.least.text} counts as same."
         )
     if comparison.base.error:
         print(f"tt-warm: the base failed, {comparison.base.error}", file=sys.stderr)
@@ -119,6 +120,12 @@ def history(words: list[str], *, diffs: bool) -> None:
         print()
 
 
+def _least(text: str) -> Least:
+    least = Least(text)
+    least.ms(1)  # raises ValueError for anything but a number and a unit
+    return least
+
+
 def main() -> int:
     """Read the command line."""
     parser = argparse.ArgumentParser(prog="tt-warm", description=__doc__)
@@ -169,9 +176,9 @@ def main() -> int:
     )
     sub.add_argument(
         "--least",
-        type=float,
-        default=0.3,
-        help="the smallest change that matters, in percent",
+        type=_least,
+        default=Least("0.3%"),
+        help="the smallest change that matters, such as 0.3%% or 0.1ms",
     )
     sub.add_argument(
         "--rounds", type=int, default=4, help="the most runs of an unclear variant"

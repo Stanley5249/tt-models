@@ -54,9 +54,9 @@ class Comparison:
     """Run the base and its variants until every verdict is clear."""
 
     def __init__(
-        self, root: Path, run: Run, least: float, limit: float | None = None
+        self, root: Path, run: Run, least: decide.Least, limit: float | None = None
     ) -> None:
-        """root: the base checkout. least: the smallest change that matters, as a share of the step.
+        """root: the base checkout. least: the smallest change that matters.
 
         limit: seconds that a run may take. Without it, the base's run decides.
         """
@@ -152,7 +152,7 @@ class Comparison:
     def unclear(self, tried: Tried) -> bool:
         """Whether another round could settle it."""
         return not tried.error and any(
-            change.verdict(self.least * self.usual(name)) == "unclear"
+            change.verdict(self.least.ms(self.usual(name))) == "unclear"
             for name, change in self.changes(tried).items()
         )
 
@@ -177,7 +177,7 @@ class Comparison:
                     "ms": round(self.usual(name) + change.ms, 3),
                     "change_ms": round(change.ms, 3),
                     "margin_ms": round(change.margin, 3),
-                    "verdict": change.verdict(self.least * self.usual(name)),
+                    "verdict": change.verdict(self.least.ms(self.usual(name))),
                     "runs": len(tried.cases[name].ms),
                 }
                 out.append(

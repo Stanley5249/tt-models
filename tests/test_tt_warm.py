@@ -129,6 +129,11 @@ def test_verdicts_are_seldom_wrong(real: float):
     assert wrong <= 12  # of 1200
 
 
+@pytest.mark.parametrize("text", ["2%", "2", "0.2ms"])
+def test_the_smallest_change_has_a_unit(text: str):
+    assert decide.Least(text).ms(10) == pytest.approx(0.2)
+
+
 def test_one_slow_step_is_no_change():
     base = [[10.0] * 60] * 2
     assert decide.change(base, [[10.0] * 59 + [500.0]]).verdict(0.03) == "same"
@@ -153,7 +158,7 @@ def fake_run(env: dict[str, str], log: Path, limit: float) -> int:
 
 
 def test_a_comparison_judges_every_variant(checkout: Path):
-    comparison = Comparison(checkout, fake_run, least=0.003)
+    comparison = Comparison(checkout, fake_run, least=decide.Least("0.3%"))
     comparison.go(
         [
             *grid("m.hpp:depth = 3=>depth = {}", ["4", "2", "bad"]),
