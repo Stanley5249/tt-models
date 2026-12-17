@@ -39,7 +39,11 @@ The [device decoder](2026-12-08-qwen4-consolidation.md) replaced the hybrid mode
 
 ## Inkling 2 Mini
 
-The [device record](2026-12-16-inkling2-device.md) covers accuracy, seven decode changes with their expected and measured gains, and four concurrent Pi agents. The model has no server yet.
+| Question | Evidence |
+| --- | --- |
+| How did the model come to the device? | [First device version](2026-12-16-inkling2-device.md) |
+| Is the served model fast and good enough for live agents? | [Serving](2026-12-17-inkling2-serving.md) |
+| What limits decode, and why were the drafts wrong? | [Decode](2026-12-17-inkling2-decode.md) |
 
 ## Compare measurements
 
