@@ -14,13 +14,15 @@ The server exits when the device makes no progress for 30 seconds. [We saw this 
 
 The [recipe](../justfile) takes the number of concurrent requests first, up to 16. All requests share a KV cache of about 359K tokens. One request can use the model's whole context of 262,144 tokens if the others leave enough room. vLLM preempts requests when the cache fills.
 
-| Running requests | Rows per step        | Time of a step |
-| ---------------: | -------------------- | -------------: |
-|                1 | Up to 8, so 7 drafts |    22 to 33 ms |
-|             3, 4 | 4 each, so 3 drafts  |          37 ms |
-|            9, 16 | 1 each, no drafts    |          46 ms |
+| Running requests | Rows per step        | Time of a step | Per request | All together |
+| ---------------: | -------------------- | -------------: | ----------: | -----------: |
+|                1 | Up to 8, so 7 drafts |    22 to 32 ms |    92 tok/s |     90 tok/s |
+|                2 | Up to 8 each         |          49 ms |    59 tok/s |    114 tok/s |
+|             3, 4 | 4 each, so 3 drafts  |          54 ms |    43 tok/s |    162 tok/s |
+|           5 to 8 | 1 each, no drafts    |          43 ms |    23 tok/s |    180 tok/s |
+|          9 to 16 | 1 each, no drafts    |          67 ms |    15 tok/s |    234 tok/s |
 
-Two requests also get eight rows each. Five to eight requests run without drafts in a step of eight rows. The times hold at 4K tokens of context. [Longer contexts](#limits) take longer.
+The step times hold at a few hundred tokens of context, and [longer contexts](#limits) take longer. The speeds are for 1, 2, 4, 8 and 16 requests that write different programs. [Agents reach more](experiments/2026-12-17-inkling2-serving.md#live-pi-agents) with one request, because their text is easier to draft. Four suit coding agents: eight halve the speed of each and add only 11% to the total.
 
 ## Run a coding agent
 

@@ -5,8 +5,8 @@
 | Goal for one agent               | Goal             | Measured                                |
 | -------------------------------- | ---------------- | --------------------------------------- |
 | Context of a request             | 256K             | 240K with answers, 252K timed           |
-| Output over the time of requests | 100 tok/s        | 110.6 tok/s                             |
-| Decode                           | 150 tok/s        | 115 tok/s                               |
+| Output over the time of requests | 100 tok/s        | 114.0 tok/s                             |
+| Decode                           | 150 tok/s        | 117 tok/s                               |
 | Quality                          | As the reference | [No loss that we can measure](#quality) |
 
 We do not expect this design to reach the decode goal. Without any gap between programs it would reach [about 160 tok/s](#why-is-it-slower-than-gemma-4-and-qwen4), and real programs have gaps.
@@ -31,6 +31,8 @@ The length of the reasoning varies far more between runs than our speed does, so
 
 - The expression task asks for a power operator. The agent forgets that `0 ** -1` raises an error or that a root of a negative number is complex.
 - In the scheduler task the model sometimes reasons in circles. One answer reached Pi's limit of 32,768 tokens after 324 s.
+
+The goals at the top use a later run of one agent, after [the drafter's tables moved into memory](2026-12-17-inkling2-decode.md#the-drafts-that-survive): 10 of 12 tasks passed, with 114.0 tok/s over the time of requests and 117.4 tok/s in decode. The agent wrote other text than in the table, so do not read the 3% as the gain of that change.
 
 The task time includes the tools. One script of an agent looped forever, so the runner now stops a process after 60 s of CPU time.
 
@@ -82,6 +84,32 @@ The server read the 238,000 tokens in 235 s, and each of the 53 later questions 
 
 The [checks for a running server](../../tests/serve) found a bug that agents never hit. Requests with logprobs, penalties or a grammar stopped the engine, because the model returned logits for the padded vocabulary. The fix had a second part: the head's program for all logits was compiled after the traces were recorded, and a replay can overwrite such a program. [A test](../../tests/test_inkling2_engine.py) now checks that serving compiles nothing new. After that 15 of 16 checks pass: isolation among 16 requests, arrival of a long prompt, cancelling, seeds, tool choice and Pi with and without thinking. The one that fails is the prefix test above.
 
+## More requests
+
+Clients that write different programs at temperature 1, 500 tokens each, with a server for 16 requests. Both rounds agree within 2%.
+
+| Requests |     Each | All together |
+| -------: | -------: | -----------: |
+|        1 | 92 tok/s |     90 tok/s |
+|        2 | 60 tok/s |    114 tok/s |
+|        4 | 43 tok/s |    162 tok/s |
+|        8 | 23 tok/s |    180 tok/s |
+|       16 | 15 tok/s |    234 tok/s |
+
+We expected more from 16 requests, because a step of 16 rows took 40 to 46 ms in our benchmark. The server needed 69 ms per round, and a profile showed 65 ms of it on the device and 3 ms in vLLM and the sampler. The benchmark was wrong. It gave all requests the same text, so they shared experts. With a text of its own for each request, the same steps take longer:
+
+| Requests and rows of each | Same text | Own text |
+| ------------------------- | --------: | -------: |
+| 1 x 8                     |     32 ms |    32 ms |
+| 2 x 8                     |     38 ms |    49 ms |
+| 4 x 4                     |     36 ms |    54 ms |
+| 8 x 1                     |     26 ms |    43 ms |
+| 16 x 1                    |     40 ms |    67 ms |
+
+The experts take half of the step with 16 requests, 33 of 67 ms, because few rows agree on an expert.
+
+Requests beyond four run without drafts. One draft each for eight requests would give about 187 instead of 180 tok/s: a step of 8 x 2 takes 59 ms, the drafter needs two runs of 6 ms, the host about 5 ms, and the target keeps 1.8 tokens. We did not build it for 4%.
+
 ## One hang that we cannot explain
 
 The first run with four agents stopped after 92 seconds. It has not happened again:
@@ -121,4 +149,4 @@ A step of eight rows needs 21.4 ms if every program ran at the speed of its math
 - **Better drafts.** The target keeps about 80% of the drafts at every position. At 90% a round would give about 5.5 tokens.
 - **Shorter programs.** A visit runs about ten programs. Starting and ending them costs more than the reads save when two of them [overlap](2026-12-17-inkling2-decode.md#what-did-not-help).
 
-Pi sessions with one agent reach less than the recorded prompts, 115 and not 120 tok/s, because their context grows and long reasoning is harder to draft.
+Pi sessions with one agent reach less than the recorded prompts, 117 and not 120 tok/s, because their context grows and long reasoning is harder to draft.

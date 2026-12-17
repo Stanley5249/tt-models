@@ -46,7 +46,13 @@ Decode step in ms, the median of three alternating rounds without the recorder:
 
 The quick suite gives the logits and tokens of main. Qwen4 does not use this program.
 
-Inkling 2 keeps two down reads in flight, because its down projections have cores of their own. Depth 1 changes its experts from 351 to 356 us for one sequence with eight rows, and from 134 to 128 us for 16 sequences with one row. One agent matters more there.
+Inkling 2 keeps two down reads in flight, because its down projections have cores of their own. Its experts take the least time with two, in us on chip 0 and with a text of its own for each sequence:
+
+| Sequences and rows of each | Down 1 | Down 2 | Down 3 |
+| -------------------------- | -----: | -----: | -----: |
+| 1 x 8                      |  356.0 |  350.7 |  356.0 |
+| 4 x 4                      |  642.4 |  626.8 |  633.1 |
+| 16 x 1                     |  714.9 |  697.4 |  702.6 |
 
 ## Reproduce
 

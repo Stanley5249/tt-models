@@ -2,6 +2,8 @@
 
 2026-12-17, checkpoint `5703cc`, one N300d, branch `feat/inkling2-serving`. The [first device version](2026-12-16-inkling2-device.md) decoded one token per step. The served model verifies up to seven drafts per step, so this record measures steps of eight rows in one sequence at 4K tokens of context.
 
+All times with several lanes in this record come from lanes with the same text. Lanes share experts then, so [real requests take longer](2026-12-17-inkling2-serving.md#more-requests).
+
 The checkpoint has a drafter, so two things decide the speed: the time of a step and the drafts that survive it.
 
 ## The time of a step
