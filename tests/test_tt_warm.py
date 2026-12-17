@@ -3,13 +3,14 @@
 import json
 import os
 import random
+import socket
 import sys
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from tt_warm import decide, kernels
+from tt_warm import client, deadline, decide, kernels
 from tt_warm.compare import Comparison
 from tt_warm.interpreter import Interpreter
 from tt_warm.variants import EditError, Variant, grid, make
@@ -276,3 +277,35 @@ def test_a_thread_that_stays_needs_a_new_process(
     with pytest.raises(RuntimeError, match="poll"):
         interpreter.clean()
     vars(sys).pop("stop").set()
+
+
+# -- client and deadlines --------------------------------------------------------------
+
+
+def test_a_question_leaves_before_the_answers_are_read():
+    mine, worker = socket.socketpair()
+    with mine, worker:
+        answers = client.ask({"do": "status"}, mine)
+        assert json.loads(worker.recv(100)) == {"do": "status"}
+        worker.sendall(b'{"running": null}\n')
+        assert next(answers) == {"running": None}
+
+
+def test_a_deadline_waits_for_the_earliest_end(monkeypatch: pytest.MonkeyPatch):
+    armed: list[float | None] = []
+
+    def arm(left: float, **_: object) -> None:
+        armed.append(round(left))
+
+    monkeypatch.setattr(deadline, "_ends", {})
+    monkeypatch.setattr(deadline.faulthandler, "dump_traceback_later", arm)
+    monkeypatch.setattr(
+        deadline.faulthandler, "cancel_dump_traceback_later", lambda: armed.append(None)
+    )
+    clock = iter([0, 0, 5, 5, 5, 5, 5, 5])
+    monkeypatch.setattr(deadline.time, "monotonic", lambda: next(clock))
+    deadline.start("first")  # ends at 8
+    deadline.start("second")  # 5 s later it ends at 13, so the first still counts
+    deadline.cancel("first")
+    deadline.cancel("second")
+    assert armed == [8, 3, 8, None]

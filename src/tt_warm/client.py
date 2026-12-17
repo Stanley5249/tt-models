@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import select
 import signal
 import socket
 import struct
@@ -35,7 +36,8 @@ PREFIXES = (
     "HOME",
     "XDG_",
 )
-SILENT = 60  # seconds without an answer, after which a worker counts as hung
+# Seconds without an answer, after which a worker counts as hung. A TTNN call may keep Python's lock while it works.
+SILENT = 300
 PER_RUN = ("TT_SCOPE_", "TT_WARM_")
 
 
@@ -80,10 +82,14 @@ def connect() -> socket.socket | None:
 def ask(
     message: dict[str, Any], client: socket.socket, files: tuple[int, ...] = ()
 ) -> Iterator[Any]:
-    """Send one message and return the answers. They stop early when the worker ends."""
+    """Send one message now and return the answers. They stop early when the worker ends."""
     data = json.dumps(message).encode() + b"\n"
     sent = socket.send_fds(client, [data], files) if files else 0
     client.sendall(data[sent:])
+    return _answers(client)
+
+
+def _answers(client: socket.socket) -> Iterator[Any]:
     answer = b""
     while True:
         while b"\n" not in answer:
@@ -114,7 +120,14 @@ def users() -> dict[int, str]:
 def kill(client: socket.socket) -> None:
     """End the worker of a connection at once. A worker in a hung TTNN call cannot end itself."""
     peer = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-    os.kill(struct.unpack("3i", peer)[0], signal.SIGKILL)
+    pid = struct.unpack("3i", peer)[0]
+    # The worker may have ended and its number gone to another program.
+    try:
+        command = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return
+    if pid > 0 and b"tt_warm.worker" in command:
+        os.kill(pid, signal.SIGKILL)
 
 
 def check() -> None:
@@ -163,6 +176,7 @@ def reset() -> None:
 
 def status() -> Any:
     """What the worker runs, or None without a worker."""
+    check()
     client = connect()
     return next(ask({"do": "status"}, client), None) if client else None
 
@@ -222,6 +236,8 @@ def run(
         client = worker()
         answers = ask(message, client, files)
         # The first answer comes when it is our turn. Until then, a worker that dies is not our fault.
+        while not select.select([client], [], [], SILENT)[0]:
+            check()  # the command before ours may hang
         answer = next(answers, {})
         if "again" in answer:
             say(f"{answer['again']} changed, so a new worker starts")

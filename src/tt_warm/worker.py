@@ -82,7 +82,7 @@ class Worker:
         job.gone.set()
         with self.lock:
             if self.current is job:
-                deadline.start()
+                deadline.start("interrupt")
                 signal.pthread_kill(threading.main_thread().ident or 0, signal.SIGINT)
 
     # -- commands, in the main thread ------------------------------------------------
@@ -107,7 +107,7 @@ class Worker:
                 break
         # New clients must start a new worker from here on.
         self.address.unlink(missing_ok=True)
-        with deadline.deadline():
+        with deadline.deadline("shut"):
             resident.shut()
 
     def _next(self, others: set[int]) -> Job | None:
@@ -143,7 +143,9 @@ class Worker:
             finally:
                 with self.lock:
                     self.current = None
-            deadline.start()  # also in the place of the one for an interrupted command
+            # The command has ended, so its cleanup gets its own time.
+            deadline.cancel("interrupt")
+            deadline.start("cleanup")
             ran = time.perf_counter()
             problem = ""
             try:
@@ -153,7 +155,7 @@ class Worker:
                 problem, code = str(error), 70
             except Exception as error:  # noqa: BLE001, any of them makes this process useless
                 problem = str(error).splitlines()[0]
-            deadline.cancel()
+            deadline.cancel("cleanup")
         if problem:
             problem += ", so the next command gets a new process"
         stats = resident.stats

@@ -82,16 +82,18 @@ class Comparison:
             began = time.monotonic()
             self._measure(self.base)
             self.limit = self.fixed or SPARE + FACTOR * (time.monotonic() - began)
-        if self.base.error:
-            return
         for number in range(rounds):
+            # A failed base run leaves the variants nothing to compare with, so stop.
             waiting = [t for t in self.tried if not number or self.unclear(t)]
-            if not waiting:
+            if self._failed() or not waiting:
                 break
             # The other way round each time, so that a slow drift cannot favor a place in the line.
             for tried in waiting[:: -1 if number % 2 else 1]:
                 self._measure(tried)
             self._measure(self.base)
+
+    def _failed(self) -> bool:
+        return bool(self.base.error)
 
     def _measure(self, tried: Tried) -> None:
         """Run one version and say at once what came out."""
@@ -104,7 +106,7 @@ class Comparison:
             times += ", OUTPUT DIFFERS"
         seconds = time.monotonic() - self.started
         print(
-            f"{seconds:4.0f} s  {tried.name}: {tried.error or times}",
+            f"{seconds:4.0f} s  {tried.name}: {'; '.join(filter(None, [times, tried.error]))}",
             file=sys.stderr,
             flush=True,
         )
@@ -122,7 +124,11 @@ class Comparison:
         elif code or not report.exists():
             tried.error = f"exit code {code}: {_reason(log)}"
         text = report.read_text() if report.exists() else ""
-        lines = [json.loads(line) for line in text.splitlines()]
+        try:
+            lines = [json.loads(line) for line in text.splitlines()]
+        except json.JSONDecodeError:  # the run ended while it wrote
+            tried.error = tried.error or "the report has a broken line"
+            return
         steps = {found.get("name", ""): len(found["ms"]) for found in lines}
         wanted = {name: len(case.ms[0]) for name, case in self.base.cases.items()}
         if tried.error:  # the cases before the failure still count

@@ -141,7 +141,7 @@ class Resident:
     def _close(self, mesh: Any) -> None:
         if mesh is self.mesh:
             # A script that failed between two programs can leave one that waits for the other for ever.
-            with deadline():
+            with deadline("close"):
                 self._tidy()
                 if self._intact():  # else `end` reports it
                     self.taken.clear()
