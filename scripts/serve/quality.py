@@ -84,6 +84,9 @@ class Model:
         dict[str, object], dict[str, object]
     ]  # template arguments, off and on
     sampling: dict[str, float]
+    answer: int = (
+        24  # tokens for a number. Some models think before it even with thinking off.
+    )
 
 
 MODELS = {
@@ -100,6 +103,7 @@ MODELS = {
         "tokenizer.json",
         ({"reasoning_effort": "none"}, {"reasoning_effort": "medium"}),
         {"temperature": 1.0},
+        answer=2048,
     ),
 }
 name = "qwen4"  # the served model, set by `main`
@@ -435,7 +439,7 @@ async def retrieval(
     prompt_tokens = 0
     for i, (q, want, depth) in enumerate(questions):
         messages.append({"role": "user", "content": (head if i == 0 else "") + q})
-        msg, usage, dt = await chat(client, messages, 24)
+        msg, usage, dt = await chat(client, messages, MODELS[name].answer)
         reply = (msg.content or "").strip()
         messages.append({"role": "assistant", "content": reply})
         times.append(round(dt, 2))
