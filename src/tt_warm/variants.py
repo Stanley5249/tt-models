@@ -47,9 +47,13 @@ def make(variant: Variant, root: Path, target: Path) -> str:
     return "".join(x for x in found.splitlines(keepends=True) if "__pycache__" not in x)
 
 
+# The tools come from the base. A variant that held its own copy would run that old copy, which may lack options.
+TOOLS = ("tt_tape", "tt_warm")
+
+
 def _copy(root: Path, target: Path) -> None:
     # Old bytecode could win against a source that changed within the same second.
-    old = shutil.ignore_patterns("__pycache__")
+    old = shutil.ignore_patterns("__pycache__", *TOOLS)
     shutil.copytree(root / "src", target / "src", ignore=old)
 
 
