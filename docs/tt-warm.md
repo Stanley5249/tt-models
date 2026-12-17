@@ -8,7 +8,7 @@ pixi run tt-warm run -m pytest -q -m device
 pixi run tt-warm serve Qwen/Qwen4-35B-A3B --port 8000
 ```
 
-Scripts need no changes. Each one starts with its own arguments, environment, folder and freshly imported sources, so edits of Python files and kernels always count. The first command starts the process. It ends after 15 minutes without work, or 2 s after another program asks for the card. `tt-warm stop` ends it at once.
+`--tree model/try1` runs the sources of another checkout. Scripts need no changes. Each one starts with its own arguments, environment, folder and freshly imported sources, so edits of Python files and kernels always count. The first command starts the process. It ends after 15 minutes without work, or 2 s after another program asks for the card. `tt-warm stop` ends it at once.
 
 ## Compare many ideas with one command
 

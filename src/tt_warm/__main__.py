@@ -140,6 +140,9 @@ def main() -> int:
         "--fresh", action="store_true", help="use a new process, as plain python does"
     )
     sub.add_argument(
+        "--tree", type=Path, help="a checkout whose src comes first on the path"
+    )
+    sub.add_argument(
         "-m", nargs=argparse.REMAINDER, metavar="MODULE", help="run a module"
     )
     sub.add_argument("-c", nargs=argparse.REMAINDER, metavar="CODE", help="run code")
@@ -218,6 +221,9 @@ def main() -> int:
         argv = ["-m", *args.m] if args.m else ["-c", *args.c]
     if not argv:
         parser.error("nothing to run")
+    if args.tree:  # as compare does for each variant
+        path = [str(args.tree.resolve() / "src"), os.environ.get("PYTHONPATH", "")]
+        os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, path))
     if args.fresh:
         client.stop()
         os.execv(sys.executable, [sys.executable, *argv])  # noqa: S606
