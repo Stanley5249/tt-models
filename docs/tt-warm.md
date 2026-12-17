@@ -1,6 +1,6 @@
 # tt-warm
 
-`tt-warm` keeps one Python process alive that holds the card. Scripts run in it one after another, and the mesh and the weights stay on the device between them. A benchmark that needs 23 s in a new process takes 4 to 8 s.
+`tt-warm` keeps one Python process alive that holds the card. Scripts run in it one after another, and the mesh and the weights stay on the device between them. A benchmark that needs 23 s in a new process takes 4 to 8 s. The [agent loop record](experiments/2026-12-18-agent-loop.md) has the measurements.
 
 ```sh
 pixi run tt-warm run scripts/bench/steps.py inkling2 --rows 8
