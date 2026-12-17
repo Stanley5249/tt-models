@@ -233,7 +233,7 @@ class Inkling2Served:
     def execute(self, batch: Batch) -> StepOutput:
         """Run a step without drafts."""
         results = self._run(batch, [[] for _ in range(batch.num_rows)])
-        logits = [self._pad(results[i].logits)[-1] for i in self.held]
+        logits = [x[-1] for x in self._logits(results)]
         values = torch.full((batch.num_rows,), -1, dtype=torch.int32)
         for i, result in results.items():
             if result.tokens:
@@ -247,11 +247,10 @@ class Inkling2Served:
             (lambda: values) if sampled else None,
         )
 
-    def _pad(self, logits: torch.Tensor | None) -> torch.Tensor:
-        """Logits of vLLM's vocabulary, which includes the padding."""
-        assert logits is not None
-        more = self.model.cfg.vocab_size - logits.shape[1]
-        return torch.nn.functional.pad(logits, (0, more), value=-torch.inf)
+    def _logits(self, results: dict[int, Result]) -> list[torch.Tensor]:
+        """What the rows return whose tokens the caller samples."""
+        every = [results[i].logits for i in self.held]
+        return [logits for logits in every if logits is not None]
 
     def execute_speculative(
         self, batch: Batch, drafts: list[list[int]]
@@ -273,7 +272,7 @@ class Inkling2Served:
             tokens,
             [new.get(lane, []) for lane in lanes],
             list(self.held),
-            [self._pad(results[i].logits) for i in self.held],
+            self._logits(results),
         )
 
     def finish_speculative(
