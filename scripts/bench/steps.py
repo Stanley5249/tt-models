@@ -60,7 +60,8 @@ def inkling2(mesh: Any, args: argparse.Namespace, length: int) -> Step:
         for at in range(0, args.start, PASS_ROWS):
             model.prefill(lane, text[at : min(at + PASS_ROWS, args.start)], at)
     decoder = Decoder(model, args.lanes, args.rows)
-    capture([decoder])
+    if not args.eager:
+        capture([decoder])
     position = args.start
 
     def step() -> list[list[int]]:
@@ -115,6 +116,11 @@ def main() -> None:
         "--start", type=int, default=512, help="tokens before the steps"
     )
     parser.add_argument("--steps", type=int, default=60)
+    parser.add_argument(
+        "--eager",
+        action="store_true",
+        help="enqueue every op in every step instead of replaying a trace, for tt-tape",
+    )
     args = parser.parse_args()
     length = args.start + (args.steps + WARMUP + 1) * args.rows
     with open_n300(trace_region_size=400 << 20) as mesh:

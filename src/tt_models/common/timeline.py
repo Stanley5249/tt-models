@@ -2,12 +2,15 @@
 
 tt-metal's flight recorder stores every op with its time. A scope around the code that enqueues
 the ops, or that captures them in a trace, tells which layer they belong to, for every later
-replay of that trace. Without a recorder a scope does nothing.
+replay of that trace. Without a recorder a scope only keeps its name in `names`, for tools
+such as tt-tape that watch ops as they are enqueued.
 """
 
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
+
+names: list[str] = []  # the scopes that are open now, outermost first
 
 
 def _find() -> Any:
@@ -20,8 +23,12 @@ def _find() -> Any:
 @contextmanager
 def scope(name: str) -> Generator[None]:
     """Name the ops of the block. Nested scopes form a path."""
-    with span("scope", text=name):
-        yield
+    names.append(name)
+    try:
+        with span("scope", text=name):
+            yield
+    finally:
+        names.pop()
 
 
 @contextmanager
