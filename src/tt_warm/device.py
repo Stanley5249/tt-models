@@ -18,6 +18,7 @@ import ttnn
 
 from tt_warm import CorruptError, kernels
 from tt_warm.checksum import Range, checksum
+from tt_warm.deadline import deadline
 
 type FileKey = tuple[str, int, int, int]
 
@@ -136,9 +137,11 @@ class Resident:
 
     def _close(self, mesh: Any) -> None:
         if mesh is self.mesh:
-            self._tidy()
-            if self._intact():  # else `end` reports it
-                self.taken.clear()
+            # A script that failed between two programs can leave one that waits for the other for ever.
+            with deadline():
+                self._tidy()
+                if self._intact():  # else `end` reports it
+                    self.taken.clear()
         else:
             self._real["close_mesh_device"](mesh)
 

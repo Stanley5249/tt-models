@@ -199,7 +199,11 @@ def _reason(log: Path) -> str:
     for i, line in enumerate(lines):
         if "error:" in line:  # of the compiler
             return line[:300]
+        if "| critical |" in line:  # of TTNN, before a hang can hide the exception
+            return line.split("|")[-1].strip()[:300]
         if line == "info:" and lines[i + 1 :]:  # of TT_FATAL
             return lines[i + 1][:300]
-    found = [x for x in lines if "Error" in x or x.startswith("tt-warm:")]
+    found = [
+        x for x in lines if "Error" in x or x.startswith(("tt-warm:", "Timeout ("))
+    ]
     return (found or lines or ["no output"])[-1][:300]

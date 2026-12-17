@@ -3,7 +3,9 @@
 import fcntl
 import json
 import os
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -11,6 +13,8 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+from tt_warm.deadline import GRACE
 
 # Installed packages read these when they are imported, and they stay imported.
 PREFIXES = (
@@ -31,6 +35,7 @@ PREFIXES = (
     "HOME",
     "XDG_",
 )
+SILENT = 60  # seconds without an answer, after which a worker counts as hung
 PER_RUN = ("TT_SCOPE_", "TT_WARM_")
 
 
@@ -106,8 +111,26 @@ def users() -> dict[int, str]:
     return found
 
 
+def kill(client: socket.socket) -> None:
+    """End the worker of a connection at once. A worker in a hung TTNN call cannot end itself."""
+    peer = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    os.kill(struct.unpack("3i", peer)[0], signal.SIGKILL)
+
+
+def check() -> None:
+    """Kill a worker that does not answer. A busy one still does."""
+    if client := connect():
+        client.settimeout(SILENT)
+        try:
+            next(ask({"do": "status"}, client), None)
+        except TimeoutError:
+            say(f"the worker did not answer for {SILENT} s, so end it")
+            kill(client)
+
+
 def stop() -> None:
     """End the worker after the commands that wait for it."""
+    check()
     pid = home() / "pid"
     if client := connect():
         next(ask({"do": "stop"}, client), None)
@@ -149,6 +172,7 @@ def worker() -> socket.socket:
     with (home() / "lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         wanted = home() / "identity"
+        check()
         client = connect()
         if client and wanted.read_text() == identity():
             return client
@@ -204,17 +228,29 @@ def run(
         if "begin" not in answer:
             client.close()
             continue
+        # Closing our side interrupts the command.
         late = threading.Timer(timeout or 0, client.shutdown, [socket.SHUT_WR])
+        dead = threading.Timer((timeout or 0) + GRACE + 2, kill, [client])
         if timeout:
             late.start()
+            dead.start()
         try:
             died = {"code": 70, "problem": f"the worker died, see {home() / 'log'}"}
             answer = next(answers, died)
             if timeout and late.finished.is_set():
-                late_note = f"no end after {timeout} s"
-                answer |= {"code": LATE, "problem": answer["problem"] or late_note}
-        finally:  # also after Ctrl-C, when closing tells the worker to stop
+                answer |= {"code": LATE, "problem": f"no end after {timeout:g} s"}
+        except KeyboardInterrupt:
+            client.shutdown(socket.SHUT_WR)
+            client.settimeout(GRACE + 2)
+            try:
+                while client.recv(1 << 16):
+                    pass
+            except TimeoutError:
+                kill(client)
+            raise
+        finally:
             late.cancel()
+            dead.cancel()
             client.close()
         break
     else:

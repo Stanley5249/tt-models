@@ -62,7 +62,7 @@ All variants must take the same steps on the same inputs. Feed the model fixed t
 
 - **Timing.** `tt-warm` puts the host thread and TTNN's reader on one fast core. Runs of the same code then differ by about 0.001 ms on Gemma 4 and 0.02 ms on Inkling 2, against 0.1 ms or more in plain processes. Absolute times therefore differ a little from those of a plain process or a server. Compare only times from `tt-warm`.
 - **Isolation.** After each command, traces, sub-devices and programs are removed. If device memory is still in use, the next command gets a new process. A checksum over all weights detects a command that wrote to them. That command fails with exit code 70.
-- **Failures.** After a crash or a hang, the next command resets the card and starts a new process. Give commands that may hang a `--timeout`.
+- **Failures.** After a crash or a hang, the next command resets the card and starts a new process, which takes about 25 s. Give commands that may hang a `--timeout`.
 
 Use a new process (`tt-warm run --fresh`) for the final numbers of a record and for start-up time. A profiler must set up the device itself, so it needs `tt-warm stop` first. Profile only the variant that you want to understand.
 

@@ -17,9 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tt_warm import CorruptError
+from tt_warm import CorruptError, deadline
 
-GRACE = 8  # seconds that an interrupted command, or the cleanup after one, may take
 IDLE = float(os.environ.get("TT_WARM_IDLE_SECONDS", "900"))
 
 
@@ -31,7 +30,6 @@ class Job:
     files: list[int]
     client: socket.socket
     gone: threading.Event = field(default_factory=threading.Event)
-    ended: threading.Event = field(default_factory=threading.Event)
 
 
 class Worker:
@@ -83,7 +81,7 @@ class Worker:
         job.gone.set()
         with self.lock:
             if self.current is job:
-                _watch(job.ended, "the command did not stop")
+                deadline.start()
                 signal.pthread_kill(threading.main_thread().ident or 0, signal.SIGINT)
 
     # -- commands, in the main thread ------------------------------------------------
@@ -112,8 +110,8 @@ class Worker:
                 break
         # New clients must start a new worker from here on.
         self.address.unlink(missing_ok=True)
-        _watch(threading.Event(), "the mesh did not close")
-        resident.shut()
+        with deadline.deadline():
+            resident.shut()
 
     def _run(self, job: Job, resident: Any, interpreter: Any) -> bool:
         """Run a command. Returns whether this process can run another one."""
@@ -131,10 +129,8 @@ class Worker:
             finally:
                 with self.lock:
                     self.current = None
-            job.ended.set()
+            deadline.start()  # also in the place of the one for an interrupted command
             ran = time.perf_counter()
-            done = threading.Event()
-            _watch(done, "the device did not finish")
             problem = ""
             try:
                 interpreter.clean()
@@ -143,7 +139,7 @@ class Worker:
                 problem, code = str(error), 70
             except Exception as error:  # noqa: BLE001, any of them makes this process useless
                 problem = str(error).splitlines()[0]
-            done.set()
+            deadline.cancel()
         if problem:
             problem += ", so the next command gets a new process"
         stats = resident.stats
@@ -168,19 +164,6 @@ class Worker:
 
 def _send(client: socket.socket, message: dict[str, Any]) -> None:
     client.sendall(json.dumps(message).encode() + b"\n")
-
-
-def _watch(done: threading.Event, reason: str) -> None:
-    """End the process unless `done` is set in time. A call into a hung device never returns."""
-
-    def wait() -> None:
-        if not done.wait(GRACE):
-            os.write(
-                2, f"tt-warm: {reason} in {GRACE} s, so its process ends\n".encode()
-            )
-            os._exit(70)
-
-    threading.Thread(target=wait, name="tt-warm", daemon=True).start()
 
 
 @contextlib.contextmanager
