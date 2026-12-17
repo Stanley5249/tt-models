@@ -5,6 +5,9 @@ host := env("HOST", "127.0.0.1")
 port := env("PORT", "8000")
 # Optional command to run before vllm serve in the Pixi environment.
 launcher := env("LAUNCHER", "")
+# Seconds without progress on the device after which the Inkling 2 server stops.
+timeout := env("DEVICE_TIMEOUT", "30")
+
 # Serve Gemma 4 26B-A4B as model "gemma4"; extra vllm serve flags pass through.
 serve-gemma4 checkpoint="google/gemma-4-26B-A4B-it" *args:
     pixi run {{ launcher }} vllm serve "{{ checkpoint }}" \
@@ -51,7 +54,8 @@ serve-qwen4 drafts="3" seqs="4" checkpoint="Qwen/Qwen4-35B-A3B" revision="e45bb9
 # Serve Inkling 2 Mini as model "inkling2" with its own block drafter. The model samples from the 64 most likely
 # tokens, and requests for more get slower steps. `seqs` requests share the KV cache; extra vllm serve flags pass through.
 serve-inkling2 seqs="4" checkpoint="thinkingmachines/Inkling-2-Mini" *args:
-    OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 pixi run {{ launcher }} vllm serve "{{ checkpoint }}" \
+    OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 TT_METAL_OPERATION_TIMEOUT_SECONDS={{ timeout }} \
+        pixi run {{ launcher }} vllm serve "{{ checkpoint }}" \
         --host "{{ host }}" \
         --port "{{ port }}" \
         --served-model-name inkling2 \
