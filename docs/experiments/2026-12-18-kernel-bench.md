@@ -2,7 +2,7 @@
 
 2026-12-18, one N300d, branch `feat/kernel-bench`. The [kernel lab record](2026-12-18-kernel-lab.md) ended with tasks that every agent passed at the first run, so they measured nothing about tools. We built a [benchmark](../kernel-bench.md) of eight tasks with hidden graders and performance contracts, calibrated it with blinded agents, and compared agents with and without `tt-warm` and `tt-tape`.
 
-RESULTS_SUMMARY
+The graders work: every reference passed, every planted fault failed and repeated timings stayed within about 1%. The tasks do not yet separate tool sets. A blinded GPT 6.3 Astra agent at medium effort solved all seven calibration tasks without `tt-warm` or `tt-tape`. Each reached the contract in 1.5 to 6 minutes, and three of the four calibrated tasks with a reference beat that reference. The tool comparison stopped after one pair because the agent provider ran out of credits. In that pair the base arm reached 11.6 us and the tools arm 13.9 us. Its tools run lost its last 6 minutes, so this pair says nothing about tools.
 
 ## Where the tasks come from
 
@@ -41,12 +41,14 @@ For every task with a reference, `kbench check` graded the starter and the refer
 | `convolve_prefill`, us per 512-row pass | 1386 | 110 | 0.2%, 0.9% | ignores the per-head change: rejected | 430 |
 | `exchange_stream`, us at 8 rows | 89.5 | 77.9 | 0.7%, 0.6% | wrong peer: rejected | 81 |
 | `pair_reduce_bfp8`, us for BFP8 1024 x 2048 | fails, BF16 831 | 423 | 0.4% | BF16 tile size: rejected | 525 |
-| `gemma_decode`, ms per step at batch 8 | 19.50 | 18.79 | 1.1%, 0.0% | LoFi linears: tokens differ, rejected | 19.0 |
+| `gemma_decode`, ms per step at batch 8 | 19.55 | 18.95 | 1.2%, 0.8% | LoFi linears: tokens differ, rejected | 19.1 |
 | `chip_sum_fix`, us for 1024 x 2048 | hangs | 830 | 0.1% | offsets still rotated: rejected | correct, at most 856 |
 
 Each contract closes three quarters of the gap between starter and reference, so a developer must find most of the known gain. `row_softmax`, `add_norm` and `wide_softmax` have no reference. Their contracts come from the library: `ttnn.add` and `rms_norm` take 37.5 us at width 2880, and `ttnn.multiply` and `ttnn.softmax` take 1830 us at width 65536. We set 30 us and 600 us before any agent ran.
 
 The convolution checks also found a bug in our first grader: it placed a pass at a row its prefill parts did not allow. The exchange grader first packed rows of short tiles in the wrong face order. Both were grader faults that `check` exposed because the reference failed.
+
+The first `gemma_decode` grader used the prompt seed that the public script also uses. Calibration run c05 tuned on that seed, so we moved the grader to seeds 7 and 11, regraded c05 and raised the contract from 19.0 to 19.1 ms to match the reference on the new seeds. The table shows the hidden seeds.
 
 ## Protocol
 
@@ -60,7 +62,49 @@ Each task gets one base run and one tools run under the deadline protocol. The a
 
 One pair per task cannot separate a tool effect from run-to-run variation. We report these runs as descriptive evidence, not as a test.
 
-CALIBRATION_AND_COMPARISON
+## Calibration
+
+Each run gave a fresh GPT 6.3 Astra agent, at medium effort and priority tier, the base arm and the one-paragraph prompt from the [guide](../kernel-bench.md#run-an-attempt). We checked the executed model and options of every run in T3 and audited each transcript for reads outside the workspace. The first five runs used the contract protocol, which stops at the contract. We then switched to the deadline protocol because stopping early hides any effect a tool could have on later iterations.
+
+| Run | Task | Protocol | First correct | Best | Contract | Commits | Commands, failed |
+| --- | --- | --- | --: | --: | --: | --: | --: |
+| c01 | `row_softmax` | contract | 92 s | 304 us at 4096 | correct | 1 | 12, 3 |
+| c02 | `pair_reduce_bfp8` | contract | 152 s | 449 us | 525 | 1 | 21, 3 |
+| c03 | `convolve_prefill` | contract | 103 s | 89 us | 430 | 1 | 10, 2 |
+| c04 | `exchange_stream` | contract | 167 s | 73.9 us | 81 | 1 | 23, 4 |
+| c05 | `gemma_decode` | contract | 364 s | 17.9 ms | 19.1 | 1 | 32, 2 |
+| c06 | `add_norm` | deadline | 81 s | 12.9 us | 30 | 15 | 162, 7 |
+| c07 | `wide_softmax` | deadline | 126 s | 92.7 us | 600 | 13 | 86, 6 |
+
+Every commit graded correct. Agents beat the historical reference on `convolve_prefill` and `exchange_stream`, and `gemma_decode` found a different fix: separate down-projection workers at batch 8 instead of fewer reads in flight. Under the deadline protocol, `add_norm` went from 28.7 us to 12.9 us in 15 commits, and `wide_softmax` from 140 us to 92.7 us. These curves give a tool room to change the outcome. A met contract does not.
+
+During c05 we deleted the shared runtime environment by mistake and rebuilt it within about a minute. One of the agent's commands failed in that window. Its run record notes the incident.
+
+## Comparison
+
+| Run | Arm | First correct | Best | Final | Commits | Commands, failed | Device test median |
+| --- | --- | --: | --: | --: | --: | --: | --: |
+| p01 | base | 90 s | 11.65 us | 12.03 us | 13 | 107, 1 | 4.1 s, 17 runs |
+| p02 | tools | 68 s | 13.95 us | 14.80 us | 7 | 67, 6 | 1.4 s warm, 6 runs |
+
+p02 stopped at 9.6 minutes of 15 because the provider workspace ran out of credits. Its uncommitted edits are kept in the run record and were not graded. The tools agent used `tt-warm` in 36 of 67 commands, including `tt-warm compare` for a parameter sweep. With one truncated pair we cannot tell a tool effect from the spread between agents: two base runs on the same task, c06 and p01, ended at 12.9 and 11.6 us. The `exchange_stream` and `gemma_decode` pairs did not run.
+
+## Direct tool measurements
+
+These do not depend on an agent. In a tools workspace, `tt-warm run` of a device test took 8.5 s on a cold worker and 0.6 s warm. In p02 the median warm device test took 1.4 s against 4.1 s cold in p01. A 15-minute run holds about 100 device commands, so the saving is a few minutes of waiting at most, less than the agents' thinking time. The [kernel lab record](2026-12-18-kernel-lab.md) has the hang-report measurements of `tt-tape`.
+
+## What we did not measure
+
+- **`tt-scope`**: the profiler is not part of this project's environment, so no arm includes it.
+- **Engineering cost**: the host did not report tokens. We counted transcript items instead, which are not comparable across agents.
+- **Variation**: one agent model, one effort level and one card. Each task ran once per arm at most. A claim about tools needs at least five pairs per task.
+- **Op time against model time**: six contracts time one op in a trace. Only `gemma_decode` checks that a gain reaches the model.
+- **Blinding**: the agent could read outside its workspace. The prompt forbids it and our audits found no case, but the file system does not enforce it. Some base-arm docstrings in `scripts/bench` still name `tt-warm`.
+- **Coverage**: speculative rollback, sparse selection in long prefill, host gaps and observer effects have no task.
+
+## Next steps
+
+Run the frozen comparison again when the agent provider has credits, five pairs per task in alternating order. If the agents keep matching the references, add tasks without a known answer, such as the coverage gaps above, before adding more pairs.
 
 [exchange]: https://github.com/Stanley5249/tt-models/commit/9f52319b0d7b6c8adb784a1037e9fdb5925ccf25
 [bfp8]: https://github.com/Stanley5249/tt-models/commit/1e4d3448d707eb0fc0e1d95f7c8eace875291c59
