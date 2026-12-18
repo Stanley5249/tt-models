@@ -1,6 +1,6 @@
 # Experiments
 
-Use the guides for current [Gemma 4](../serving.md) and [Qwen4](../qwen4.md) settings. Each record describes the build it tested. For a regression, start with the [validation suite](2026-12-13-validation-suite.md) and [request isolation investigation](2026-12-12-shared-serving.md). The [development loop](2026-12-14-dev-loop.md) shows where the suite spent its time and which changes helped. The [agent loop](2026-12-18-agent-loop.md) measures how fast agents test ideas with and without a process that keeps the card open.
+Use the guides for current [Gemma 4](../serving.md) and [Qwen4](../qwen4.md) settings. Each record describes the build it tested. For a regression, start with the [validation suite](2026-12-13-validation-suite.md) and [request isolation investigation](2026-12-12-shared-serving.md). The [development loop](2026-12-14-dev-loop.md) shows where the suite spent its time and which changes helped. The [agent loop](2026-12-18-agent-loop.md) measures how fast agents test ideas with and without a process that keeps the card open. The [kernel tape](2026-12-18-kernel-tape.md) record tests finding a wrong op in lockstep and replaying one function, and where both mislead.
 
 ## Gemma 4
 

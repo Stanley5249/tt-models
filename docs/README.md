@@ -9,7 +9,7 @@ To run a model on the N300d, start with [Serving Gemma 4](serving.md), [Serving 
 
 ## Development
 
-To time a change or compare several ideas, use [tt-warm](tt-warm.md), which keeps the model on the card between runs.
+To time a change or compare several ideas, use [tt-warm](tt-warm.md), which keeps the model on the card between runs. To find the op that computes something different, or to time one function on its real inputs, use [tt-tape](tt-tape.md).
 
 Use the [validation suite](experiments/2026-12-13-validation-suite.md) to choose checks for a change. Reserve the N300 before running device checks. Follow the [Gemma 4 checks](serving.md#checking-a-change) or the [Qwen4 baseline comparison](qwen4.md#checking-a-change). Keep raw runs in `artifacts/` and link to experiment records from the model guides.
 
