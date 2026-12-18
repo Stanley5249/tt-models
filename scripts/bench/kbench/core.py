@@ -274,6 +274,9 @@ def _wrapper(ws: Path, arm: str, commit: str) -> None:
         'mkdir -p "$WS/.kbench"\n'
         'mkdir -p -m 700 "$WS/.cache/run"\n'
         f'export HF_HOME="{HF_HOME}" XDG_CACHE_HOME="$WS/.cache" XDG_RUNTIME_DIR="$WS/.cache/run" '
+        # Tool state such as tt-warm's history must not carry over between runs.
+        'XDG_STATE_HOME="$WS/.cache/state" XDG_DATA_HOME="$WS/.cache/share" '
+        'XDG_CONFIG_HOME="$WS/.cache/config" '
         'TT_METAL_CACHE="$WS/.cache/tt-metal" '
         f'PYTHONPATH="$WS/src{block}"\n'
         "start=$(date +%s.%N)\n"
