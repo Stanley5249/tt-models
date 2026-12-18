@@ -2,7 +2,7 @@
 
 2026-12-18, one N300d, branch `feat/kernel-bench`. The [kernel lab record](2026-12-18-kernel-lab.md) ended with tasks that every agent passed at the first run, so they measured nothing about tools. We built a [benchmark](../kernel-bench.md) of eight tasks with hidden graders and performance contracts, calibrated it with blinded agents, and compared agents with and without `tt-warm` and `tt-tape`.
 
-The graders work: every reference passed, every planted fault failed and repeated timings stayed within 1.5%. The tasks do not yet separate tool sets. A blinded GPT 6.3 Astra agent at medium effort solved all seven calibration tasks without `tt-warm` or `tt-tape`. Each reached the contract in 1.5 to 6 minutes, and three of the four calibrated tasks with a reference beat that reference. One valid pair exists: on `add_norm` the tools arm ended at 8.6 us and the base arm at 11.6 us, 26% apart, while two base runs of the same task ended 10% apart, so one pair cannot settle it. The other pairs did not run because the agent provider ran out of credits twice. A shared `tt-warm` history also leaked one run's notes into the next, which invalidated that run and is now fixed.
+The graders work: every reference passed, every planted fault failed and repeated timings stayed within 1.5%. The tasks do not yet separate tool sets. A blinded GPT 6.3 Astra agent at medium effort solved all seven calibration tasks without `tt-warm` or `tt-tape`. Each reached the contract in 1.5 to 6 minutes, and three of the four calibrated tasks with a reference beat that reference. One pair per task has run. The tools arm ended faster in all three: 26% on `add_norm`, and about 2% on `exchange_stream` and `gemma_decode`, which is within the noise of the first and just beyond that of the second. Two base runs of `add_norm` differ by 10%, so one pair cannot settle these. The five-pair extension stopped at its first run because the agent provider ran out of credits a third time. A shared `tt-warm` history also leaked one run's notes into the next, which invalidated that run and is now fixed.
 
 ## Where the tasks come from
 
@@ -86,24 +86,45 @@ During c05 we deleted the shared runtime environment by mistake and rebuilt it w
 
 Runs are named in the order they started. Each row is one fresh agent with a 15-minute deadline.
 
-| Run | Task | Arm | Status | First correct | First gain | Best | Final | Commits | Commands, failed | Tool commands |
-| --- | --- | --- | --- | --: | --: | --: | --: | --: | --: | --: |
-| p01 | `add_norm` | base | valid | 90 s | 90 s | 11.65 us | 12.03 us | 13 | 107, 1 | 0 |
-| p02 | `add_norm` | tools | stopped at 9.6 min: credits | 68 s | 68 s | 13.95 us | 14.80 us | 7 | 67, 6 | 36 |
-| p03 | `add_norm` | tools | invalid: saw p02's notes | 77 s | 77 s | 9.38 us | 9.38 us | 13 | 175, 4 | 65 |
-| p04 | `add_norm` | tools | valid, reruns p02 | 111 s | 111 s | 8.57 us | 8.57 us | 15 | 120, 3 | 73 |
-| p05 | `exchange_stream` | tools | valid | 52 s | 52 s | 68.2 us | 68.4 us | 14 | 117, 3 | 0 |
-| p06 | `exchange_stream` | base | no work: credits |  |  |  |  | 0 | 0 |  |
+| Run | Task | Arm | Status | First correct | Best | Final | Commits | Commands, failed | Tool commands |
+| --- | --- | --- | --- | --: | --: | --: | --: | --: | --: |
+| p01 | `add_norm` | base | valid | 90 s | 11.65 us | 12.03 us | 13 | 107, 1 | 0 |
+| p02 | `add_norm` | tools | stopped at 9.6 min: credits | 68 s | 13.95 us | 14.80 us | 7 | 67, 6 | 36 |
+| p03 | `add_norm` | tools | invalid: saw p02's notes | 77 s | 9.38 us | 9.38 us | 13 | 175, 4 | 65 |
+| p04 | `add_norm` | tools | valid, reruns p02 | 111 s | 8.57 us | 8.57 us | 15 | 120, 3 | 70 |
+| p05 | `exchange_stream` | tools | valid | 52 s | 68.2 us | 68.4 us | 14 | 117, 3 | 0 |
+| p06 | `exchange_stream` | base | no work: credits |  |  |  | 0 | 0 |  |
+| p07 | `exchange_stream` | base | valid, reruns p06 | 70 s | 69.3 us | 70.0 us | 11 | 102, 7 | 0 |
+| p08 | `gemma_decode` | base | valid | 255 s | 17.11 ms | 17.11 ms | 5 | 85, 8 | 0 |
+| p09 | `gemma_decode` | tools | valid | 207 s | 16.83 ms | 16.89 ms | 5 | 104, 14 | 54 |
+| x01 | `add_norm` | tools | stopped at 8.6 min: credits | 83 s | 11.47 us | 11.96 us | 12 | 67, 4 | 45 |
 
-Every graded commit was correct, and every valid run met its contract, so the success rate is 3 of 3. The only complete pair is `add_norm`, p01 against p04: the tools arm ended 26% faster, 8.57 against 11.65 us, and reached its first correct commit 21 s later. One pair cannot separate this from the spread between agents. Two base runs of the same task, c06 and p01, ended at 12.9 and 11.6 us, which is 10% apart. p05 had the tools but never ran them; its only tool command is the `tt-warm stop` that `finish` sends. A tools arm measures access to the tools, not their use.
+Tool commands count the agent's own `tt-warm` and `tt-tape` commands, not the `tt-warm stop` that `finish` sends. No run used `tt-tape`. `scripts/bench/kbench/summary.py` builds the tables below from the valid runs. Medians come with the range in brackets once a cell has more than one run.
 
-Two runs are kept only as records. p02 lost its last 5.4 minutes when the agent provider ran out of credits; its uncommitted edits are in the run record and were not graded. p03 is invalid because `tt-warm` kept its history in the home directory, shared by every run. p03's first command, `tt-warm history add_norm`, listed 11 notes and timings from p02, and the agent said so in its reply. We moved the tools' state into each workspace (`bef3c21`) and reran the arm as p04. Earlier tools runs could not see each other, because p02 was the first tools run of `add_norm` and found no `add_norm` notes.
+| Task | Arm | Runs | Success | Best | Final | First correct s | First gain s | Commands | Failed | Tool commands | Runs using tools | Device test s |
+| --- | --- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
+| `add_norm` | base | 1 | 1/1 | 11.65 | 12.03 | 90.2 | 90.2 | 107 | 1 | 0 | 0/1 | 4.136 |
+| `add_norm` | tools | 1 | 1/1 | 8.569 | 8.569 | 110.6 | 110.6 | 120 | 3 | 70 | 1/1 | 4.576 |
+| `exchange_stream` | base | 1 | 1/1 | 69.33 | 69.97 | 70.2 | 119.2 | 102 | 7 | 0 | 0/1 | 4.483 |
+| `exchange_stream` | tools | 1 | 1/1 | 68.22 | 68.37 | 52.3 | 52.3 | 117 | 3 | 0 | 0/1 | - |
+| `gemma_decode` | base | 1 | 1/1 | 17.11 | 17.11 | 255.2 | 255.2 | 85 | 8 | 0 | 0/1 | 49.59 |
+| `gemma_decode` | tools | 1 | 1/1 | 16.83 | 16.89 | 206.7 | 312.7 | 104 | 14 | 54 | 1/1 | - |
 
-The provider ran out of credits again when p06 started, so the `exchange_stream` pair, the `gemma_decode` pair and the five-pair extension did not run.
+| Task | Pairs | Tools best / base best, per pair | Median ratio | Tools faster beyond noise | Base faster beyond noise |
+| --- | --: | --- | --: | --: | --: |
+| `add_norm` | 1 | 0.736 | 0.736 | 1/1 | 0/1 |
+| `exchange_stream` | 1 | 0.984 | 0.984 | 0/1 | 0/1 |
+| `gemma_decode` | 1 | 0.983 | 0.983 | 1/1 | 0/1 |
+
+Every graded commit in every run was correct, and all six valid runs met their contracts. The tools arm was faster in all three pairs, beyond the task's noise in two of them. Its 26% lead on `add_norm` is larger than the 10% between two base runs of that task, c06 and p01, but one pair per task cannot separate a tool effect from the spread between agents. The tools were available in every tools run but not always used. p05 never ran them, and p09 spent 38 of its 54 tool commands on `tt-warm status`.
+
+Three runs are kept only as records. p02 and x01 lost their last minutes when the agent provider ran out of credits; p02's uncommitted edits are in its run record and were not graded, and x01 had none. p03 is invalid because `tt-warm` kept its history in the home directory, shared by every run. p03's first command, `tt-warm history add_norm`, listed 11 notes and timings from p02, and the agent said so in its reply. We moved the tools' state into each workspace (`bef3c21`) and reran the arm as p04. Earlier tools runs could not see each other's notes, because p02 was the first tools run of `add_norm` and found none. p06 did no work before the credits ran out and was rerun as p07.
+
+The extension stopped at its first run, x01, when the credits ran out a third time.
 
 ## Direct tool measurements
 
-These do not depend on an agent. In a tools workspace, `tt-warm run` of a device test took 8.5 s on a cold worker and 0.6 s warm. The median device test took 4.1 s without the tools in p01. With a warm worker it took 1.4 s in p02 but 4.6 s in p04, whose tests also compiled new kernels each time, so the saving depends on what the command rebuilds. A 15-minute run holds about 100 device commands, so the saving is a few minutes of waiting at most, less than the agents' thinking time. The [kernel lab record](2026-12-18-kernel-lab.md) has the hang-report measurements of `tt-tape`.
+These do not depend on an agent. In a tools workspace, `tt-warm run` of a device test took 8.5 s on a cold worker and 0.6 s warm. In the agent runs the median device test took 4.1 to 4.5 s without the tools. With a warm worker it took 1.4 s in p02 but 4.6 s in p04, whose tests compiled new kernels each time, so the saving depends on what the command rebuilds. A 15-minute run holds about 100 device commands, so the saving is a few minutes of waiting at most, less than the agents' thinking time. The [kernel lab record](2026-12-18-kernel-lab.md) has the hang-report measurements of `tt-tape`.
 
 ## What we did not measure
 
@@ -116,7 +137,7 @@ These do not depend on an agent. In a tools workspace, `tt-warm run` of a device
 
 ## Next steps
 
-When the agent provider has credits, resume with p06, the `exchange_stream` base run, then the `gemma_decode` pair with base first, then the extension as fixed above. If the agents keep matching the references, add tasks without a known answer, such as the coverage gaps above, before adding more pairs.
+When the agent provider has credits, rerun x01's arm as a fresh run and continue the extension in the order fixed above. Then rerun `summary.py`. If the agents keep matching or beating the references, add tasks without a known answer, such as the coverage gaps above, before adding more pairs.
 
 [exchange]: https://github.com/Stanley5249/tt-models/commit/9f52319b0d7b6c8adb784a1037e9fdb5925ccf25
 [bfp8]: https://github.com/Stanley5249/tt-models/commit/1e4d3448d707eb0fc0e1d95f7c8eace875291c59
