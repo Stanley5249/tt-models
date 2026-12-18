@@ -93,7 +93,7 @@ Runs are named in the order they started. Each row is one fresh agent with a 15-
 | p03 | `add_norm` | tools | invalid: saw p02's notes | 77 s | 77 s | 9.38 us | 9.38 us | 13 | 175, 4 | 65 |
 | p04 | `add_norm` | tools | valid, reruns p02 | 111 s | 111 s | 8.57 us | 8.57 us | 15 | 120, 3 | 73 |
 | p05 | `exchange_stream` | tools | valid | 52 s | 52 s | 68.2 us | 68.4 us | 14 | 117, 3 | 0 |
-| p06 | `exchange_stream` | base | no work: credits | | | | | 0 | 0 | |
+| p06 | `exchange_stream` | base | no work: credits |  |  |  |  | 0 | 0 |  |
 
 Every graded commit was correct, and every valid run met its contract, so the success rate is 3 of 3. The only complete pair is `add_norm`, p01 against p04: the tools arm ended 26% faster, 8.57 against 11.65 us, and reached its first correct commit 21 s later. One pair cannot separate this from the spread between agents. Two base runs of the same task, c06 and p01, ended at 12.9 and 11.6 us, which is 10% apart. p05 had the tools but never ran them; its only tool command is the `tt-warm stop` that `finish` sends. A tools arm measures access to the tools, not their use.
 
