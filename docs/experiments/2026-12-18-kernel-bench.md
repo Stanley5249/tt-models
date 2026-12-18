@@ -98,13 +98,18 @@ Runs are named in the order they started. Each row is one fresh agent with a 15-
 | p08 | `gemma_decode` | base | valid | 255 s | 17.11 ms | 17.11 ms | 5 | 85, 8 | 0 |
 | p09 | `gemma_decode` | tools | valid | 207 s | 16.83 ms | 16.89 ms | 5 | 104, 14 | 54 |
 | x01 | `add_norm` | tools | stopped at 8.6 min: credits | 83 s | 11.47 us | 11.96 us | 12 | 67, 4 | 45 |
+| x01r | `add_norm` | tools | valid, reruns x01 | 118 s | 9.43 us | 9.43 us | 17 | 119, 3 | 73 |
+| x02 | `add_norm` | base | valid | 66 s | 12.12 us | 12.12 us | 9 | 104, 13 | 0 |
+| x03 | `add_norm` | base | valid | 77 s | 13.54 us | 13.54 us | 12 | 141, 5 | 0 |
+| x04 | `add_norm` | tools | valid | 60 s | 11.55 us | 11.63 us | 13 | 115, 8 | 66 |
+| x05 | `add_norm` | tools | stopped at 12.3 min: credits | 65 s | 9.52 us | 9.52 us | 13 | 97, 5 | 57 |
 
 Tool commands count the agent's own `tt-warm` and `tt-tape` commands, not the `tt-warm stop` that `finish` sends. No run used `tt-tape`. `scripts/bench/kbench/summary.py` builds the tables below from the valid runs. Medians come with the range in brackets once a cell has more than one run.
 
 | Task | Arm | Runs | Success | Best | Final | First correct s | First gain s | Commands | Failed | Tool commands | Runs using tools | Device test s |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
-| `add_norm` | base | 1 | 1/1 | 11.65 | 12.03 | 90.2 | 90.2 | 107 | 1 | 0 | 0/1 | 4.136 |
-| `add_norm` | tools | 1 | 1/1 | 8.569 | 8.569 | 110.6 | 110.6 | 120 | 3 | 70 | 1/1 | 4.576 |
+| `add_norm` | base | 3 | 3/3 | 12.12 [11.65-13.54] | 12.12 [12.03-13.54] | 76.5 [65.6-90.2] | 76.5 [65.6-90.2] | 107 [104-141] | 5 [1-13] | 0 [0-0] | 0/3 | 4.349 [4.136-4.445] |
+| `add_norm` | tools | 3 | 3/3 | 9.431 [8.569-11.55] | 9.431 [8.569-11.63] | 110.6 [60.1-117.5] | 110.6 [60.1-117.5] | 119 [115-120] | 3 [3-8] | 70 [66-73] | 3/3 | 4.564 [1.971-4.576] |
 | `exchange_stream` | base | 1 | 1/1 | 69.33 | 69.97 | 70.2 | 119.2 | 102 | 7 | 0 | 0/1 | 4.483 |
 | `exchange_stream` | tools | 1 | 1/1 | 68.22 | 68.37 | 52.3 | 52.3 | 117 | 3 | 0 | 0/1 | - |
 | `gemma_decode` | base | 1 | 1/1 | 17.11 | 17.11 | 255.2 | 255.2 | 85 | 8 | 0 | 0/1 | 49.59 |
@@ -112,15 +117,15 @@ Tool commands count the agent's own `tt-warm` and `tt-tape` commands, not the `t
 
 | Task | Pairs | Tools best / base best, per pair | Median ratio | Tools faster beyond noise | Base faster beyond noise |
 | --- | --: | --- | --: | --: | --: |
-| `add_norm` | 1 | 0.736 | 0.736 | 1/1 | 0/1 |
+| `add_norm` | 3 | 0.736, 0.778, 0.853 | 0.778 | 3/3 | 0/3 |
 | `exchange_stream` | 1 | 0.984 | 0.984 | 0/1 | 0/1 |
 | `gemma_decode` | 1 | 0.983 | 0.983 | 1/1 | 0/1 |
 
-Every graded commit in every run was correct, and all six valid runs met their contracts. The tools arm was faster in all three pairs, beyond the task's noise in two of them. Its 26% lead on `add_norm` is larger than the 10% between two base runs of that task, c06 and p01, but one pair per task cannot separate a tool effect from the spread between agents. The tools were available in every tools run but not always used. p05 never ran them, and p09 spent 38 of its 54 tool commands on `tt-warm status`.
+Every graded commit in every run was correct, and all ten valid runs met their contracts. The tools arm was faster in all five pairs, beyond the task's noise in four of them. `add_norm` now has three pairs, with ratios from 0.74 to 0.85. Base runs of that task range from 11.65 to 13.54 us, about 16%, and tools runs from 8.57 to 11.55 us, so the gap is larger than the spread within either arm, but three pairs are still few. `exchange_stream` and `gemma_decode` have one pair each and show gains under 2%. The tools were available in every tools run but not always used. p05 never ran them, and p09 spent 38 of its 54 tool commands on `tt-warm status`.
 
-Three runs are kept only as records. p02 and x01 lost their last minutes when the agent provider ran out of credits; p02's uncommitted edits are in its run record and were not graded, and x01 had none. p03 is invalid because `tt-warm` kept its history in the home directory, shared by every run. p03's first command, `tt-warm history add_norm`, listed 11 notes and timings from p02, and the agent said so in its reply. We moved the tools' state into each workspace (`bef3c21`) and reran the arm as p04. Earlier tools runs could not see each other's notes, because p02 was the first tools run of `add_norm` and found none. p06 did no work before the credits ran out and was rerun as p07.
+Four runs are kept only as records. p02, x01 and x05 lost their last minutes when the agent provider ran out of credits; p02's uncommitted edits are in its run record and were not graded, and x01 and x05 had none. x01r reran x01's arm from scratch in a new workspace. p03 is invalid because `tt-warm` kept its history in the home directory, shared by every run. p03's first command, `tt-warm history add_norm`, listed 11 notes and timings from p02, and the agent said so in its reply. We moved the tools' state into each workspace (`bef3c21`) and reran the arm as p04. Earlier tools runs could not see each other's notes, because p02 was the first tools run of `add_norm` and found none. p06 did no work before the credits ran out and was rerun as p07.
 
-The extension stopped at its first run, x01, when the credits ran out a third time.
+The extension resumed with x01r and completed `add_norm` pairs 2 and 3. It stopped again at x05, the first run of pair 4, when the credits ran out a fourth time.
 
 ## Direct tool measurements
 
@@ -130,14 +135,14 @@ These do not depend on an agent. In a tools workspace, `tt-warm run` of a device
 
 - **`tt-scope`**: the profiler is not part of this project's environment, so no arm includes it.
 - **Engineering cost**: the host did not report tokens. We counted transcript items instead, which are not comparable across agents.
-- **Variation**: one agent model, one effort level and one card. Each task ran once per arm at most. A claim about tools needs at least five pairs per task.
+- **Variation**: one agent model, one effort level and one card. `add_norm` has three pairs and the other tasks one. A claim about tools needs at least five pairs per task.
 - **Op time against model time**: six contracts time one op in a trace. Only `gemma_decode` checks that a gain reaches the model.
 - **Blinding**: tool state was shared between runs until `bef3c21`, which invalidated p03. The agent could also read outside its workspace. The prompt forbids it and our audits found no case, but the file system does not enforce it. Some base-arm docstrings in `scripts/bench` still name `tt-warm`.
 - **Coverage**: speculative rollback, sparse selection in long prefill, host gaps and observer effects have no task.
 
 ## Next steps
 
-When the agent provider has credits, rerun x01's arm as a fresh run and continue the extension in the order fixed above. Then rerun `summary.py`. If the agents keep matching or beating the references, add tasks without a known answer, such as the coverage gaps above, before adding more pairs.
+When the agent provider has credits, rerun x05's arm as a fresh run (x05r) and continue from x06 in the order fixed above. Then rerun `summary.py`. If the agents keep matching or beating the references, add tasks without a known answer, such as the coverage gaps above, before adding more pairs.
 
 [exchange]: https://github.com/Stanley5249/tt-models/commit/9f52319b0d7b6c8adb784a1037e9fdb5925ccf25
 [bfp8]: https://github.com/Stanley5249/tt-models/commit/1e4d3448d707eb0fc0e1d95f7c8eace875291c59
