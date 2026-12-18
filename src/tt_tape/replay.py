@@ -19,7 +19,7 @@ import json
 import pickle
 import statistics
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Self, override
 
 import torch
@@ -27,6 +27,7 @@ import ttnn
 
 from tt_tape.bits import bits
 from tt_tape.compare import Diff, measure
+from tt_tape.explain import explain
 from tt_tape.hook import Hook, resolve
 from tt_tape.tap import _compact, _tensors
 
@@ -303,6 +304,9 @@ class Result:
     eager_ms: float  # one call as the model enqueued it, with the host's work
     setup_s: float  # to put the tensors on the device and import the function
     frozen: list[str]  # classes whose objects came back with their saved state
+    explained: dict[str, str] = field(
+        default_factory=dict
+    )  # by role, see `tt_tape.explain`
 
     def text(self) -> str:
         """A short summary."""
@@ -310,7 +314,11 @@ class Result:
         verdict = (
             "equal output" if not wrong else "OUTPUT DIFFERS: " + "; ".join(wrong[:3])
         )
-        return f"{self.trace_ms:.4f} ms +/- {self.spread_ms:.4f} per call in a trace, {verdict}"
+        lines = [
+            f"{self.trace_ms:.4f} ms +/- {self.spread_ms:.4f} per call in a trace, {verdict}"
+        ]
+        lines += [f"{role}: {text}" for role, text in self.explained.items()]
+        return "\n".join(lines)
 
 
 def load(
@@ -387,6 +395,11 @@ def replay(
                 note=f"{len(got)} outputs in place of {len(values['outputs'])}",
             )
         )
+    explained = {
+        d.role: explain(mine, ref).text()
+        for d, ref, mine in zip(out_diffs, values["outputs"], got, strict=False)
+        if not d.exact and d.shape
+    }
     written = []
     for n, t in tensors.items():
         now = [_compact(ttnn.to_torch(p)) for p in ttnn.get_device_tensors(t)]
@@ -400,7 +413,9 @@ def replay(
             for a, b in zip(reference, values["inputs"][f"t{n}"], strict=True)
         )
         if changed or was_changed:
-            written.append(measure(f"io{n}", reference, now))
+            written.append(diff := measure(f"io{n}", reference, now))
+            if not diff.exact and diff.shape:
+                explained[diff.role] = explain(now, reference).text()
     for t in outputs:
         t.deallocate()
     trace_ms, spread = _time(mesh, function, args, kwargs, runs, batches)
@@ -408,7 +423,15 @@ def replay(
         t.deallocate()
     frozen = meta.get("frozen", [])
     return Result(
-        meta["target"], out_diffs, written, trace_ms, spread, eager * 1e3, setup, frozen
+        meta["target"],
+        out_diffs,
+        written,
+        trace_ms,
+        spread,
+        eager * 1e3,
+        setup,
+        frozen,
+        explained,
     )
 
 

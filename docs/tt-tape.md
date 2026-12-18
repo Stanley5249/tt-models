@@ -48,6 +48,20 @@ calls/call-480: 0.1036 ms +/- 0.0001 per call in a trace, equal output
 
 A replay opens no model. It puts the saved tensors on the card, runs the function once to compare every output and every written input with the real call, then records the call in a trace and times 1,000 replays. A warm replay of three calls takes 1.4 s, or 3 to 6 s with new kernels to compile. Calls of the same site with other weights take the same time, so one call per call site is enough.
 
+When an output differs, the replay explains how, with `tt_tape.explain`. Use it in your own checks too: `assert_close(got, want)` raises with the same text.
+
+```text
+out0: 2023 of 32768 values wrong (6.17%), rtol 0.02, atol 0.01. Worst at [0, 0, 60, 69]: got -2.593, expected 2.16. PCC 0.94036
+2 of 32 tiles of 32x32 differ: 2 holds another tile of the expected output
+2 tiles hold the expected tile (+0, -1) tiles away: tile (r, c) holds (r+0, c-1)
+tile map (...):
+  plane 0-1 of [2, 1]:
+       0 ........
+       1 ..>.....
+```
+
+It names tiles that hold one value, as an unwritten buffer does, tiles that hold another tile or their own transposed, faces, rows or columns of every wrong tile, a common factor, NaN, chips or heads that are all right, and differences small enough to be rounding. A value is wrong when it differs by more than `atol + rtol |want|`, with `atol` 1% of the root mean square of `want` by default.
+
 The arguments are pickled. TTNN tensors are saved by value, the mesh is replaced by the replaying process's mesh, and core coordinates and memory configs are rebuilt. An object that holds sub-devices or semaphores needs a `__reduce__` that builds it again, as `Placement` has. An object without one comes back with its saved attributes, so an edit of its `__init__` does not count: `DramLinear` has a `__reduce__` for that reason. The replay prints such classes as `frozen`.
 
 ## What to trust

@@ -76,6 +76,7 @@ All variants must take the same steps on the same inputs. Feed the model fixed t
   ```
 
   Here the compute kernel waits for a ninth page that the reader, which has finished, never pushed. The op that waited raises in the script, so its traceback names the Python call. The raw output of tt-triage stays beside the report.
+
 - **Failures.** After a crash or a hang, the next command resets the card and starts a new process, which takes about 14 s. A command that hangs on the host ends after `--timeout` and 10 s more. Without a timeout, the next client ends a process that has not answered for 5 minutes.
 
 Use a new process (`tt-warm run --fresh`) for the final numbers of a record and for start-up time. A profiler must set up the device itself, so it needs `tt-warm stop` first. Profile only the variant that you want to understand.

@@ -137,6 +137,7 @@ def replay(args: argparse.Namespace) -> int:
                     d.text() for d in (*result.outputs, *result.written) if not d.exact
                 ][:5],
                 "frozen": result.frozen,
+                "explained": result.explained,
             }
             print(
                 json.dumps(out) if args.json else f"{call}: {result.text()}", flush=True

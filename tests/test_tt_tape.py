@@ -7,6 +7,7 @@ import torch
 import ttnn
 
 from tt_tape.compare import Check, Diff, localize, measure
+from tt_tape.explain import assert_close, explain
 from tt_tape.tap import Event, Recorder, Tensor, _compact, _patch
 from tt_tape.tape import Tape, Writer
 
@@ -128,3 +129,45 @@ def test_lockstep_names_only_the_wrong_op(mesh: ttnn.MeshDevice, tmp_path: Path)
     ) as wrong:
         step(x, wrong=True)
     assert [e.op for e in wrong.diverged] == ["ttnn.add"]
+
+
+# -- explain -----------------------------------------------------------------------
+
+
+def _expected() -> torch.Tensor:
+    return torch.randn(2, 1, 64, 256, generator=torch.Generator().manual_seed(0))
+
+
+def test_explain_finds_a_tile_in_the_wrong_place():
+    want = _expected()
+    got = want.clone()
+    got[..., 32:64, 64:96] = want[..., 32:64, 32:64]
+    text = explain(got, want).text()
+    assert "tile (r, c) holds (r+0, c-1)" in text
+    assert "       1 ..>....." in text
+
+
+def test_explain_finds_unwritten_tiles_of_one_chip():
+    want = _expected()
+    got = want.clone()
+    got[1, ..., 192:] = 7.0
+    text = explain(got, want).text()
+    assert "4 one value in the whole tile" in text
+    assert "right in planes 0 of 2" in text
+
+
+def test_explain_finds_wrong_faces_and_factors():
+    want = _expected()
+    got = want.clone()
+    got[..., 16:32, :] = 0
+    assert "only faces [2, 3] differ" in explain(got, want).text()
+    assert "1.25 times" in explain(want * 1.25, want).text()
+
+
+def test_explain_accepts_rounding():
+    want = _expected()
+    assert explain(want.to(torch.bfloat16).float(), want).ok
+    got = want.clone()
+    got[0, 0, 5, 7] = float("nan")
+    with pytest.raises(AssertionError, match="NaN"):
+        assert_close(got, want)
