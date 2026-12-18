@@ -6,7 +6,7 @@ The graders work: every reference passed, every planted fault failed and repeate
 
 ## Where the tasks come from
 
-The [agent loop](https://github.com/Stanley5249/tt-models/blob/feat/agent-loop/docs/experiments/2026-12-18-agent-loop.md) and [kernel lab](2026-12-18-kernel-lab.md) records counted where 20 sessions on Gemma 4, Qwen4, Inkling 2 Mini and the profiler spent their time, and which difficulties cost real time in new kernels: silent wrong values (8 sessions), layout and L1 limits (7), a speedup that did not carry over to the model (7), hangs (6) and two-chip constraints (4). We looked for commits that solved such a problem in one reviewable change and still revert cleanly on the current tree.
+The [agent loop](2026-12-18-agent-loop.md) and [kernel lab](2026-12-18-kernel-lab.md) records counted where 20 sessions on Gemma 4, Qwen4, Inkling 2 Mini and the profiler spent their time, and which difficulties cost real time in new kernels: silent wrong values (8 sessions), layout and L1 limits (7), a speedup that did not carry over to the model (7), hangs (6) and two-chip constraints (4). We looked for commits that solved such a problem in one reviewable change and still revert cleanly on the current tree.
 
 | Task | Source | Original decision and bottleneck | Why it is in |
 | --- | --- | --- | --- |
