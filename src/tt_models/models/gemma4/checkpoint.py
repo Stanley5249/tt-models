@@ -19,9 +19,10 @@ from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
 from tt_models.common.checkpoint import TensorIndex
 
-DEFAULT_MODEL = "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized"
+DEFAULT_MODEL = "google/gemma-4-26B-A4B-it"
+QAT_MODEL = "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized"
 # The revision that the cache named "gemma4-26b-qat" was built from.
-DEFAULT_REVISION = "f1e06dc520982d9b9edd76859fdb7ab209449949"
+QAT_REVISION = "f1e06dc520982d9b9edd76859fdb7ab209449949"
 TEXT_PREFIX = "model.language_model."
 
 
@@ -56,14 +57,14 @@ def attention_dims(cfg: Gemma4TextConfig) -> dict[str, tuple[int, int]]:
 def cache_name(root: Path) -> str:
     """Name of a snapshot's device weight cache.
 
-    The default checkpoint's DEFAULT_REVISION snapshot keeps the original name,
+    The original QAT snapshot keeps the original name,
     so existing caches stay valid. Any other directory gets its name and a
     hash of its resolved path, which includes the revision of a HF snapshot,
     because a cache hit never reads the checkpoint again.
     """
     path = root.resolve()
-    repo = "models--" + DEFAULT_MODEL.replace("/", "--")
-    if path.parts[-3:] == (repo, "snapshots", DEFAULT_REVISION):
+    repo = "models--" + QAT_MODEL.replace("/", "--")
+    if path.parts[-3:] == (repo, "snapshots", QAT_REVISION):
         return "gemma4-26b-qat"
     digest = hashlib.sha256(str(path).encode()).hexdigest()[:12]
     return f"{path.name}-{digest}"

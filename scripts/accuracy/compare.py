@@ -59,7 +59,7 @@ def reference_logits(
 ) -> torch.Tensor:
     tag = f"-at{offset}" if offset else ""
     name = f"readme-bos{tag}-n{ids.shape[0]}-from{first}-L{layers}{suffix}.pt"
-    path = ROOT / "cache" / "ref" / name
+    path = ROOT / "cache" / "ref" / ckpt.cache_name / name
     if path.exists():
         return torch.load(path)
     if suffix:

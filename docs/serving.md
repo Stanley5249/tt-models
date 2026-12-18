@@ -102,10 +102,10 @@ The default checkpoint is Google's original BF16 one, which stays closer to the 
 
 ## Checking a change
 
-Gemma 4 accuracy scripts use the QAT checkpoint for input text and the default reference. Device tests use random weights but still read its `config.json`.
+Gemma 4 accuracy scripts use the original BF16 checkpoint for input text and the default reference. Each snapshot has its own reference logits under `cache/ref/<cache_name>/`. Device tests use random weights but still read its `config.json`.
 
 ```sh
-pixi run hf download google/gemma-4-26B-A4B-it-qat-q4_0-unquantized
+pixi run hf download google/gemma-4-26B-A4B-it
 ```
 
 Run the suite from the repository root with no other job on the card. It runs the teacher-forced KL against the fp32 reference, standalone decode timing and tokens, then starts the server, runs the lifecycle checks and stops it, in about 2 minutes. Create the `main` worktree once. Compare fresh baseline and candidate output directories ([validation record](experiments/2026-12-13-validation-suite.md)).
