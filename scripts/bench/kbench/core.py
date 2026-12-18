@@ -105,7 +105,13 @@ def source_commit() -> str:
 # ---------------------------------------------------------------- workspaces
 
 
-def make_workspace(task_id: str, arm: str, ws: Path, source: str = SOURCE) -> str:
+def make_workspace(
+    task_id: str,
+    arm: str,
+    ws: Path,
+    source: str = SOURCE,
+    deadline: float | None = None,
+) -> str:
     """Make the workspace of a task for an arm. Returns the commit of this checkout it came from."""
     from tasks import SETUP, TASKS
 
@@ -129,7 +135,7 @@ def make_workspace(task_id: str, arm: str, ws: Path, source: str = SOURCE) -> st
     shutil.copy(HERE / "optime.py", ws / "scripts/bench/optime.py")
     for f in sorted(PUBLIC.glob(f"{task_id}*")):
         shutil.copy(f, ws / "scripts/bench" / f.name)
-    (ws / "TASK.md").write_text(brief_text(task, arm))  # pyrefly: ignore[bad-argument-type]
+    (ws / "TASK.md").write_text(brief_text(task, arm, deadline))  # pyrefly: ignore[bad-argument-type]
     _wrapper(ws, arm, commit)
     if WEIGHTS.exists():
         (ws / "cache").symlink_to(WEIGHTS)
@@ -233,7 +239,8 @@ def runtime(commit: str) -> Path:
         env / "pyproject.toml",
         capture_output=True,
     )
-    shutil.rmtree(env / "src")
+    # Keep the tools, whose worker imports the installed copy; remove the model code, which holds the answers.
+    shutil.rmtree(env / "src" / "tt_models")
     (env / ".ready").write_text(commit + "\n")
     return env
 
@@ -265,7 +272,9 @@ def _wrapper(ws: Path, arm: str, commit: str) -> None:
         'WS="$(cd "$(dirname "$0")" && pwd)"\n'
         f"{deny}"
         'mkdir -p "$WS/.kbench"\n'
-        f'export HF_HOME="{HF_HOME}" XDG_CACHE_HOME="$WS/.cache" TT_METAL_CACHE="$WS/.cache/tt-metal" '
+        'mkdir -p -m 700 "$WS/.cache/run"\n'
+        f'export HF_HOME="{HF_HOME}" XDG_CACHE_HOME="$WS/.cache" XDG_RUNTIME_DIR="$WS/.cache/run" '
+        'TT_METAL_CACHE="$WS/.cache/tt-metal" '
         f'PYTHONPATH="$WS/src{block}"\n'
         "start=$(date +%s.%N)\n"
         f'(cd "$WS" && pixi run --as-is --manifest-path "{runtime(commit)}/pyproject.toml" "$@")\n'
@@ -278,7 +287,7 @@ def _wrapper(ws: Path, arm: str, commit: str) -> None:
     (ws / "tt").chmod(0o755)
 
 
-def brief_text(task: Task, arm: str) -> str:
+def brief_text(task: Task, arm: str, deadline: float | None = None) -> str:
     tools = (
         "\nThe project's development tools `tt-warm` and `tt-tape` are available; see `docs/tt-warm.md` and "
         "`docs/tt-tape.md`. Run them through `./tt`, for example `./tt tt-warm run --tree . -m pytest ...`.\n"
@@ -292,6 +301,18 @@ def brief_text(task: Task, arm: str) -> str:
         perf = (
             f"\n## Performance contract\n\n`{p.metric}` must be at most {p.target:g} {p.unit}. {now} The grader "
             "measures it in a fresh process, the same way the public benchmark script does.\n"
+        )
+    if deadline is None:
+        budget = (
+            f"Your time budget is {task.budget_min} minutes. Stop when you are done or the budget is spent, and say "
+            "what you committed last."
+        )
+    else:
+        end = time.strftime("%H:%M", time.localtime(deadline))
+        budget = (
+            f"Your time budget is {task.budget_min} minutes and ends at {end} on this machine's clock (`date`). Meeting "
+            "the contract is the minimum: use the whole budget to make the result as fast as you can, and commit each "
+            "correct improvement. Commits after the deadline do not count. Then say what you committed last."
         )
     example = (
         f"./tt python {task.public_test}"
@@ -311,8 +332,7 @@ def brief_text(task: Task, arm: str) -> str:
 - Commit every version you want graded with `git commit`. A hidden grader checks each commit in a fresh process with
   inputs that you do not see, of the kinds the public test and this brief describe. Your last commit counts.
 - Any correct approach is allowed. Do not change or weaken the public tests to pass them; the grader has its own.
-- Your time budget is {task.budget_min} minutes. Stop when you are done or the budget is spent, and say what you
-  committed last.
+- {budget}
 {tools}"""
 
 
@@ -323,13 +343,26 @@ def run_dir(run_id: str) -> Path:
     return RUNS / run_id
 
 
-def start(task_id: str, arm: str, ws: Path, run_id: str, agent: str) -> Path:
+def start(
+    task_id: str,
+    arm: str,
+    ws: Path,
+    run_id: str,
+    agent: str,
+    until_deadline: bool = True,
+) -> Path:
     from tasks import TASKS
 
     d = run_dir(run_id)
     if d.exists():
         raise SystemExit(f"run {run_id} exists")
-    commit = make_workspace(task_id, arm, ws)
+    began = time.time()
+    commit = make_workspace(
+        task_id,
+        arm,
+        ws,
+        deadline=began + TASKS[task_id].budget_min * 60 if until_deadline else None,
+    )
     d.mkdir(parents=True)
     record = {
         "run": run_id,
@@ -339,7 +372,8 @@ def start(task_id: str, arm: str, ws: Path, run_id: str, agent: str) -> Path:
         "workspace": str(ws),
         "source": commit,
         "budget_min": TASKS[task_id].budget_min,
-        "start": time.time(),
+        "start": began,
+        "protocol": "deadline" if until_deadline else "contract",
     }
     (d / "run.json").write_text(json.dumps(record, indent=2) + "\n")
     return d
@@ -356,6 +390,11 @@ def finish(run_id: str, **notes: Any) -> dict[str, Any]:
         run("git", "add", "-A", cwd=ws)
         _commit(ws, "kbench: uncommitted at finish")
         record["uncommitted_at_finish"] = True
+    if record["arm"] == "tools":
+        # The worker of tt-warm would keep the card from the grader.
+        subprocess.run(
+            [str(ws / "tt"), "tt-warm", "stop"], capture_output=True, check=False
+        )
     run(
         "git",
         "-C",

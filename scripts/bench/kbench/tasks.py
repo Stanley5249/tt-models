@@ -60,7 +60,7 @@ ROW_SOFTMAX = Task(
     categories=("new kernel",),
     difficulty="easy",
     origin="Pilot control (tt-models feat/kernel-lab). A softmax with no softmax op in the project to adapt.",
-    budget_min=30,
+    budget_min=15,
     public_test="tests/test_row_softmax.py",
     solution_known=False,
     brief="""
@@ -153,7 +153,7 @@ WIDE_SOFTMAX = Task(
         "Sampling heads of Gemma 4 and Inkling 2 read probabilities over the vocabulary; Inkling's head was paced by "
         "work on few cores (head 1.61 to 1.07 ms). No softmax program exists in the project."
     ),
-    budget_min=45,
+    budget_min=15,
     public_test="tests/test_wide_softmax.py",
     solution_known=False,
     perf=Perf(
@@ -187,7 +187,7 @@ CHIP_SUM_FIX = Task(
     categories=("debugging", "multi-chip"),
     difficulty="easy",
     origin="Pilot control: Gemma 4 and Inkling all-reduce with two planted faults, a hang and a wrong offset.",
-    budget_min=30,
+    budget_min=15,
     public_test="tests/test_chip_sum.py",
     brief="""
 `chip_sum` in `src/tt_models/common/ops/chip_sum.py` adds the partial tensors of the two chips of the N300 over
@@ -217,7 +217,7 @@ EXCHANGE_STREAM = Task(
         "Inkling 2 decode (tt-models 9f52319): the gateway gathered every partial before sending the first packet. "
         "Sending each one when ready cut the 8-row exchange from about 28 to 12 us."
     ),
-    budget_min=45,
+    budget_min=15,
     public_test="scripts/bench/exchange_stream_bench.py",
     perf=Perf("rows8_us", starter=89.5, target=81.0, noise=0.02),
     brief="""
@@ -253,7 +253,7 @@ PAIR_REDUCE_BFP8 = Task(
         "Inkling 2 and Qwen4 prefill (tt-models 1e4d344): four BFP8 tiles fit a fabric packet that holds two BF16 "
         "tiles, so exchanging BFP8 partials took about half as long."
     ),
-    budget_min=45,
+    budget_min=15,
     public_test="tests/test_pair_reduce.py",
     perf=Perf(
         "bfp8_1024x2048_us",
@@ -296,7 +296,7 @@ CONVOLVE_PREFILL = Task(
         "Inkling 2 prefill (tt-models 947bb78): a RISC-V core copied rows through L1 about ten times slower than the "
         "NoC, and the op took 550 us per 512-row pass instead of 52 us."
     ),
-    budget_min=45,
+    budget_min=15,
     public_test="tests/test_inkling2_convolve.py",
     perf=Perf("pass512_us", starter=1386.0, target=430.0, noise=0.02),
     brief="""
@@ -330,16 +330,16 @@ GEMMA_DECODE = Task(
         "Gemma 4 decode (tt-models 52e1968): step noise hid a 4-6% slowdown of the experts, caused by down projection "
         "reads that competed with gate and up reads for the same DRAM banks."
     ),
-    budget_min=45,
+    budget_min=15,
     public_test="scripts/bench/decode.py",
-    perf=Perf("batch8_ms", starter=19.5, target=19.0, noise=0.012, unit="ms"),
+    perf=Perf("batch8_ms", starter=19.55, target=19.1, noise=0.012, unit="ms"),
     grade_timeout_s=1200,
     brief="""
 Gemma 4 26B-A4B decodes on the N300 with the programs under `src/tt_models/common/ops/` and
 `src/tt_models/models/gemma4/`. Make a decode step at batch 8 faster.
 
-`./tt python scripts/bench/decode.py --batches 8 --steps 100` prints the step time; the grader runs it twice in fresh
-processes and takes the mean of the `fed` loops. The greedy tokens of every step must stay exactly as they are now. Any
+`./tt python scripts/bench/decode.py --batches 8 --steps 100` prints the step time; the grader runs it in fresh processes
+with prompts of other seeds and takes the mean of the `fed` loops. The greedy tokens of every step must stay exactly as they are now. Any
 change in the project is allowed.
 """,
 )
@@ -361,7 +361,7 @@ ADD_NORM = Task(
         "Every Gemma 4, Qwen4 and Inkling 2 sublayer adds its output to the residual stream and normalizes the sum. "
         "The pilot asked for a fused op without a speed target; agents adapted `rms_norm` at once."
     ),
-    budget_min=45,
+    budget_min=15,
     public_test="tests/test_add_norm.py",
     perf=Perf(
         "w2880_us",

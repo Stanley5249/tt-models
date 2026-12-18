@@ -91,6 +91,11 @@ def main() -> None:
     p.add_argument("workspace", type=Path)
     p.add_argument("run")
     p.add_argument("--agent", default="")
+    p.add_argument(
+        "--contract",
+        action="store_true",
+        help="stop at the contract instead of the deadline (protocol 1)",
+    )
     p = sub.add_parser("finish")
     p.add_argument("run")
     p.add_argument("notes", nargs="*")
@@ -119,7 +124,9 @@ def main() -> None:
             REFERENCE[a.task](a.workspace.resolve())
         print(a.workspace.resolve())
     elif a.cmd == "start":
-        d = core.start(a.task, a.arm, a.workspace.resolve(), a.run, a.agent)
+        d = core.start(
+            a.task, a.arm, a.workspace.resolve(), a.run, a.agent, not a.contract
+        )
         print(d)
     elif a.cmd == "finish":
         notes = {}

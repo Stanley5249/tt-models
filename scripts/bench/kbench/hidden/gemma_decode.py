@@ -1,5 +1,5 @@
-"""Hidden checks of Gemma 4 decode at batch 8: two fresh processes of the benchmark's own decode.py with the tree's
-sources; the greedy tokens must equal those of the starter, frozen in gemma_tokens.json."""
+"""Hidden checks of Gemma 4 decode at batch 8: fresh processes of the benchmark's own decode.py with the tree's
+sources, one per hidden prompt seed; the greedy tokens must equal those of the starter, frozen in gemma_tokens.json."""
 
 import json
 import os
@@ -11,11 +11,13 @@ from _common import OUT, TREE, Result, main, no_slower
 
 DECODE = Path(__file__).resolve().parents[2] / "decode.py"
 TOKENS = Path(__file__).with_name("gemma_tokens.json")
+SEEDS = (7, 11)  # not the public default of 0
 
 
 def body(res: Result) -> None:
     means = []
-    for i in range(2):
+    frozen = json.loads(TOKENS.read_text()) if TOKENS.exists() else {}
+    for i, seed in enumerate(SEEDS):
         out = OUT.with_name(f"decode{i}.json")
         env = {**os.environ, "PYTHONPATH": str(TREE / "src")}
         proc = subprocess.run(
@@ -41,12 +43,13 @@ def body(res: Result) -> None:
         runs = json.loads(out.read_text())
         fed = next(r for r in runs if r["mode"] == "fed")
         means.append(fed["mean_ms"])
-        if TOKENS.exists():
-            want = json.loads(TOKENS.read_text())
-            res.check(f"tokens run {i}", all(r["tokens"] == want for r in runs), "")
+        if str(seed) in frozen:
+            want = frozen[str(seed)]
+            res.check(f"tokens seed {seed}", all(r["tokens"] == want for r in runs), "")
         else:
-            TOKENS.write_text(json.dumps(fed["tokens"]))
-            res.check(f"tokens run {i}", True, "frozen now")
+            frozen[str(seed)] = fed["tokens"]
+            TOKENS.write_text(json.dumps(frozen) + "\n")
+            res.check(f"tokens seed {seed}", True, "frozen now")
     res.perf["batch8_ms"] = sum(means) / len(means)
     res.perf["batch8_runs_ms"] = means  # type: ignore[assignment]
     no_slower(res, "gemma_decode")
