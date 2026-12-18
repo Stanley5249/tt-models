@@ -62,6 +62,8 @@ Each task gets one base run and one tools run under the deadline protocol. The a
 
 One pair per task cannot separate a tool effect from run-to-run variation. We report these runs as descriptive evidence, not as a test.
 
+We fixed an extension on 2026-12-18 at 14:45, before running it: four more pairs per task, for five in all, to estimate the spread between runs. The extension runs are named `x` and kept apart from the first pairs. Within each task the order flips with every pair, continuing from the first pair. Pairs run task by task in the order `add_norm`, `exchange_stream`, `gemma_decode`. A run that stops for a reason outside the task, such as the provider's credits, is kept in its record and its arm runs again from scratch.
+
 ## Calibration
 
 Each run gave a fresh GPT 6.3 Astra agent, at medium effort and priority tier, the base arm and the one-paragraph prompt from the [guide](../kernel-bench.md#run-an-attempt). We checked the executed model and options of every run in T3 and audited each transcript for reads outside the workspace. The first five runs used the contract protocol, which stops at the contract. We then switched to the deadline protocol because stopping early hides any effect a tool could have on later iterations.
