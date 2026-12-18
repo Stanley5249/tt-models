@@ -14,7 +14,7 @@ The [experiment record](experiments/2026-12-18-kernel-bench.md) has the calibrat
 | `pair_reduce_bfp8` | Let the prefill all-reduce take BFP8 partials, so the Ethernet transfer halves. | multi-chip, data format | at most 525 us for 1024 x 2048 |
 | `convolve_prefill` | Speed up Inkling's causal convolution for prefill, keeping its state and snapshots. | data movement, stateful | at most 430 us per 512-row pass |
 | `exchange_stream` | Speed up the decode exchange of partial sums between the chips at 8 rows. | multi-chip, data movement | at most 81 us at 8 rows, no other row count slower |
-| `gemma_decode` | Find time in Gemma 4 decode at batch 8 with the same greedy tokens. | diagnosis, full model | at most 19.1 ms per step |
+| `gemma_decode` | Find time in Gemma 4 decode at batch 8 with the same greedy tokens. | diagnosis, full model | at most 18.05 ms per step |
 | `wide_softmax` | Write a softmax over rows of up to 131072 values, much faster than `ttnn.softmax`. | new kernel, multi-core | at most 600 us at width 65536 |
 
 Four tasks start from the tree before a past optimization of this project: [`9f52319`][exchange], [`1e4d344`][bfp8], [`947bb78`][conv] and [`52e1968`][depth]. Their commits are the reference solutions. `chip_sum_fix` and `row_softmax` come from the [first pilot][pilot]. `add_norm`, `row_softmax` and `wide_softmax` have no solution in the project's history, and their contracts come from the library ops they replace.

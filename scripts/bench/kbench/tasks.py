@@ -317,8 +317,22 @@ way the grader does. The grader repeats the state checks with other lanes, chann
 READ_DEPTH_COMMIT = "52e1968"
 
 
+# The BF16 checkpoint, so that the QAT weights are no longer needed. Its snapshot
+# path differs from the QAT revision, so cache_name gives it its own weight cache.
+GEMMA_MODEL = "google/gemma-4-26B-A4B-it"
+
+
+def use_bf16_gemma(ws: Path) -> None:
+    sub(
+        ws / "src/tt_models/models/gemma4/checkpoint.py",
+        'DEFAULT_MODEL = "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized"',
+        f'DEFAULT_MODEL = "{GEMMA_MODEL}"',
+    )
+
+
 def setup_gemma_decode(ws: Path) -> None:
     revert(ws, READ_DEPTH_COMMIT)
+    use_bf16_gemma(ws)
 
 
 GEMMA_DECODE = Task(
@@ -332,10 +346,10 @@ GEMMA_DECODE = Task(
     ),
     budget_min=15,
     public_test="scripts/bench/decode.py",
-    perf=Perf("batch8_ms", starter=19.55, target=19.1, noise=0.012, unit="ms"),
+    perf=Perf("batch8_ms", starter=18.49, target=18.05, noise=0.015, unit="ms"),
     grade_timeout_s=1200,
     brief="""
-Gemma 4 26B-A4B decodes on the N300 with the programs under `src/tt_models/common/ops/` and
+Gemma 4 26B-A4B, the BF16 checkpoint, decodes on the N300 with the programs under `src/tt_models/common/ops/` and
 `src/tt_models/models/gemma4/`. Make a decode step at batch 8 faster.
 
 `./tt python scripts/bench/decode.py --batches 8 --steps 100` prints the step time; the grader runs it in fresh processes

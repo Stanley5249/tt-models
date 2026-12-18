@@ -48,7 +48,7 @@ Each contract closes three quarters of the gap between starter and reference, so
 
 The convolution checks also found a bug in our first grader: it placed a pass at a row its prefill parts did not allow. The exchange grader first packed rows of short tiles in the wrong face order. Both were grader faults that `check` exposed because the reference failed.
 
-The first `gemma_decode` grader used the prompt seed that the public script also uses. Calibration run c05 tuned on that seed, so we moved the grader to seeds 7 and 11, regraded c05 and raised the contract from 19.0 to 19.1 ms to match the reference on the new seeds. The table shows the hidden seeds.
+The first `gemma_decode` grader used the prompt seed that the public script also uses. Calibration run c05 tuned on that seed, so we moved the grader to seeds 7 and 11, regraded c05 and raised the contract from 19.0 to 19.1 ms to match the reference on the new seeds. The table shows the hidden seeds. Before the comparison reached `gemma_decode`, we moved the task to the BF16 checkpoint `google/gemma-4-26B-A4B-it` so that the QAT weights could be deleted. On BF16 the starter took 18.36 to 18.62 ms over three fresh grades (mean 18.49) and the reference 17.90 to 17.91 ms. The old 19.1 ms contract would pass the unchanged starter, so the same rule gives a new contract of 18.05 ms with a noise of 1.5%. Calibration run c05 used the QAT checkpoint and its old contract.
 
 ## Protocol
 
