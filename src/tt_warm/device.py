@@ -7,6 +7,7 @@ DRAM.
 
 import functools
 import gc
+import json
 import os
 import threading
 from collections.abc import Callable
@@ -64,6 +65,7 @@ class Resident:
         self.managers: list[Any] = []
         self.base: dict[str, int] = {}
         self.frozen: dict[str, str] = {}
+        self.hang = 0.0
         self.stats = Stats()
         self.cores = os.sched_getaffinity(0)
         self.core = max(self.cores, key=_speed)
@@ -114,6 +116,10 @@ class Resident:
             local = path.is_absolute() and path.is_file()
             self.frozen[source] = str(kernels.freeze(path)) if local else source
             self.stats.kernels.add(self.frozen[source])
+            if local:
+                # A hang report names the source, not the copy, see `tt_warm.hang`.
+                with self.marker.with_name("kernels.jsonl").open("a") as file:
+                    file.write(json.dumps([self.frozen[source], source]) + "\n")
         return self.frozen[source]
 
     def _set_fabric(self, *args: Any, **kwargs: Any) -> None:
@@ -136,7 +142,14 @@ class Resident:
         self.options, self.fabric = options, self.wanted_fabric
         self.base = self._allocated()
         self.reader = _busiest(lambda: ttnn.synchronize_device(self.mesh))
+        self.watch(self.hang)
         return self.mesh
+
+    def watch(self, seconds: float) -> None:
+        """Count a program as hung after `seconds` without progress, 0 for never. See `tt_warm.hang`."""
+        self.hang = seconds
+        if self.mesh is not None:
+            ttnn.device.SetOperationTimeoutSeconds(self.mesh, seconds)
 
     def _close(self, mesh: Any) -> None:
         if mesh is self.mesh:

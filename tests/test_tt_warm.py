@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tt_warm import client, deadline, decide, kernels
+from tt_warm import client, deadline, decide, hang, kernels
 from tt_warm.compare import Comparison
 from tt_warm.interpreter import Interpreter
 from tt_warm.variants import EditError, Variant, grid, make
@@ -309,3 +309,50 @@ def test_a_deadline_waits_for_the_earliest_end(monkeypatch: pytest.MonkeyPatch):
     deadline.cancel("first")
     deadline.cancel("second")
     assert armed == [8, 3, 8, None]
+
+
+# -- hang reports ------------------------------------------------------------------
+
+TRIAGE = """dump_callstacks.py:
+  Device 0: eth [1-6 (e0,9)]: erisc: PC 0xFFC01558 was not in range of any provided ELF files.
+Dev,Loc,RiscV,NEO,Kernel ID,Kernel Name,Subdevice,Go Message,Preload,Waypoint,PC,Kernel Callstack
+0,"1-1 (0,0)",trisc0,N/A,164,k_compute,0,GO,True,X,0x196c4,"\\n#0 0x000196C4 in ckernel::reg_read () at ./ckernel.h 433:5\\n#1 ckernel::cb_wait_front () at ./cb_api.h 44:59\\n#2 kernel_main () at COPY 2:22\\n#3 run_kernel () at ./trisc.cc 1:1"
+0,"2-1 (1,0)",trisc0,N/A,164,k_compute,0,GO,True,X,0x196d0,"\\n#0 0x000196D0 in llk_wait_tiles () at ./llk_io_unpack.h 80:53\\n#1 ckernel::cb_wait_front () at ./cb_api.h 44:59\\n#2 kernel_main () at COPY 2:22"
+0,"1-1 (0,0)",ncrisc,N/A,162,k_reader,0,GO,True,X,0x5b20,"\\n#0 0x00005B20 in wait_for_brisc_notification () at ./ncrisc.cc 1:1"
+
+dump_circular_buffers.py:
+Dev,Loc,CB,Kind,Address,Size,Page Size,Size (pages),Pushed,Popped,Occupancy
+0,"1-1 (0,0)",1,local,0x3da60,8192,2048,4,4,0,4
+0,"1-1 (0,0)",2,local,0x3fa60,320,320,1,0,0,0
+0,"2-1 (1,0)",1,local,0x3da60,8192,2048,4,4,0,4
+"""
+
+
+def test_a_hang_report_names_the_source_line(tmp_path: Path):
+    copy = tmp_path / "tt-warm/kernels/0123/copy.cpp"
+    copy.parent.mkdir(parents=True)
+    copy.write_text("void kernel_main() {\n    cb_wait_front(CB_TAPS, TAPS + 1);\n}\n")
+    tables = hang._sections(TRIAGE.replace("COPY", str(copy)))
+    sources = {hang._key(str(copy)): (str(copy), "src/k_compute.cpp")}
+    waits = hang.waits(tables["dump_callstacks"], sources)
+    assert [(w.kernel, w.where, w.line, len(w.cores)) for w in waits] == [
+        (
+            "k_compute",
+            "src/k_compute.cpp:2 in cb_wait_front",
+            "cb_wait_front(CB_TAPS, TAPS + 1);",
+            2,
+        ),
+        (
+            "k_reader",
+            "outside a kernel, in wait_for_brisc_notification: finished, or not started",
+            "",
+            1,
+        ),
+    ]
+    buffers = hang.buffers(tables["dump_circular_buffers"])
+    assert buffers == [
+        (
+            "CB 1 holds 4 of 4 pages (4 pushed, 0 popped)",
+            ["0:1-1 (0,0)", "0:2-1 (1,0)"],
+        )
+    ]

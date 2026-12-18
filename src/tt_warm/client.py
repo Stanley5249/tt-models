@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from tt_warm import hang
 from tt_warm.deadline import GRACE
 
 # Installed packages read these when they are imported, and they stay imported.
@@ -205,6 +206,7 @@ def worker() -> socket.socket:
         with (home() / "log").open("a") as log:
             process = subprocess.Popen(  # noqa: S603
                 [sys.executable, "-P", "-m", "tt_warm.worker", str(home() / "socket")],
+                env=os.environ | hang_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=log,
@@ -219,6 +221,16 @@ def worker() -> socket.socket:
         return client
 
 
+def hang_env() -> dict[str, str]:
+    """What tt-metal reads at start to report a hung program, see `tt_warm.hang`. Each run sets its own limit."""
+    env = {
+        "TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE": hang.command(home() / "hang")
+    }
+    # Without a limit at start, the first wait may not watch for progress.
+    env.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", str(hang.SECONDS))
+    return {k: os.environ.get(k, v) for k, v in env.items()}
+
+
 LATE = 124  # the exit code of a command that its time limit ended, as for `timeout`
 
 
@@ -229,7 +241,8 @@ def run(
     files: tuple[int, int, int] = (0, 1, 2),
 ) -> int:
     """Run a command in the worker and return its exit code."""
-    env = dict(os.environ) | (env or {})
+    # The worker runs each command in the command's environment, and tt-metal reads its own at the first open.
+    env = dict(os.environ) | hang_env() | (env or {})
     message = {"do": "run", "argv": argv, "cwd": str(Path.cwd()), "env": env}
     answer: dict[str, Any] = {}
     for _ in range(5):  # a worker that cannot start dies every time

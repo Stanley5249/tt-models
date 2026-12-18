@@ -43,6 +43,11 @@ dev = [
   "pytest>=9.2.0,<10",
   "ruff>=0.17.6,<0.18",
   "safetensors>=0.8,<1",
+  # tt-triage, which the ttnn wheel ships, reads the cores of a hung program.
+  # Keep these at the versions of its requirements.txt.
+  "pycapnp==2.0.0",
+  "tt-exalens==0.4.1",
+  "tt-umd==0.9.12",
 ]
 
 [build-system]

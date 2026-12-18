@@ -62,7 +62,21 @@ All variants must take the same steps on the same inputs. Feed the model fixed t
 
 - **Timing.** `tt-warm` puts the host thread and TTNN's reader on one fast core. Runs of the same code then differ by about 0.001 ms on Gemma 4 and 0.02 ms on Inkling 2, against 0.1 ms or more in plain processes. Absolute times therefore differ a little from those of a plain process or a server. Compare only times from `tt-warm`.
 - **Isolation.** After each command, traces, sub-devices and programs are removed. If device memory is still in use, the next command gets a new process. A checksum over all weights detects a command that wrote to them. That command fails with exit code 70.
-- **Failures.** After a crash or a hang, the next command resets the card and starts a new process, which takes about 25 s. A command that hangs ends after `--timeout` and 10 s more. Without a timeout, the next client ends a process that has not answered for 5 minutes. Give commands that may hang a `--timeout`.
+- **Hangs.** A program whose cores make no progress for 10 s counts as hung. Set another limit with `TT_WARM_HANG=3`, or `0` for none. tt-metal then runs tt-triage while the cores still wait, the command ends, and `tt-warm` prints where the cores wait, by kernel, RISC-V and source line, and which circular buffers hold pages:
+
+  ```text
+  tt-warm: a program hung, see /run/user/1000/tt-warm/hang/report.json, so the next command gets a new process
+  running: op 8 GenericOpDeviceOperation on 16 cores
+  where the cores wait:
+    sum_add_compute trisc0, 16 cores: model/try1/src/.../kernels/sum_add_compute.cpp:12 in cb_wait_front
+        cb_wait_front(1, 1);
+    sum_add_reader ncrisc, 16 cores: outside a kernel, in wait_for_brisc_notification: finished, or not started
+  circular buffers that hold pages:
+    16 cores: CB 1 holds 0 of 8 pages (8 pushed, 8 popped); CB 2 holds 0 of 8 pages (8 pushed, 8 popped)
+  ```
+
+  Here the compute kernel waits for a ninth page that the reader, which has finished, never pushed. The op that waited raises in the script, so its traceback names the Python call. The raw output of tt-triage stays beside the report.
+- **Failures.** After a crash or a hang, the next command resets the card and starts a new process, which takes about 14 s. A command that hangs on the host ends after `--timeout` and 10 s more. Without a timeout, the next client ends a process that has not answered for 5 minutes.
 
 Use a new process (`tt-warm run --fresh`) for the final numbers of a record and for start-up time. A profiler must set up the device itself, so it needs `tt-warm stop` first. Profile only the variant that you want to understand.
 

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tt_warm import CorruptError, deadline
+from tt_warm import CorruptError, deadline, hang
 from tt_warm.client import users
 
 IDLE = float(os.environ.get("TT_WARM_IDLE_SECONDS", "900"))
@@ -127,6 +127,20 @@ class Worker:
             before = now
         return None
 
+    def _interrupt_after_hang(
+        self, job: Job, report: Path, started: float, stop: threading.Event
+    ) -> None:
+        """End a command once a program of it hung: every later wait for the device would time out as well."""
+        while not stop.wait(0.2):
+            if report.exists() and report.stat().st_mtime >= started:
+                with self.lock:
+                    if self.current is job:
+                        deadline.start("interrupt")
+                        signal.pthread_kill(
+                            threading.main_thread().ident or 0, signal.SIGINT
+                        )
+                return
+
     def _run(self, job: Job, resident: Any, interpreter: Any) -> bool:
         """Run a command. Returns whether this process can run another one."""
         with self.lock:
@@ -136,28 +150,46 @@ class Worker:
         with contextlib.suppress(OSError):  # the client may be gone
             _send(job.client, {"begin": True})
         begin = time.perf_counter()
+        started = time.time()
         resident.begin()
+        resident.watch(float(job.request["env"].get("TT_WARM_HANG", hang.SECONDS)))
+        report = self.address.with_name("hang") / hang.REPORT
+        stop = threading.Event()
+        threading.Thread(
+            target=self._interrupt_after_hang,
+            args=(job, report, started, stop),
+            name="tt-warm",
+            daemon=True,
+        ).start()
         with _terminal(job.files):
             try:
                 code = interpreter.run(job.request)
             finally:
+                stop.set()
                 with self.lock:
                     self.current = None
             # The command has ended, so its cleanup gets its own time.
             deadline.cancel("interrupt")
             deadline.start("cleanup")
             ran = time.perf_counter()
-            problem = ""
-            try:
-                interpreter.clean()
-                resident.end()
-            except CorruptError as error:
-                problem, code = str(error), 70
-            except Exception as error:  # noqa: BLE001, any of them makes this process useless
-                problem = str(error).splitlines()[0]
+            problem = summary = ""
+            if report.exists() and report.stat().st_mtime >= started:
+                # The cores still wait, and every wait for them would hang. Only a reset ends them.
+                summary = json.loads(report.read_text())["summary"]
+                problem, code = f"a program hung, see {report}", code or 1
+            else:
+                try:
+                    interpreter.clean()
+                    resident.end()
+                except CorruptError as error:
+                    problem, code = str(error), 70
+                except Exception as error:  # noqa: BLE001, any of them makes this process useless
+                    problem = str(error).splitlines()[0]
             deadline.cancel("cleanup")
         if problem:
             problem += ", so the next command gets a new process"
+        if summary:
+            problem += "\n" + summary
         stats = resident.stats
         answer = {
             "code": code,
@@ -175,6 +207,9 @@ class Worker:
         with contextlib.suppress(OSError):  # the client may be gone
             _send(job.client, answer)
         job.client.close()
+        if summary:
+            # Closing the mesh would wait for the hung cores. The next worker resets the card.
+            os._exit(1)
         return not problem
 
 
