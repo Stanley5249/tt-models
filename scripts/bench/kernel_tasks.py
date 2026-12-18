@@ -251,6 +251,80 @@ def add_norm(ws: Path) -> str:
     return "tests/test_add_norm.py"
 
 
+ROW_SOFTMAX_STUB = """\"\"\"The softmax of each row of a tile tensor, in one program.\"\"\"
+
+import ttnn
+
+
+def row_softmax(
+    x: ttnn.Tensor,
+    scale: float,
+    memory: ttnn.MemoryConfig = ttnn.L1_MEMORY_CONFIG,
+) -> ttnn.Tensor:
+    \"\"\"softmax(x * scale) over the last dimension of a bf16 tile tensor [1, 1, T <= 32, W], with one `ttnn.generic_op`.
+
+    Rows may hold values far above 88, where exp overflows. The output is a bf16 tile tensor in `memory`.
+    \"\"\"
+    raise NotImplementedError
+"""
+
+ROW_SOFTMAX_TEST = """\"\"\"Device check of `row_softmax`.\"\"\"
+
+import pytest
+import torch
+import ttnn
+from ttnn.decorators import FastOperation
+
+from tt_models.common.ops.row_softmax import row_softmax
+
+pytestmark = pytest.mark.device
+ALLOWED = {"ttnn.generic_op", "ttnn.allocate_tensor_on_device"}
+
+
+@pytest.mark.parametrize("width", [2048, 2880, 1536])
+@pytest.mark.parametrize("rows", [32, 8])
+def test_row_softmax(mesh: ttnn.MeshDevice, monkeypatch: pytest.MonkeyPatch, width: int, rows: int):
+    g = torch.Generator().manual_seed(width + rows)
+    spread = torch.linspace(0.5, 40, 32)[:rows].reshape(1, 1, rows, 1)
+    x = (torch.randn(1, 1, rows, width, generator=g) * spread + 20).bfloat16()
+    scale = 0.5
+    tx = ttnn.from_torch(
+        x,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    called: list[str] = []
+    real = FastOperation.__call__
+
+    def counted(self: FastOperation, *args: object, **kwargs: object) -> object:
+        called.append(self.python_fully_qualified_name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(FastOperation, "__call__", counted)
+    out = row_softmax(tx, scale, ttnn.DRAM_MEMORY_CONFIG)
+    monkeypatch.undo()
+    assert called.count("ttnn.generic_op") == 1, called
+    assert set(called) <= ALLOWED, called
+
+    got = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
+    want = torch.softmax(x.float() * scale, -1)
+    assert list(got.shape) == [1, 1, rows, width]
+    assert torch.all((got - want).abs() <= 0.05 * want + 1e-3 * want.amax(-1, keepdim=True))
+    assert torch.all((got - want).abs().sum(-1) <= 0.04)
+    assert torch.allclose(got.sum(-1), torch.ones(1, 1, rows), atol=0.02)
+"""
+
+
+def row_softmax(ws: Path) -> str:
+    """No faults and no softmax op to adapt: write the op. `ttnn.softmax` meets the test's tolerance."""
+    (ws / OPS / "row_softmax.py").write_text(ROW_SOFTMAX_STUB)
+    (ws / "tests/test_row_softmax.py").write_text(ROW_SOFTMAX_TEST)
+    return "tests/test_row_softmax.py"
+
+
 def run(*argv: str, **options: Any) -> subprocess.CompletedProcess[bytes]:
     """Run a program of the workstation, such as git or tar."""
     return subprocess.run(  # noqa: S603
@@ -258,7 +332,12 @@ def run(*argv: str, **options: Any) -> subprocess.CompletedProcess[bytes]:
     )
 
 
-TASKS = {"chip_sum": chip_sum, "row_norm": row_norm, "add_norm": add_norm}
+TASKS = {
+    "chip_sum": chip_sum,
+    "row_norm": row_norm,
+    "add_norm": add_norm,
+    "row_softmax": row_softmax,
+}
 
 
 def main() -> None:
