@@ -171,3 +171,14 @@ def test_explain_accepts_rounding():
     got[0, 0, 5, 7] = float("nan")
     with pytest.raises(AssertionError, match="NaN"):
         assert_close(got, want)
+
+
+def test_explain_finds_a_factor_per_row():
+    x = _expected()[:1]
+    want = x * torch.rsqrt(x.square().mean(-1, keepdim=True))
+    wrong = x.square().mean(-1, keepdim=True)
+    wrong[..., 16:32, :] *= 4
+    wrong[..., 32:, :] *= 9
+    text = explain(x * torch.rsqrt(wrong), want).text()
+    assert "each wrong row is the expected row times a factor of its own" in text
+    assert "rows 16-23: 0.5;" in text

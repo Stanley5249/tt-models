@@ -274,20 +274,10 @@ def _patterns(
         out.append(
             f"{n} tiles hold the expected tile ({dr:+d}, {dc:+d}) tiles away: tile (r, c) holds (r{dr:+d}, c{dc:+d})"
         )
-    # One factor for all wrong values.
-    sel = bad.bool() & g.isfinite() & w.isfinite()
     small = counts[SMALL] == wrong_tiles
-    if int(sel.sum()) > 8 and not small:
-        x, y = w[sel], g[sel]
-        if float(x.square().sum()) > 0:
-            alpha = float((x * y).sum() / x.square().sum())
-            rest = float((y - alpha * x).norm() / (y.norm() + 1e-30))
-            if rest < 0.02 and abs(alpha) < 0.02:
-                out.append("the wrong values are zero")
-            elif rest < 0.02 and abs(alpha - 1) > 0.02:
-                out.append(f"the wrong values are {alpha:.4g} times the expected ones")
-            elif rest < 0.02 and abs(alpha + 1) < 0.02:
-                out.append("the wrong values have the opposite sign")
+    if not small:
+        out += _scale(g, w, bad)
+        out += _factors(g, w, bad, "row", -1) + _factors(g, w, bad, "column", -2)
     if small and wrong_tiles:
         out.append(
             "every difference is small and spread out: rounding, math fidelity, a data format or the order of a sum"
@@ -302,6 +292,66 @@ def _patterns(
                 f"right in planes {_ranges(good)} of {planes}, which index the dimensions {lead}"
             )
     return out
+
+
+def _scale(g: torch.Tensor, w: torch.Tensor, bad: torch.Tensor) -> list[str]:
+    """One factor for all wrong values."""
+    sel = bad.bool() & g.isfinite() & w.isfinite()
+    x, y = w[sel], g[sel]
+    if int(sel.sum()) <= 8 or float(x.square().sum()) == 0:
+        return []
+    alpha = float((x * y).sum() / x.square().sum())
+    rest = float((y - alpha * x).norm() / (y.norm() + 1e-30))
+    if rest >= 0.02:
+        return []
+    if abs(alpha) < 0.02:
+        return ["the wrong values are zero"]
+    if abs(alpha + 1) < 0.02:
+        return ["the wrong values have the opposite sign"]
+    if abs(alpha - 1) > 0.02:
+        return [f"the wrong values are {alpha:.4g} times the expected ones"]
+    return []
+
+
+def _factors(
+    g: torch.Tensor, w: torch.Tensor, bad: torch.Tensor, what: str, over: int
+) -> list[str]:
+    """Whether each wrong row (or column) is its expected row times a factor of its own, as a wrong statistic of a
+    norm or a softmax makes it. `over` is the dimension along a row (-1) or a column (-2)."""
+    wrong = bad.any(dim=over)
+    if int(wrong.sum()) < 2:
+        return []
+    ok_g, ok_w = g.nan_to_num(), w.nan_to_num()
+    norm = ok_w.square().sum(dim=over)
+    alpha = (ok_g * ok_w).sum(dim=over) / norm.clamp_min(1e-30)
+    rest = (ok_g - alpha.unsqueeze(over) * ok_w).norm(dim=over) / ok_g.norm(
+        dim=over
+    ).clamp_min(1e-30)
+    fits = (rest < 0.02) & (norm > 0) & g.isfinite().all(dim=over)
+    if not bool(fits[wrong].all()):
+        return []
+    factors = alpha[wrong]
+    if float(factors.max() - factors.min()) < 0.02 * float(factors.abs().max()):
+        return []  # one factor for all, said above
+    # The factors of the first plane that has wrong ones, by groups of 8.
+    plane = int(torch.nonzero(wrong.reshape(wrong.shape[0], -1).any(1))[0])
+    groups = []
+    for start in range(0, wrong.shape[1], 8):
+        sel = wrong[plane, start : start + 8]
+        if bool(sel.any()):
+            f = alpha[plane, start : start + 8][sel]
+            low, high = float(f.min()), float(f.max())
+            span = f"{low:.3g}" if low == high else f"{low:.3g} to {high:.3g}"
+            groups.append(
+                f"{what}s {start}-{min(start + 8, wrong.shape[1]) - 1}: {span}"
+            )
+    more = f"; ... {len(groups) - 8} more groups" if len(groups) > 8 else ""
+    return [
+        f"each wrong {what} is the expected {what} times a factor of its own, as from a wrong sum, scale or "
+        f"normalization per {what}. Factors in plane {plane}: "
+        + "; ".join(groups[:8])
+        + more
+    ]
 
 
 def _bands(share: torch.Tensor, what: str) -> list[str]:
