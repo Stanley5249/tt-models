@@ -182,6 +182,7 @@ def _marks(
     )
     planes, tr, tc = gb.shape[:3]
     flat_w = wb.reshape(planes, tr * tc, -1)
+    stats = [_stats(flat_w[p]) for p in range(planes)]
     out = [[[RIGHT] * tc for _ in range(tr)] for _ in range(planes)]
     offsets: Counter[tuple[int, int]] = Counter()
     for p in range(planes):
@@ -205,7 +206,9 @@ def _marks(
                     and (((gt.T - wt).abs() <= lb[p, r, c]) | ~valid).all()
                 ):
                     mark = FLIPPED
-                elif (i := _found(gt, flat_w[p], (r, c), tc, lb[p, r, c])) is not None:
+                elif (
+                    i := _found(gt, flat_w[p], stats[p], (r, c), tc, lb[p, r, c])
+                ) is not None:
                     mark = MOVED
                     offsets[(i // tc - r, i % tc - c)] += 1
                 else:
@@ -214,21 +217,35 @@ def _marks(
     return out, offsets
 
 
+def _stats(tiles: torch.Tensor) -> torch.Tensor:
+    """[N, E] -> [N, 2]: the mean and the root mean square of each tile, NaN read as 0."""
+    x = tiles.nan_to_num(nan=0.0)
+    return torch.stack([x.mean(1), x.square().mean(1).sqrt()], 1)
+
+
 def _found(
     gt: torch.Tensor,
     tiles: torch.Tensor,
+    stats: torch.Tensor,
     own: tuple[int, int],
     tc: int,
     limit: torch.Tensor,
 ) -> int | None:
-    """The index of a tile of the expected plane that `gt` equals, other than its own."""
-    if tiles.shape[0] > 4096:
-        return None
-    d = (tiles - gt.reshape(1, -1)).abs().nan_to_num(nan=0.0)
-    close = (d <= limit.reshape(1, -1).nan_to_num(nan=math.inf)).all(dim=1)
-    close[own[0] * tc + own[1]] = False
-    hits = torch.nonzero(close).flatten()
-    return int(hits[0]) if hits.numel() else None
+    """The index of a tile of the expected plane that `gt` equals, other than its own.
+
+    Equal tiles have close means and root mean squares, so only those few are compared value by value.
+    """
+    mine = _stats(gt.reshape(1, -1))
+    slack = float(limit.nan_to_num(nan=0.0).mean()) + 1e-12
+    distance = (stats - mine).abs().amax(1)
+    distance[own[0] * tc + own[1]] = math.inf
+    flat = gt.reshape(-1)
+    bound = limit.reshape(-1).nan_to_num(nan=math.inf)
+    nearest = torch.argsort(distance)[:8]
+    for i in nearest[distance[nearest] <= slack].tolist():
+        if bool(((tiles[i] - flat).abs().nan_to_num(nan=0.0) <= bound).all()):
+            return int(i)
+    return None
 
 
 def _patterns(
