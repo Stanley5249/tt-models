@@ -1,0 +1,5 @@
+{
+  "exchange_stream": { "rows1_us": 73.7, "rows4_us": 81.1, "rows16_us": 107.1, "rows32_us": 154.5 },
+  "pair_reduce_bfp8": { "bf16_1024x2048_us": 856.0 },
+  "chip_sum_fix": { "1024x2048_us": 856.0 }
+}

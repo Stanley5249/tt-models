@@ -104,12 +104,25 @@ default = ["dev"]
 [tool.pyrefly]
 preset = "strict"
 project-includes = ["src", "scripts", "tests"]
-project-excludes = ["scripts/serve/tasks"]
+# The benchmark's checks and public scripts run against task workspaces, whose modules this tree lacks.
+project-excludes = [
+  "scripts/serve/tasks",
+  "scripts/bench/kbench/hidden",
+  "scripts/bench/kbench/public",
+]
 # ttnn registers its ops at import time, so static analysis sees few of its
 # attributes; treat it as untyped rather than report every op.
 replace-imports-with-any = ["ttnn"]
 # Resolve local helpers the same way scripts and pytest do.
-search-path = ["src", "scripts", "scripts/accuracy", "scripts/bench", "scripts/serve", "tests"]
+search-path = [
+  "src",
+  "scripts",
+  "scripts/accuracy",
+  "scripts/bench",
+  "scripts/bench/kbench",
+  "scripts/serve",
+  "tests",
+]
 
 [tool.pytest.ini_options]
 addopts = "-m 'not device and not server'"
@@ -170,6 +183,8 @@ convention = "google"
 "tests/serve/**" = ["T201"] # the checks report each comparison as it runs
 # The timed lambdas run within their own loop iteration.
 "scripts/kernels/*" = ["B023"]
+# The benchmark runs git, tar, pixi and tt-smi, and its checks call closures at once.
+"scripts/bench/kbench/**" = ["B023", "S603", "S607", "PLW1510", "PLR0912", "TC002", "TC003"]
 
 [tool.ruff.format]
 line-ending = "lf"
