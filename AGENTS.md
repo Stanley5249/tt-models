@@ -26,7 +26,7 @@ Make the baseline from `main` with a worktree and `--src .agents/worktrees/basel
 
 ## Optimization
 
-Collect every idea for a program or a step first, then test all of them with one [`tt-warm compare`](docs/tt-warm.md#compare-many-ideas-with-one-command). It blocks until the verdicts are known, so you need no polling. Read `tt-warm history` before you repeat an idea.
+Collect every idea for a program or a step first, then test all of them with one [`tt-warm compare`](docs/tt-warm.md#compare-many-ideas-with-one-command). It blocks until the verdicts are known, so you need no polling. Check the experiment records before you repeat an idea.
 
 ## Configuration
 

@@ -5,7 +5,6 @@
 ```sh
 pixi run tt-warm run scripts/bench/steps.py inkling2 --rows 8
 pixi run tt-warm run -m pytest -q -m device
-pixi run tt-warm serve Qwen/Qwen4-35B-A3B --port 8000
 ```
 
 `--tree model/try1` runs the sources of another checkout. Scripts need no changes. Each one starts with its own arguments, environment, folder and freshly imported sources, so edits of Python files and kernels always count. The first command starts the process. It ends after 15 minutes without work, or 2 s after another program asks for the card while it is idle. `tt-warm stop` ends it after the commands that wait for it.
@@ -15,7 +14,7 @@ pixi run tt-warm serve Qwen/Qwen4-35B-A3B --port 8000
 `tt-warm compare` copies `src`, applies one change per variant, runs all of them and prints verdicts. Put every idea that you have into one command instead of testing them one by one.
 
 ```sh
-pixi run tt-warm compare --note "how far to read ahead" \
+pixi run tt-warm compare \
     --grid 'ff_reader.cpp:kDepth = 3=>kDepth = {}' 2 4 5 \
     --try no-barrier no-barrier.patch \
     --try both 'ff_reader.cpp:kDepth = 3=>kDepth = 4' 'routes.py:STEPS = 40000=>STEPS = 80000' \
@@ -38,8 +37,6 @@ The result has one row per variant:
 | `failed`           | The note has the first error. Cases that ended before it have rows.   |
 
 `OUTPUT DIFFERS` means that the steps computed something else than the base, so the change also affects the results.
-
-Every comparison is stored with its diffs. Look there before you test an idea: `tt-warm history WORD...` prints those that contain all words, and `--diffs` adds the changes.
 
 ### Use your own benchmark
 
@@ -94,10 +91,10 @@ A run in a new process spends its time on imports, the mesh, weights and kernels
 
 Programs and traces do not stay, because their addresses depend on everything allocated before them.
 
-vLLM starts its engine as a child process. Under `tt-warm serve`, that child asks the `tt-warm` process to run the engine.
-
 ## What it leaves out
 
 These were part of `tt-warm` or next to it until December 2026. The branch `feat/kernel-bench` keeps their code.
 
 - **tt-tape.** It recorded every op of a step, compared it with a reference op by op, and replayed one function on saved inputs. Lockstep named the right op for all seven planted faults, but in [blinded tests](experiments/2026-12-18-kernel-tape.md#blinded-test-find-the-change-that-breaks-the-outputs) agents found the bug as fast by reverting a suspect line and running one `compare`: 3.6 minutes without it and 4.1 with it. No agent of the [kernel benchmark](experiments/2026-12-18-kernel-bench.md) used it. Replay predicted whole steps with a correlation of 0.78, so every gain still needed `compare`. It was 2,072 lines. To find the op that differs now, compare base, change and a revert of the suspect edit. `OUTPUT DIFFERS` says whether a revert restores the output.
+- **`serve`.** It ran vLLM's engine in the warm process and started a server in 12 to 22 s instead of 25 to 35 s. Servers start a few times per session, so the saving was small, and the hooks into vLLM's process start broke with its internals. Start servers with the [recipes](serving.md).
+- **`history`.** It kept every comparison in one file per machine, and one benchmark run read the notes of the run before it. Write what you tried in the experiment record instead.

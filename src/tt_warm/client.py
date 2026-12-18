@@ -58,8 +58,6 @@ def home() -> Path:
 
 def identity() -> str:
     """What a process reads only when it starts. A command with another one needs a new worker."""
-    if known := os.environ.get("TT_WARM_IDENTITY"):
-        return known
     env = {
         k: v
         for k, v in os.environ.items()

@@ -3,7 +3,6 @@
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -36,7 +35,6 @@ def compare(args: argparse.Namespace, argv: list[str]) -> int:
         sys.exit(f"tt-warm: {error}")
     rows = comparison.rows()
     seconds = time.monotonic() - comparison.started
-    record(comparison, rows, argv, args.note, seconds)
     if args.json:
         print(json.dumps(rows))
     else:
@@ -63,61 +61,6 @@ def table(rows: list[dict[str, Any]]) -> None:
     widths = [max(map(len, column)) for column in zip(*cells, strict=True)]
     for line in cells:
         print("  ".join(c.ljust(w) for c, w in zip(line, widths, strict=True)).rstrip())
-
-
-def history_file() -> Path:
-    """All comparisons on this machine, from every checkout."""
-    state = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
-    return Path(state) / "tt-warm" / "history.jsonl"
-
-
-def record(
-    comparison: Comparison,
-    rows: list[dict[str, Any]],
-    argv: list[str],
-    note: str,
-    seconds: float,
-) -> None:
-    """Keep what was tried, so that nobody has to try it again."""
-    git = [
-        "git",
-        "-C",
-        str(comparison.root),
-        "describe",
-        "--always",
-        "--dirty",
-        "--abbrev=12",
-    ]
-    revision = subprocess.run(git, capture_output=True, text=True, check=False)  # noqa: S603
-    entry = {
-        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "tree": str(comparison.root),
-        "revision": revision.stdout.strip(),
-        "command": argv,
-        "note": note,
-        "seconds": round(seconds),
-        "rows": rows,
-        "diffs": {t.name: t.diff for t in comparison.tried},
-    }
-    history_file().parent.mkdir(parents=True, exist_ok=True)
-    with history_file().open("a", newline="\n") as file:
-        file.write(json.dumps(entry) + "\n")
-
-
-def history(words: list[str], *, diffs: bool) -> None:
-    """Print the comparisons that contain all words."""
-    lines = history_file().read_text().splitlines() if history_file().exists() else []
-    for line in lines:
-        if not all(word.lower() in line.lower() for word in words):
-            continue
-        entry = json.loads(line)
-        print(
-            f"{entry['time']} {entry['revision']} {' '.join(entry['command'])}  {entry['note']}"
-        )
-        table(entry["rows"])
-        if diffs:
-            print("\n".join(entry["diffs"].values()))
-        print()
 
 
 def _least(text: str) -> Least:
@@ -147,10 +90,6 @@ def main() -> int:
     )
     sub.add_argument("-c", nargs=argparse.REMAINDER, metavar="CODE", help="run code")
     sub.add_argument("argv", nargs=argparse.REMAINDER, metavar="SCRIPT ...")
-    sub = commands.add_parser(
-        "serve", help="run `vllm serve` with its engine in the warm process"
-    )
-    sub.add_argument("argv", nargs=argparse.REMAINDER, metavar="VLLM ARGUMENTS")
     sub = commands.add_parser(
         "compare",
         help="time changes of a source tree",
@@ -191,12 +130,8 @@ def main() -> int:
         type=float,
         help="seconds that a run may take (three times the base's and 45 more)",
     )
-    sub.add_argument("--note", default="", help="what you expect, for the history")
     sub.add_argument("--json", action="store_true")
     sub.add_argument("argv", nargs=argparse.REMAINDER, help="-- SCRIPT ARGUMENTS")
-    sub = commands.add_parser("history", help="show what was compared before")
-    sub.add_argument("--diffs", action="store_true")
-    sub.add_argument("words", nargs="*")
     commands.add_parser("stop", help="close the card")
     commands.add_parser("status", help="show what runs")
     args = parser.parse_args()
@@ -206,17 +141,9 @@ def main() -> int:
     if args.command == "status":
         print(json.dumps(client.status()))
         return 0
-    if args.command == "history":
-        history(args.words, diffs=args.diffs)
-        return 0
     argv = args.argv[args.argv[:1] == ["--"] :]
     if args.command == "compare":
         return compare(args, argv) if argv else parser.error("nothing to run")
-    if args.command == "serve":
-        # vLLM and its imports change the environment before they start the engine.
-        os.environ["TT_WARM_IDENTITY"] = client.identity()
-        argv = ["-m", "tt_warm.serving", "serve", *args.argv]
-        os.execv(sys.executable, [sys.executable, *argv])  # noqa: S606
     if args.m or args.c:
         # argparse gives the words after a `--` to `argv`, but they belong to the module or the code.
         rest = ["--", *argv] if args.argv else []

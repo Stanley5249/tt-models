@@ -20,8 +20,8 @@ import weakref
 from pathlib import Path
 from typing import Any
 
-# vLLM's engine leaves these two behind. They wait for messages that never come.
-IDLE_THREADS = ("process_input_sockets", "process_output_sockets", "tt-warm")
+# The worker's own threads.
+IDLE_THREADS = ("tt-warm",)
 
 
 class Interpreter:
