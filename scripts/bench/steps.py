@@ -119,7 +119,7 @@ def main() -> None:
     parser.add_argument(
         "--eager",
         action="store_true",
-        help="enqueue every op in every step instead of replaying a trace, for tt-tape",
+        help="enqueue every op in every step instead of replaying a trace",
     )
     args = parser.parse_args()
     length = args.start + (args.steps + WARMUP + 1) * args.rows

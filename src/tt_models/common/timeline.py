@@ -3,7 +3,7 @@
 tt-metal's flight recorder stores every op with its time. A scope around the code that enqueues
 the ops, or that captures them in a trace, tells which layer they belong to, for every later
 replay of that trace. Without a recorder a scope only keeps its name in `names`, for tools
-such as tt-tape that watch ops as they are enqueued.
+that watch ops as they are enqueued.
 """
 
 from collections.abc import Generator

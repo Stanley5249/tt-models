@@ -95,3 +95,9 @@ A run in a new process spends its time on imports, the mesh, weights and kernels
 Programs and traces do not stay, because their addresses depend on everything allocated before them.
 
 vLLM starts its engine as a child process. Under `tt-warm serve`, that child asks the `tt-warm` process to run the engine.
+
+## What it leaves out
+
+These were part of `tt-warm` or next to it until December 2026. The branch `feat/kernel-bench` keeps their code.
+
+- **tt-tape.** It recorded every op of a step, compared it with a reference op by op, and replayed one function on saved inputs. Lockstep named the right op for all seven planted faults, but in [blinded tests](experiments/2026-12-18-kernel-tape.md#blinded-test-find-the-change-that-breaks-the-outputs) agents found the bug as fast by reverting a suspect line and running one `compare`: 3.6 minutes without it and 4.1 with it. No agent of the [kernel benchmark](experiments/2026-12-18-kernel-bench.md) used it. Replay predicted whole steps with a correlation of 0.78, so every gain still needed `compare`. It was 2,072 lines. To find the op that differs now, compare base, change and a revert of the suspect edit. `OUTPUT DIFFERS` says whether a revert restores the output.

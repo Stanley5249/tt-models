@@ -92,11 +92,6 @@ class DramLinear:
         # K rows per read; a block that is alone on its worker still streams in pieces.
         self.chunk = next(c for c in (22, 16, 11, 8, 4, 2, 1) if self.k_t % c == 0)
 
-    def __reduce__(self) -> tuple[type[DramLinear], tuple[object, ...]]:
-        """Build it again from its arguments, so that a replay of a saved call runs the current `__init__`."""
-        args = (self.place, self.k_t * TILE, self.n, self.cols, self.dtype)
-        return DramLinear, (*args, self.out_dtype, self.exchange, self.uses)
-
     def upload(
         self, loader: WeightLoader, name: str, chips: Callable[[], list[torch.Tensor]]
     ) -> ttnn.Tensor:
