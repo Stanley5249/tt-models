@@ -356,3 +356,20 @@ def test_a_hang_report_names_the_source_line(tmp_path: Path):
             ["0:1-1 (0,0)", "0:2-1 (1,0)"],
         )
     ]
+
+
+def test_a_hang_report_groups_semaphores():
+    rows = [
+        {
+            "Dev": "0",
+            "Loc": f"{x}-1 ({x},0)",
+            "Kind": "program",
+            "Id": "0",
+            "Value": "7",
+            "Initial": "0",
+        }
+        for x in range(3)
+    ]
+    assert hang.semaphores(rows) == [
+        ("semaphore 0 is 7 (set to 0)", [hang._core(r) for r in rows])
+    ]

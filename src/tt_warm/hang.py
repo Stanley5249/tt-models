@@ -23,7 +23,12 @@ from pathlib import Path
 
 # Seconds without progress after which a program counts as hung. A run sets its own with TT_WARM_HANG.
 SECONDS = 10.0
-SCRIPTS = ("dump_callstacks", "dump_circular_buffers", "dump_running_operations")
+SCRIPTS = (
+    "dump_callstacks",
+    "dump_circular_buffers",
+    "dump_semaphores",
+    "dump_running_operations",
+)
 REPORT = "report.json"
 FRAME = re.compile(r"#\d+ (?:0x[0-9A-Fa-f]+ in )?(\S+) \(\) at (\S+) (\d+):\d+")
 
@@ -139,10 +144,39 @@ def buffers(rows: list[dict[str, str]]) -> list[tuple[str, list[str]]]:
     return sorted(patterns.items(), key=lambda p: -len(p[1]))
 
 
+def _core(row: dict[str, str]) -> str:
+    return f"{row.get('Dev', '?')}:{row.get('Loc', '?')}"
+
+
+def semaphores(rows: list[dict[str, str]]) -> list[tuple[str, list[str]]]:
+    """The values of semaphores, as one line per pattern with the cores that share it.
+
+    A program semaphore is shown by its id, a global one, which tt-triage lists only when it changed, by address.
+    """
+    by_core: dict[str, list[str]] = defaultdict(list)
+    for row in rows:
+        kind = row.get("Kind", "")
+        name = (
+            f"semaphore {row.get('Id', '?')}"
+            if kind == "program"
+            else f"global semaphore {row.get('Address', '?')}"
+        )
+        start = row.get("Initial", "")
+        known = f" (set to {start})" if start not in ("", "N/A", "None") else ""
+        by_core[f"{row.get('Dev', '?')}:{row.get('Loc', '?')}"].append(
+            f"{name} is {row.get('Value', '?')}{known}"
+        )
+    patterns: dict[str, list[str]] = defaultdict(list)
+    for core, state in by_core.items():
+        patterns["; ".join(state)].append(core)
+    return sorted(patterns.items(), key=lambda p: -len(p[1]))
+
+
 def summary(
     wait_list: list[Wait],
     buffer_list: list[tuple[str, list[str]]],
     ops: list[dict[str, str]],
+    semaphore_list: list[tuple[str, list[str]]],
 ) -> str:
     out = [
         f"running: op {op.get('Op Id', '?')} {op.get('Op Name', '?')} on {op.get('Core Cnt', '?')} cores"
@@ -155,8 +189,10 @@ def summary(
             out.append(f"      {w.line}")
     if buffer_list:
         out.append("circular buffers that hold pages:")
-        for state, cores in buffer_list[:6]:
-            out.append(f"  {_count(cores)}: {state}")
+        out += [f"  {_count(cores)}: {state}" for state, cores in buffer_list[:6]]
+    if semaphore_list:
+        out.append("semaphores:")
+        out += [f"  {_count(cores)}: {state}" for state, cores in semaphore_list[:6]]
     return "\n".join(out)
 
 
@@ -195,8 +231,15 @@ def main() -> None:
     except Exception as error:  # noqa: BLE001, the report says what failed
         sys.stderr.write(f"tt-warm: tt-triage failed: {error}\n")
     wait_list = waits(tables.get("dump_callstacks", []), origins(folder.parent))
+    # Only the cores of the hung program: dispatch and Ethernet cores keep semaphores of their own.
+    ours = {core for w in wait_list for core in w.cores}
     buffer_list = buffers(tables.get("dump_circular_buffers", []))
-    text = summary(wait_list, buffer_list, tables.get("dump_running_operations", []))
+    text = summary(
+        wait_list,
+        buffer_list,
+        tables.get("dump_running_operations", []),
+        semaphores([r for r in tables.get("dump_semaphores", []) if _core(r) in ours]),
+    )
     seconds = round(time.perf_counter() - begin, 2)
     report = {
         "seconds": seconds,
