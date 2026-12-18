@@ -206,7 +206,9 @@ def worker() -> socket.socket:
         with (home() / "log").open("a") as log:
             process = subprocess.Popen(  # noqa: S603
                 [sys.executable, "-P", "-m", "tt_warm.worker", str(home() / "socket")],
-                env=os.environ | hang_env(),
+                # The worker is the installed tt_warm, not the copy in a tree that the first command names.
+                env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+                | hang_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=log,
