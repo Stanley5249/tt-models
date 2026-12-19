@@ -131,7 +131,7 @@ Accuracy changes need [three seeds](experiments/README.md#compare-measurements).
 
 Set `LAUNCHER` to wrap either server inside the Pixi environment. For example, `LAUNCHER="/usr/bin/time -v" just serve-gemma4` reports resource use when the server exits. Leave it unset for a normal run.
 
-The models name their parts for the [flight recorder](https://github.com/Stanley5249/tt-metal/blob/feat/flight-recorder-fork/fork/maintenance.md#flight-recorder) of our tt-metal fork. The recorder stores every op, replay and host event of a running server at under 1% of its speed. It needs a TTNN build with the recorder, which the pinned wheel does not have yet. Without it the names cost nothing.
+The models name their parts for the [flight recorder](https://github.com/Stanley5249/tt-metal/blob/279216d20df6f2351db42e88bbfa90f43b41c933/fork/maintenance.md#flight-recorder) of our tt-metal fork. The pinned TTNN wheel lacks the recorder, so the model skips these events. To record them, use a TTNN build with the recorder enabled.
 
 Set `TT_METAL_FLIGHT_RECORDER` to a directory before starting the server or a benchmark. Each process that opens the card writes files of bounded size to a folder there, named by its process id. [`scope`](../src/tt_models/common/timeline.py) marks the decoder layers and the head. Wrap new model code in a scope when you need its ops under their own name.
 
@@ -145,7 +145,7 @@ For a running server, set `timing` in `--additional-config.tenstorrent` to log h
 
 ## Open work
 
-- **Single-user decode.** The [profile](experiments/2026-12-01-gemma4-decode-profile.md) found no cheap way to prune the full head while preserving exact greedy output. [Overlapping the MLP exchange](experiments/2026-12-01-gemma4-ff-fusion.md) moved the wait to the next layer because the prefetcher and the experts share DRAM bandwidth. Starting expert reads while the MLP still computes remains untested.
+- **Single-user decode.** The [profile](experiments/2026-12-01-gemma4-decode-profile.md) found no cheap way to prune the full head while preserving exact greedy output. [Overlapping the MLP exchange](experiments/2026-12-01-gemma4-ff-fusion.md) moved the wait to the next layer because the prefetcher and the experts share DRAM bandwidth. [Starting expert reads during the MLP](https://github.com/Stanley5249/tt-models/blob/ad77836e6013f16af69866a25001974ccb1269c0/docs/experiments/2026-12-16-gemma4-early-reads.md) helped four and eight users but gave no gain for one.
 - **32 users.** The programs support 32-row steps, but the experiment they come from saw an intermittent device stall at 32 rows whose cause is not found ([integration](experiments/2026-11-29-gemma4-integration.md)).
 - **KV pool.** The device embedding and the separate prefill copies of the attention and MLP weights leave 2.0 GiB per chip to the KV cache, against 2.5 before the integration.
 - **Prefill.** The all-reduces run over one Ethernet link at about 5 GB/s; neither tested kernel change sped them up ([prefill reduce](experiments/2026-12-05-gemma4-prefill-reduce.md)). Prefill now holds the whole dense MLP on each chip, which drops one of the three reductions and makes a 1,024-token pass 4.7% faster ([MLP replica](experiments/2026-12-05-gemma4-prefill-mlp-replica.md)).

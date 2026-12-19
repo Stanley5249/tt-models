@@ -6,7 +6,7 @@
 
 In `FeedForwardOp`, 24 workers read gate and up weights from 12 DRAM banks, two workers per bank. 18 of them also read the down projections. The slower commit let these workers keep four down reads in flight and three gate/up reads.
 
-The wall clock could not separate the candidates, because two runs of one build differ by about 2%. A sweep over the read depth with the decode benchmark showed no effect. The [flight recorder](https://github.com/Stanley5249/tt-metal/blob/feat/flight-recorder-fork/fork/maintenance.md#flight-recorder) repeats the mean time of the program to within 0.1 us, and it put the whole difference into the experts program. Swapping one kernel at a time then pointed to the reader.
+The wall clock could not separate the candidates, because two runs of one build differ by about 2%. A sweep over the read depth with the decode benchmark showed no effect. The [flight recorder](https://github.com/Stanley5249/tt-metal/blob/279216d20df6f2351db42e88bbfa90f43b41c933/fork/maintenance.md#flight-recorder) repeats the mean time of the program to within 0.1 us, and it put the whole difference into the experts program. Swapping one kernel at a time then pointed to the reader.
 
 Mean time of the experts program on chip 0 at batch 4:
 
