@@ -112,20 +112,25 @@ def test_weight_layouts_keep_bfp_blocks():
 def test_cache_names(tmp_path: Path):
     from tt_models.models.gemma4.checkpoint import (
         DEFAULT_MODEL,
-        DEFAULT_REVISION,
+        QAT_MODEL,
+        QAT_REVISION,
         cache_name,
     )
 
-    hub = tmp_path / ("models--" + DEFAULT_MODEL.replace("/", "--")) / "snapshots"
-    assert cache_name(hub / DEFAULT_REVISION) == "gemma4-26b-qat"
+    assert DEFAULT_MODEL == "google/gemma-4-26B-A4B-it"
+    hub = tmp_path / ("models--" + QAT_MODEL.replace("/", "--")) / "snapshots"
+    assert cache_name(hub / QAT_REVISION) == "gemma4-26b-qat"
     names = {
+        cache_name(
+            tmp_path / "models--google--gemma-4-26B-A4B-it" / "snapshots" / QAT_REVISION
+        ),
         cache_name(hub / "other-revision"),
         cache_name(tmp_path / "a" / "bfp4-mlp"),
         cache_name(tmp_path / "b" / "bfp4-mlp"),
         cache_name(tmp_path / "gemma4-26b-qat"),
-        cache_name(hub / DEFAULT_REVISION / "bfp4-mlp"),
+        cache_name(hub / QAT_REVISION / "bfp4-mlp"),
     }
-    assert len(names) == 5
+    assert len(names) == 6
     assert "gemma4-26b-qat" not in names
 
 

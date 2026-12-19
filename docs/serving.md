@@ -102,10 +102,10 @@ The default checkpoint is Google's original BF16 one, which stays closer to the 
 
 ## Checking a change
 
-Gemma 4 accuracy scripts use the QAT checkpoint for input text and the default reference. Device tests use random weights but still read its `config.json`.
+Gemma 4 accuracy scripts use the original BF16 checkpoint for input text and the default reference. Each snapshot has its own reference logits under `cache/ref/<cache_name>/`. Device tests use random weights but still read its `config.json`.
 
 ```sh
-pixi run hf download google/gemma-4-26B-A4B-it-qat-q4_0-unquantized
+pixi run hf download google/gemma-4-26B-A4B-it
 ```
 
 Run the suite from the repository root with no other job on the card. It runs the teacher-forced KL against the fp32 reference, standalone decode timing and tokens, then starts the server, runs the lifecycle checks and stops it, in about 2 minutes. Create the `main` worktree once. Compare fresh baseline and candidate output directories ([validation record](experiments/2026-12-13-validation-suite.md)).
@@ -133,7 +133,7 @@ Set `LAUNCHER` to wrap either server inside the Pixi environment. For example, `
 
 The models name their parts for the [flight recorder](https://github.com/Stanley5249/tt-metal/blob/feat/flight-recorder-fork/fork/maintenance.md#flight-recorder) of our tt-metal fork. The recorder stores every op, replay and host event of a running server at under 1% of its speed. It needs a TTNN build with the recorder, which the pinned wheel does not have yet. Without it the names cost nothing.
 
-Set `TT_METAL_FLIGHT_RECORDER` to a directory before starting the server or a benchmark. Each process that opens the card writes a bounded ring and its definitions there. [`scope`](../src/tt_models/common/timeline.py) marks the decoder layers and the head. Wrap new model code in a scope when you need its ops under their own name.
+Set `TT_METAL_FLIGHT_RECORDER` to a directory before starting the server or a benchmark. Each process that opens the card writes files of bounded size to a folder there, named by its process id. [`scope`](../src/tt_models/common/timeline.py) marks the decoder layers and the head. Wrap new model code in a scope when you need its ops under their own name.
 
 Use [`agents.py`](../scripts/serve/agents.py) to load the server as several Pi agents do:
 

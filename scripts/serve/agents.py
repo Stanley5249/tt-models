@@ -11,7 +11,7 @@ The waits and the start times come from a fixed seed, so two runs offer the same
 It prints each agent's totals and what a user of the server feels: the time to the first token, the
 decode rate, and the output tokens per second over all agents.
 
-`--events` writes one JSON line per turn to `<dir>/<pid>.events.jsonl`, on the clock that
+`--events` writes one JSON line per turn to `<dir>/<pid>/events.jsonl`, on the clock that
 tt-metal's flight recorder uses. The turn's text is the id that the engine gives the request.
 """
 
@@ -25,6 +25,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TextIO
 
 import httpx
 
@@ -60,11 +61,11 @@ class EventLog:
 
     def __init__(self, directory: Path | None):
         self.lock = threading.Lock()
-        self.file = (
-            None
-            if directory is None
-            else (directory / f"{os.getpid()}.events.jsonl").open("a", newline="\n")
-        )
+        self.file: TextIO | None = None
+        if directory is not None:
+            own = directory / f"{os.getpid()}"
+            own.mkdir(exist_ok=True)
+            self.file = (own / "events.jsonl").open("a", newline="\n")
 
     def span(self, name: str, agent: int, start_ns: int, text: str, *args: int) -> None:
         if self.file is None:
@@ -169,7 +170,7 @@ def main():
     ap.add_argument("--stagger", type=float, default=0.5, help="s between starts")
     ap.add_argument("--tool-time", type=float, default=0.5, help="mean s between turns")
     ap.add_argument("--url", default="http://127.0.0.1:8000/v1/chat/completions")
-    ap.add_argument("--events", type=Path, help="where to write <pid>.events.jsonl")
+    ap.add_argument("--events", type=Path, help="where to write <pid>/events.jsonl")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--sessions", type=Path, nargs="+", default=DEFAULT_SESSIONS)
     args = ap.parse_args()
