@@ -25,6 +25,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TextIO
 
 import httpx
 
@@ -60,7 +61,7 @@ class EventLog:
 
     def __init__(self, directory: Path | None):
         self.lock = threading.Lock()
-        self.file = None
+        self.file: TextIO | None = None
         if directory is not None:
             own = directory / f"{os.getpid()}"
             own.mkdir(exist_ok=True)
