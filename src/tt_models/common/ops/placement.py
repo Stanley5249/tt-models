@@ -19,7 +19,7 @@ from tt_models.common.ops.program import (
     row_tiles,
     writer_config,
 )
-from tt_models.common.ops.routes import choose_streams
+from tt_models.common.ops.routes import Sources, choose_streams, spread_streams
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -112,13 +112,14 @@ class Placement:
             for b in range(self.banks)
         ]
         banks = [(c.x, c.y) for c in banks]
+        self.bank_coords = banks
         self.hub = ttnn.CoreCoord(self.grid.x // 2, self.grid.y // 2)
         decode = [(x, y) for y in range(g.y) for x in range(self.grid.x)]
         spare = [(x, y) for y in range(g.y) for x in range(self.grid.x, g.x)]
         workers = [c for c in decode if c != (self.hub.x, self.hub.y)]
+        self.coords = physical_coords(mesh)
         self.streams = [
-            choose_streams(banks, coords, workers, spare)
-            for coords in physical_coords(mesh)
+            choose_streams(banks, coords, workers, spare) for coords in self.coords
         ]
         # Per chip the workers as (bank, w, core): worker q = w * banks + bank.
         self.chips = [
@@ -152,6 +153,23 @@ class Placement:
         self._fabric = (
             Fabric(mesh, self.everywhere) if mesh.get_num_devices() == 2 else None
         )
+
+    def spread(
+        self, chip: int, streams: list[list[tuple[int, float]]]
+    ) -> list[tuple[ttnn.CoreCoord, int]]:
+        """A core and a NoC for every stream, which is a list of (bank, load). Uses no hub or gateway."""
+        sources: tuple[Sources, ...] = tuple(
+            tuple((self.bank_coords[bank], load) for bank, load in stream)
+            for stream in streams
+        )
+        pool = [c for _, _, c in self.chips[chip][0]] + self.idle[chip]
+        found = spread_streams(
+            sources,
+            tuple(sorted(self.coords[chip].items())),
+            tuple((c.x, c.y) for c in pool),
+            self.stride,
+        )
+        return [(ttnn.CoreCoord(*core), noc) for core, noc in found]
 
     def require_fabric(self) -> Fabric:
         if self._fabric is None:
@@ -188,6 +206,14 @@ class Placement:
         grid = self.grid
         return [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
 
+    def unused(self, used: list[ttnn.CoreCoord]) -> list[ttnn.CoreCoord]:
+        """The other cores of the chip, those outside of the decode columns first."""
+        own = {(c.x, c.y) for c in [*used, self.hub]}
+        g = self.mesh.compute_with_storage_grid_size()
+        spare = [(x, y) for y in range(g.y) for x in range(self.grid.x, g.x)]
+        decode = [(x, y) for y in range(g.y) for x in range(self.grid.x)]
+        return [ttnn.CoreCoord(*c) for c in spare + decode if c not in own]
+
     def semaphores(self, *ids: int) -> list[ttnn.SemaphoreDescriptor]:
         return [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.everywhere, 0)
@@ -210,12 +236,14 @@ class Placement:
         rt_r: RuntimeArgs,
         rt_w: RuntimeArgs,
         defines: Sequence[tuple[str, str]] = (),
+        nocs: Sequence[int] | None = None,
     ) -> list[ttnn.KernelDescriptor]:
-        """Reader and writer kernels of the workers: worker w of a bank reads weights over NoC w % 2
-        and does everything else over the other NoC."""
+        """Reader and writer kernels of the workers: worker w of a bank reads weights over NoC w % 2, or over
+        its entry in `nocs`, and does everything else over the other NoC."""
+        over = nocs or [w % 2 for _, w, _ in workers]
         out: list[ttnn.KernelDescriptor] = []
         for noc in (0, 1):
-            cores = [c for _, w, c in workers if w % 2 == noc]
+            cores = [c for (_, _, c), n in zip(workers, over, strict=False) if n == noc]
             if cores:
                 where = core_set(cores)
                 out += [

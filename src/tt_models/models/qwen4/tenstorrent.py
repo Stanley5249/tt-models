@@ -17,7 +17,7 @@ cached blocks with the same values.
 With `--speculative-config '{"method":"mtp","num_speculative_tokens":N}'` (N = 1, 3 or 7) a step
 verifies the last token and N drafts of the MTP layer per lane. The target head keeps each row's 64
 largest logits, so the model samples requests with top-k up to 64 itself, by rejection sampling of
-the drafts (`sampling.py`). The rows of other requests, such as those with logprobs, penalties or
+the drafts (`common/speculation.py`). The rows of other requests, such as those with logprobs, penalties or
 structured output, run in a step of their own, which returns their logits to the backend's
 sampler; `finish_speculative` then commits its tokens and drafts the next ones by the drafter's
 argmax. Without MTP the model returns the logits of each sampled row, so every sampling option
@@ -46,6 +46,7 @@ from vllm_tenstorrent.model import (
 
 from tt_models.common.mesh import n300_spec
 from tt_models.common.ops.sampling import MAX_TOP_K
+from tt_models.common.speculation import Sampling
 from tt_models.models.qwen4.checkpoint import cache_revision, snapshot_path
 from tt_models.models.qwen4.model import (
     LANE_COUNTS,
@@ -55,7 +56,6 @@ from tt_models.models.qwen4.model import (
     Snapshot,
     step_configs,
 )
-from tt_models.models.qwen4.sampling import Sampling
 
 # The traces of a target step config with its draft graphs take about 8 MiB at 128K (31 MiB for
 # the 4 configs of one lane, 48 MiB for the 6 of four lanes); the rest of the region is lost to

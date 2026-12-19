@@ -1,0 +1,1 @@
+Users report that `cache.py` sometimes returns expired values and sometimes drops entries that were used a moment ago. Find the bugs in `TTLCache`, fix them, and add regression tests in `test_cache.py` that run with `python -m unittest`. Keep the public interface.

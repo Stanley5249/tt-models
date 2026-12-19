@@ -16,6 +16,10 @@ constexpr uint32_t SEM_DONE = 1;
 constexpr uint32_t SLOT = 256;
 constexpr uint32_t ROW_BYTES = COLS * 32 * 4;  // one user's logits of a block
 
+// Columns of the block at `first` that belong to the vocabulary: the last block may reach beyond it, and a page of the
+// logits has no room for more.
+FORCE_INLINE uint32_t columns_of(uint32_t first) { return N_T - first < COLS ? N_T - first : COLS; }
+
 // monotone signed key of a float
 FORCE_INLINE int32_t fkey(uint32_t bits) { return (bits & 0x80000000u) ? int32_t(0x80000000u - bits) : int32_t(bits); }
 
@@ -41,7 +45,7 @@ void kernel_main() {
 #ifdef NO_LOGITS
     // only the best token: the maxima of a block's columns say where to look
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t first = (q + i * STRIDE) * COLS;
+        const uint32_t first = (q + i * STRIDE) * COLS, columns = columns_of(first);
         cb_wait_front(CB_OUT, COLS);
         cb_wait_front(CB_MAX, 1);
         volatile tt_l1_ptr uint32_t* tiles = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(CB_OUT));
@@ -54,7 +58,7 @@ void kernel_main() {
                     if (fkey(maxima[row + j]) < m) {
                         continue;
                     }
-                    for (uint32_t c = 0; c < COLS; ++c) {
+                    for (uint32_t c = 0; c < columns; ++c) {
                         const uint32_t v = tiles[c * F32_TILE / 4 + row + j];
                         const int32_t k = fkey(v);
                         const uint32_t t = token_base + first * 32 + c * 32 + f * 16 + j;
@@ -76,7 +80,7 @@ void kernel_main() {
     // two sets of row buffers, so a set is only refilled once its writes have left the core
     const uint32_t rows = get_write_ptr(CB_ROWS);
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t first = (q + i * STRIDE) * COLS;
+        const uint32_t first = (q + i * STRIDE) * COLS, columns = columns_of(first);
         cb_wait_front(CB_OUT, COLS);
         volatile tt_l1_ptr uint32_t* tiles = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(CB_OUT));
         const uint32_t set = rows + (i & 1) * BATCH * ROW_BYTES;
@@ -89,7 +93,7 @@ void kernel_main() {
             int32_t m = best[b];
             uint32_t at = 0xFFFFFFFFu;
             uint32_t n = 0;
-            for (uint32_t c = 0; c < COLS; ++c) {
+            for (uint32_t c = 0; c < columns; ++c) {
                 for (uint32_t f = 0; f < 2; ++f) {
                     volatile tt_l1_ptr uint32_t* face = tiles + (c * F32_TILE + face_row(b, f, 4)) / 4;
                     for (uint32_t j = 0; j < 16; ++j, ++n) {
@@ -108,7 +112,7 @@ void kernel_main() {
                 bits[b] = line[at];
                 token[b] = token_base + first * 32 + at;
             }
-            noc_async_write(line_addr, s_out.get_noc_addr(b) + first * 32 * 4, ROW_BYTES);
+            noc_async_write(line_addr, s_out.get_noc_addr(b) + first * 32 * 4, columns * 32 * 4);
         }
         cb_pop_front(CB_OUT, COLS);
     }

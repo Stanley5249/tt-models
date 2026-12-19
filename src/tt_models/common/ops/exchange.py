@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 MAX_TOKENS = 32  # tile rows
 DIRECT_ROWS = (
-    16  # from this many rows on, the partials go straight from worker to worker
+    8  # from this many rows on, the partials go straight from worker to worker
 )
 PACKET = 4096  # payload bytes per fabric packet
 CB_PART, CB_REMOTE, CB_TX, CB_RX = 10, 11, 12, 13
@@ -23,8 +23,19 @@ SEM_GATHER, SEM_REMOTE = 6, 7
 class Exchange:
     """Adds the exchange buffers, semaphores and gateway kernels to a program of `place`."""
 
-    def __init__(self, place: Placement, workers: int, cols: int, rows: int):
+    def __init__(
+        self,
+        place: Placement,
+        workers: int,
+        cols: int,
+        rows: int,
+        cores: list[list[ttnn.CoreCoord]] | None = None,
+    ):
+        """cores: the workers of each chip, by default its first ones that stream from DRAM."""
         self.fabric = place.require_fabric()
+        self.cores = cores or [
+            [c for _, _, c in chip[:workers]] for chip, _ in place.chips
+        ]
         assert rows <= MAX_TOKENS
         self.place = place
         self.workers = workers
@@ -63,10 +74,15 @@ class Exchange:
         """Gateway kernels of `chip`; also registers its fabric connection with `program`."""
         place = self.place
         if self.direct:
-            owners = slice(self.workers)
             return [
                 direct_gateway(
-                    place, program, chip, owners, self.worker_bytes, CB_PART, CB_REMOTE
+                    place,
+                    program,
+                    chip,
+                    self.cores,
+                    self.worker_bytes,
+                    CB_PART,
+                    CB_REMOTE,
                 )
             ]
         fabric = self.fabric
@@ -75,7 +91,7 @@ class Exchange:
         where = core_set([gate])
         ready = ttnn.get_global_semaphore_address(fabric.ready)
         count = ttnn.get_global_semaphore_address(fabric.count)
-        workers = [place.noc(c) for _, _, c in place.chips[chip][0][: self.workers]]
+        workers = [place.noc(c) for c in self.cores[chip]]
         ct = [self.workers, self.bytes, PACKET]
         link = fabric.connect(program, chip, gate)
         return [
@@ -100,7 +116,7 @@ def direct_gateway(
     place: Placement,
     program: ttnn.ProgramDescriptor,
     chip: int,
-    workers: slice,
+    cores: list[list[ttnn.CoreCoord]],
     worker_bytes: int,
     src_cb: int,
     dst_cb: int,
@@ -111,9 +127,8 @@ def direct_gateway(
     link = fabric.connect(program, chip, gate)
     peer = place.noc(place.gateways[1 - chip])
     ready = ttnn.get_global_semaphore_address(fabric.ready)
-    local = place.chips[chip][0][workers]
-    remote = place.chips[1 - chip][0][workers]
-    coords = [place.noc(c) for _, _, c in local + remote]
+    local, remote = cores[chip], cores[1 - chip]
+    coords = [place.noc(c) for c in local + remote]
     args = [ready, peer.x << 16 | peer.y] + [c.x << 16 | c.y for c in coords]
     return kernel(
         "gateway_direct.cpp",

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 TILE = 32
 CB_X, CB_W, CB_LOGIT, CB_LOGITS, CB_SCRATCH, CB_LISTS = 25, 26, 27, 28, 29, 30
+CB_BIAS = 31
 SEM_LOGITS = 10
 SEM_X = 11  # `DecodeRouter` with `after`: the router input is ready
 PARTS = 4  # shards per column of the router weights
@@ -44,9 +45,14 @@ def router_shards(weight: torch.Tensor, chips: int):
 
 
 def _rank_defines(
-    ranked: int | None, gate: bool, listed: int | None = None
+    ranked: int | None,
+    gate: bool,
+    listed: int | None = None,
+    values_at: int | None = None,
 ) -> list[tuple[str, str]]:
     defines = [] if ranked is None else [("RANKED", str(ranked))]
+    if values_at is not None:
+        defines.append(("VALUES_AT", str(values_at)))
     if gate:
         defines.append(("GATE", "1"))
     if listed is not None:
@@ -60,11 +66,13 @@ def route(
     top_k: int,
     ranked: int | None = None,
     gate: bool = False,
+    values_at: int | None = None,
 ):
     """logits [1, 1, T, E] fp32 TILE, scale [1, 1, 1, E] bf16 ROW_MAJOR -> the compact routing
     in DRAM: one bf16 ROW_MAJOR page per 32 tokens, holding for every token the k expert ids in
     ascending order (uint16) and their bf16 weights. ranked, gate: see `DecodeRouter`; with
-    `gate`, the route lists the shared expert last, so it has k + 1 entries per token.
+    `gate`, the route lists the shared expert last, so it has k + 1 entries per token. values_at:
+    the logits only rank the experts, and the softmax is over the columns from this one on.
     """
     device = logits.device()
     experts, tokens = scale.shape[3], logits.shape[2]
@@ -83,7 +91,7 @@ def route(
     n = min(-(-units // 2), len(all_cores))
     cores = all_cores[:n]
     where = core_set(cores)
-    cols = experts // TILE
+    cols = logits.shape[3] // TILE
     out_bytes = TILE * 4 * (top_k + gate)
     cbs: list[ttnn.CBDescriptor] = []
     for i in range(2):
@@ -95,7 +103,7 @@ def route(
         unit * (units // (2 * n) + (1 if i < units % (2 * n) else 0))
         for i in range(2 * n)
     ]
-    defines = _rank_defines(ranked, gate)
+    defines = _rank_defines(ranked, gate, values_at=values_at)
     kernels = []
     for i, config in enumerate(
         (ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())
@@ -130,7 +138,9 @@ class DecodeRouter:
     of the matmul cores themselves, which lies at the same address on every core. lists: the matmul
     cores rank the logits of their column tile, and the top-k cores merge those lists instead of
     ranking all experts (kernels/router_rank.hpp). listed: each routing row also holds, from column
-    `listed` on, the number of the token's selected experts and their ids, for `FeedForwardOp`.
+    `listed` on, the number of the token's selected experts and their ids, for `FeedForwardOp`. bias: fp32
+    TILE [1, 1, 1, ranked]; the experts are ranked by sigmoid(logit) + bias, and the weights are the normalized
+    sigmoids.
     """
 
     def __init__(
@@ -147,6 +157,7 @@ class DecodeRouter:
         pushed: bool = False,
         lists: bool = False,
         listed: int | None = None,
+        bias: ttnn.Tensor | None = None,
     ):
         self.x, self.weight, self.scale, self.cur_pos = x, weight, scale, cur_pos
         self.top_k = top_k
@@ -159,7 +170,8 @@ class DecodeRouter:
         self.listed = listed
         self.tokens = tile_rows(x)
         self.experts = scale.shape[3]
-        self.cols = self.experts // TILE
+        self.bias = bias
+        self.cols = self.experts // TILE if bias is None else bias.shape[3] // TILE
         self.out = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, self.tokens, self.experts]),
             ttnn.bfloat16,
@@ -169,7 +181,8 @@ class DecodeRouter:
         )
 
     def io(self) -> list[ttnn.Tensor]:
-        return [self.x, self.weight, self.scale, self.cur_pos]
+        bias = [] if self.bias is None else [self.bias]
+        return [self.x, self.weight, self.scale, self.cur_pos, *bias]
 
     def cores(
         self, place: Placement, chip: int
@@ -190,13 +203,16 @@ class DecodeRouter:
         k, rows = self.x.shape[2], self.tokens
         f32 = ttnn.float32
         x_cores = place.everywhere if self.pushed else core_set(mm)
+        sent = 1 if self.bias is None else 2  # tiles per matmul core
         out = [
-            cb(CB_LOGITS, self.cols, f32, core_set(mm + topk), rows=rows),
+            cb(CB_LOGITS, sent * self.cols, f32, core_set(mm + topk), rows=rows),
             cb(CB_X, k, ttnn.bfloat16, x_cores, rows=rows),
             cb(CB_W, k, ttnn.bfloat16, core_set(mm)),
-            cb(CB_LOGIT, 1, f32, core_set(mm), rows=rows),
+            cb(CB_LOGIT, sent, f32, core_set(mm), rows=rows),
             cb(CB_SCRATCH, 3, ttnn.bfloat16, core_set(topk), 2 * self.experts),
         ]
+        if self.bias is not None:
+            out.append(cb(CB_BIAS, 1, f32, core_set(mm), rows=rows))
         if self.lists:
             # [token of a top-k core][column tile][list of 2 k words]; the matmul cores stage theirs
             # by token of the step
@@ -249,6 +265,16 @@ class DecodeRouter:
         lists = self._list_defines(topk)
         # the readers of the matmul cores send lists as well, to the top-k cores
         reader_tail = [len(topk)] + ranks if self.lists else []
+        sigmoids: list[tuple[str, str]] = []
+        tensors, sent = [self.x], 1
+        values_at = None
+        if self.bias is not None:
+            assert not self.lists
+            reader_tail = [self.bias.buffer_address()]
+            tile_h += [("BIAS", str(CB_BIAS)), ("BIAS_COLS", str(self.cols))]
+            sigmoids = [("SIGMOIDS", str(self.cols))]
+            values_at, sent = self.cols * TILE, 2
+            tensors.append(self.bias)
         x_defines: list[tuple[str, str]] = []
         if self.after:
             x_defines = [("X_SEM", str(SEM_X)), ("X_COUNT", str(self.after))]
@@ -268,7 +294,8 @@ class DecodeRouter:
                 "router_reader.cpp",
                 mm_set,
                 ttnn.ReaderConfigDescriptor(),
-                [CB_X, CB_W, k, self.cols, PARTS, place.banks] + accessor_args(self.x),
+                [CB_X, CB_W, k, self.cols, PARTS, place.banks]
+                + accessor_args(*tensors),
                 {c: address + [i] + reader_tail for i, c in enumerate(mm)},
                 tile_h + x_defines + lists,
             ),
@@ -292,12 +319,19 @@ class DecodeRouter:
                 "router_topk.cpp",
                 core_set(topk),
                 ttnn.ReaderConfigDescriptor(),
-                [CB_LOGITS, CB_SCRATCH, self.cols, self.experts, self.top_k]
+                [
+                    CB_LOGITS,
+                    CB_SCRATCH,
+                    sent * self.cols,
+                    self.experts,
+                    self.top_k,
+                ]
                 + accessor_args(self.cur_pos, self.scale, self.out),
                 topk_rt,
                 tile_h
                 + [("DECODE_SEM", str(SEM_LOGITS))]
-                + _rank_defines(self.ranked, self.gate, self.listed)
+                + _rank_defines(self.ranked, self.gate, self.listed, values_at)
+                + sigmoids
                 + lists,
             ),
         ]

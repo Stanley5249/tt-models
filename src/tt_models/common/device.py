@@ -30,8 +30,8 @@ class WeightLoader:
         self.cache_dir = Path(cache_dir)
         self.tp = mesh.get_num_devices()
 
-    def _cached(self, name: str) -> bool:
-        return any(self.cache_dir.glob(f"{name}_dtype_*.tensorbin"))
+    def _cached(self, name: str, dtype: ttnn.DataType) -> bool:
+        return any(self.cache_dir.glob(f"{name}_dtype_{dtype.name}_*.tensorbin"))
 
     def put(
         self,
@@ -46,7 +46,7 @@ class WeightLoader:
             mapper = ttnn.ReplicateTensorToMesh(self.mesh)
         else:
             mapper = ttnn.ShardTensorToMesh(self.mesh, dim=shard_dim)
-        tensor = None if self._cached(name) else build()
+        tensor = None if self._cached(name, dtype) else build()
         return ttnn.as_tensor(
             tensor,
             dtype=dtype,

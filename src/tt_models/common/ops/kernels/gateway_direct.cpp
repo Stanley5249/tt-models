@@ -1,6 +1,7 @@
 // Gateway with EXCHANGE_DIRECT: reads every worker's partial and writes it, packet by packet, into the
 // counterpart worker on the other chip, counting the packets in that worker's SEM_REMOTE. The partial lies at
-// the start of circular buffer SRC_CB and goes to the start of DST_CB.
+// the start of circular buffer SRC_CB and goes to the start of DST_CB. Worker q adds 1 << q to SEM_GATHER when its
+// partial is ready.
 #include "api/dataflow/dataflow_api.h"
 #include "exchange.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
@@ -37,34 +38,59 @@ void kernel_main() {
     noc_semaphore_set(ready, 0);
     volatile tt_l1_ptr uint32_t* gathered =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GATHER));
-    noc_semaphore_wait(gathered, WORKERS);
-    noc_semaphore_set(gathered, 0);
-
     // every buffer is at the same address on every core of both chips
     const uint32_t part = get_write_ptr(SRC_CB), remote = get_write_ptr(DST_CB);
     const uint32_t stage = get_write_ptr(CB_TX), sem = get_semaphore(SEM_REMOTE);
-    uint32_t slot = 0;
-    for (uint32_t q = 0; q < WORKERS; ++q) {
-        const uint32_t here = get_arg_val<uint32_t>(2 + q), there = get_arg_val<uint32_t>(2 + WORKERS + q);
-        for (uint32_t at = 0; at < CHUNK; at += PACKET) {
-            const uint32_t size = CHUNK - at < PACKET ? CHUNK - at : PACKET;
-            const uint32_t buffer = stage + slot * PACKET;
-            noc_async_read(get_noc_addr(here >> 16, here & 0xFFFF, part + at), buffer, size);
-            noc_async_read_barrier();
-            header->to_noc_fused_unicast_write_atomic_inc(
-                tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                    safe_get_noc_addr(there >> 16, there & 0xFFFF, remote + at, 0),
-                    safe_get_noc_addr(there >> 16, there & 0xFFFF, sem, 0),
-                    1,
-                    true},
-                size);
-            link.wait_for_empty_write_slot();
-            link.send_payload_without_header_non_blocking_from_address(buffer, size);
-            link.send_payload_flush_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
-            slot ^= 1;
-            noc_async_writes_flushed();
+
+    // The packets of a worker go out once its partial is ready, whatever the others do. While a packet leaves, the next
+    // one is read.
+    struct Packet {
+        uint32_t q, at, size, buffer;
+    };
+    constexpr uint32_t ALL = (1u << WORKERS) - 1, PACKETS = (CHUNK + PACKET - 1) / PACKET;
+    uint32_t left = ALL, slot = 0, worker = 0, at = CHUNK;
+    const auto fetch = [&](Packet& packet) {
+        if (at >= CHUNK) {
+            invalidate_l1_cache();
+            const uint32_t waiting = *gathered & left;
+            if (waiting == 0) {
+                return false;
+            }
+            worker = __builtin_ctz(waiting);
+            left &= ~(1u << worker);
+            at = 0;
         }
+        packet = {worker, at, CHUNK - at < PACKET ? CHUNK - at : PACKET, stage + slot * PACKET};
+        const uint32_t here = get_arg_val<uint32_t>(2 + worker);
+        noc_async_read(get_noc_addr(here >> 16, here & 0xFFFF, part + at), packet.buffer, packet.size);
+        at += PACKET;
+        slot ^= 1;
+        return true;
+    };
+    Packet now, next;
+    bool staged = false;
+    for (uint32_t sent = 0; sent < WORKERS * PACKETS; ++sent) {
+        if (!staged) {
+            while (!fetch(next)) {
+            }
+        }
+        now = next;
+        noc_async_read_barrier();
+        const uint32_t there = get_arg_val<uint32_t>(2 + WORKERS + now.q);
+        header->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                safe_get_noc_addr(there >> 16, there & 0xFFFF, remote + now.at, 0),
+                safe_get_noc_addr(there >> 16, there & 0xFFFF, sem, 0),
+                1,
+                true},
+            now.size);
+        staged = fetch(next);  // into the other buffer, which the link has read
+        link.wait_for_empty_write_slot();
+        link.send_payload_without_header_non_blocking_from_address(now.buffer, now.size);
+        link.send_payload_flush_blocking_from_address((uint32_t)header, sizeof(PACKET_HEADER_TYPE));
+        noc_async_writes_flushed();
     }
+    noc_semaphore_set(gathered, 0);
     link.close();
     noc_async_full_barrier();
 }

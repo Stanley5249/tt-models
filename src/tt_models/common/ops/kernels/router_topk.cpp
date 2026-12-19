@@ -1,7 +1,9 @@
 // Prefill ranks logits from memory and writes compact lists sorted by expert id.
 // Decode (DECODE_SEM) gets one tile row from the matmul cores and writes dense weights.
 // With CANDIDATES it merges their sorted lists (router_rank.hpp). Negative positions route nowhere.
-// Only the first RANKED logits compete. GATE adds the shared expert at column RANKED last.
+// Only the first RANKED logits compete. With VALUES_AT they only rank: the softmax is over the logits
+// that many columns to the right. With SIGMOIDS these hold the weights before the normalization, and SIGMOIDS matmul cores
+// send tiles. GATE adds the shared expert at column RANKED last.
 #include "api/dataflow/dataflow_api.h"
 #include "exp_neg.hpp"
 #include "router_rank.hpp"
@@ -115,11 +117,17 @@ void kernel_main() {
     for (uint32_t j = 0; j < E / 2; ++j) {
         out32[j] = 0;
     }
+#endif
+#ifdef DECODE_SEM
     volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(DECODE_SEM));
 #ifdef CANDIDATES
     noc_semaphore_wait(arrived, 2 * COLS);  // the writer and the reader of every matmul core
 #else
+#ifdef SIGMOIDS
+    noc_semaphore_wait(arrived, SIGMOIDS);
+#else
     noc_semaphore_wait(arrived, COLS);
+#endif
 #endif
     noc_semaphore_set(arrived, 0);
     asm volatile("" ::: "memory");
@@ -182,15 +190,42 @@ void kernel_main() {
 #endif
         // the softmax of the k largest in fixed point: exp(l_s - l_0) = p_s * 2^-(30 + n_s), with
         // l_0 - l_s from the logits in Q24
-        const int32_t top = signed_q24(bits[0]);
+#ifdef SIGMOIDS
+        // Positive floats: p_s = mantissa * 2^6 and n_s = how far the exponent is below the largest one.
         uint32_t p[K], pn[K];
-        uint64_t sum = 0;  // Q30, at least 1 from s = 0
+        uint32_t most = 0;
+        for (uint32_t s = 0; s < K; ++s) {
+            const uint32_t c = VALUES_AT + id[s];
+            bits[s] = lg[((c >> 5) * TB + face_row(row, (c >> 4) & 1, 4)) / 4 + (c & 15)];
+            most = bits[s] > most ? bits[s] : most;
+        }
+        uint64_t sum = 0;
+        for (uint32_t s = 0; s < K; ++s) {
+            p[s] = bits[s] == 0 ? 0 : ((bits[s] & 0x7FFFFFu) | 0x800000u) << 6;
+            pn[s] = (most >> 23) - (bits[s] >> 23);
+            sum += pn[s] < 32 ? p[s] >> pn[s] : 0;
+        }
+#else
+#ifdef VALUES_AT
+        int32_t top = int32_t(0x80000000u);
+        for (uint32_t s = 0; s < K; ++s) {
+            const uint32_t c = VALUES_AT + id[s];
+            bits[s] = lg[((c >> 5) * TB + face_row(row, (c >> 4) & 1, 4)) / 4 + (c & 15)];
+            const int32_t v = signed_q24(bits[s]);
+            top = v > top ? v : top;
+        }
+#else
+        const int32_t top = signed_q24(bits[0]);
+#endif
+        uint32_t p[K], pn[K];
+        uint64_t sum = 0;  // Q30, at least 1 from the largest
         for (uint32_t s = 0; s < K; ++s) {
             if (!exp_neg_q24(uint32_t(top - signed_q24(bits[s])), p[s], pn[s])) {
                 p[s] = pn[s] = 0;
             }
             sum += pn[s] < 32 ? p[s] >> pn[s] : 0;
         }
+#endif
         const uint64_t recip = recip62(sum);
 #ifndef DECODE_SEM
         // ascending expert order, by insertion

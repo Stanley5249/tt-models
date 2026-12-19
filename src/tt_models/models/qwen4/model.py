@@ -37,11 +37,14 @@ import torch
 import ttnn
 from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
+from tt_models.common import speculation as sampling
 from tt_models.common.device import HIFI3, TILE, WeightLoader
+from tt_models.common.ops.head import Head
 from tt_models.common.ops.placement import Placement
 from tt_models.common.ops.prefetch import RING_SLOTS, Item, Prefetcher, fetched
 from tt_models.common.ops.program import row_tiles, tile_rows
-from tt_models.models.qwen4 import sampling
+from tt_models.common.speculation import Sampling
+from tt_models.common.timeline import scope
 from tt_models.models.qwen4.attention import (
     DENSE_TOKENS,
     GRID,
@@ -52,7 +55,6 @@ from tt_models.models.qwen4.attention import (
     rope_rows,
 )
 from tt_models.models.qwen4.checkpoint import Weights
-from tt_models.models.qwen4.head import Head
 from tt_models.models.qwen4.linear_attention import (
     LinearAttention,
     LinearAttentionOps,
@@ -70,7 +72,6 @@ from tt_models.models.qwen4.ops.hyper import (
 from tt_models.models.qwen4.ops.qsa import GROUP, KEY_DIM
 from tt_models.models.qwen4.ple import HostPLE
 from tt_models.models.qwen4.ple_block import PARKED, PleBlock, from_streams, to_streams
-from tt_models.models.qwen4.sampling import Sampling
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -628,13 +629,18 @@ class Qwen4TT:
 
         table = weights.tensor("lm_head.weight")
         # the target head keeps each row's largest logits, for sampled verification
-        self.head = Head(place, loader, table, lists=True)
+        self.head = Head(place, loader, (table.shape[0], table.shape[1]), lambda: table)
         self.draft_head: Head | None = None
         if mtp:
             vocab = draft_vocab or self.vocab
             name = "lm_head_bfp4" + ("" if vocab == self.vocab else f"_{vocab}")
             self.draft_head = Head(
-                place, loader, table[:vocab], ttnn.bfloat4_b, name, lists=True
+                place,
+                loader,
+                (vocab, table.shape[1]),
+                lambda: table[:vocab],
+                ttnn.bfloat4_b,
+                name,
             )
         # host RAM: a mapped table would fault on the first use of a token
         self.embeddings = weights.tensor(PREFIX + "embed_tokens.weight").clone()
@@ -1082,10 +1088,11 @@ class Qwen4TT:
         batch = Prefill(n, put(mask), put(tail), put(e), attention)
         self.place.split_grid(False)
         y = w = None
-        for layer, state, kv in zip(
-            self.layers, self.states[lane], self.kv, strict=True
+        for number, (layer, state, kv) in enumerate(
+            zip(self.layers, self.states[lane], self.kv, strict=True)
         ):
-            x, y, w = layer.prefill(x, y, w, batch, state, kv)
+            with scope(f"layer {number}"):
+                x, y, w = layer.prefill(x, y, w, batch, state, kv)
         if after is not None and self.drafter is not None:
             assert len(after) == n
             yw = ttnn.multiply(y, w)
@@ -1094,7 +1101,8 @@ class Qwen4TT:
             yw.deallocate(True)
             embed = put(embeddings(after))
             assert self.draft_kv is not None
-            self.drafter.prefill(x, embed, batch, self.draft_kv, lane)
+            with scope("drafter"):
+                self.drafter.prefill(x, embed, batch, self.draft_kv, lane)
             embed.deallocate(True)
         else:
             _free(x, y, w)
@@ -1151,7 +1159,8 @@ class Qwen4TT:
         lanes = self.states[: step.lanes]
         for i in range(first, end):
             states = [s[i] for s in lanes]
-            x, y, w = self.layers[i].decode(x, y, w, step, states, self.kv[i])
+            with scope(f"layer {i}"):
+                x, y, w = self.layers[i].decode(x, y, w, step, states, self.kv[i])
         return x, y, w
 
     def forward_embed(self, step: Step):
@@ -1189,7 +1198,8 @@ class Qwen4TT:
                 self.mesh, mixed.shape[2], rows, memory_config=ttnn.DRAM_MEMORY_CONFIG
             )
             copy_pages(self.place, mixed, final)
-        return streams, self._head(mixed, rows, logits), final
+        with scope("head"):
+            return streams, self._head(mixed, rows, logits), final
 
     def _head(self, mixed: ttnn.Tensor, rows: int, logits: bool) -> ttnn.Tensor:
         """The lists of every row's largest logits (`Head.candidates`), or with `logits` the
@@ -1239,10 +1249,14 @@ class Qwen4TT:
         the lanes' last drafts."""
         assert self.drafter is not None
         assert self.draft_head is not None
-        mixed = self.drafter.forward(streams, step, self.draft_kv, streams is not None)
+        with scope("drafter"):
+            mixed = self.drafter.forward(
+                streams, step, self.draft_kv, streams is not None
+            )
         assert self.draft_head.top is not None
-        lists = self.draft_head.top(mixed, self.draft_head.weight)
-        mixed.deallocate(True)
+        with scope("draft head"):
+            lists = self.draft_head.top(mixed, self.draft_head.weight)
+            mixed.deallocate(True)
         return lists
 
     # -- traces --------------------------------------------------------------

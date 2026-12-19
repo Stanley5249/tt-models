@@ -3,7 +3,11 @@
 #include <cstdint>
 #include "rows.hpp"
 
-constexpr uint32_t CB_X = 0;  // [1, K_T] input, multicast by the hub
+#ifndef INPUTS
+#define INPUTS 1
+#endif
+
+constexpr uint32_t CB_X = 0;  // [INPUTS][K_T] inputs, multicast by the hub. Every block multiplies one of them.
 constexpr uint32_t CB_W = 1;  // weight blocks [K_T, COLS]
 constexpr uint32_t CB_OUT = 16;
 constexpr uint32_t SEM_X = 0;

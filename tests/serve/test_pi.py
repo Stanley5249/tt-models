@@ -74,6 +74,7 @@ def run_pi(
             *("--mode", "json", "-p", PROMPT),
         ],
         cwd=tmp_path / "work",
+        stdin=subprocess.DEVNULL,  # Pi reads a prompt from it, and `pytest -s` leaves it open
         capture_output=True,
         text=True,
         timeout=900,

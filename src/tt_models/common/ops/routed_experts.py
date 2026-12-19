@@ -33,12 +33,13 @@ def routed_experts(
     down: ttnn.Tensor,
     top_k: int,
     staging: ttnn.Tensor | None = None,
+    dtype: ttnn.DataType = ttnn.bfloat16,
 ):
     """x [1, 1, T, H] bf16 TILE (T a multiple of 32), routes from `route` of the
     same tokens. staging: a row-major bf16 buffer of at least top_k * T rows
     of H for the experts' outputs, kept by the caller; by default one of this call.
 
-    Returns this chip's partial expert output [1, 1, T, H] bf16 TILE.
+    Returns this chip's partial expert output [1, 1, T, H] TILE of `dtype`.
     """
     tokens, hidden = x.shape[2], x.shape[3]
     memory = ttnn.DRAM_MEMORY_CONFIG  # the circular buffers need most of L1
@@ -64,7 +65,7 @@ def routed_experts(
     ttnn.generic_op([staging, total], _sum_program(staging, total, top_k))
     if owned:
         staging.deallocate(True)
-    out = ttnn.tilize(total, memory_config=memory)
+    out = ttnn.tilize(total, memory_config=memory, dtype=dtype)
     total.deallocate(True)
     return out
 
@@ -108,6 +109,7 @@ def _jobs_program(
         TILE_BYTES[op.dtype],
         tokens,
         top_k,
+        op.down_shift,
     ]
     addr = [t.buffer_address() for t in (routes, gate_up, down)]
     home = op.place.noc(cores[0])
@@ -139,8 +141,7 @@ def _jobs_program(
             compute_config(op.fidelity, full_sync=True),
             common,
             None,
-            [("MM_FIDELITY", f"MathFidelity::{op.fidelity.name}")]
-            + ([("USE_SILU", "1")] if op.silu else []),
+            [("MM_FIDELITY", f"MathFidelity::{op.fidelity.name}")] + op.activation(),
         ),
     ]
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)

@@ -1,12 +1,27 @@
 """A random-weight stand-in for Checkpoint with the real Gemma 4 26B-A4B shapes."""
 
+import math
 import zlib
+from functools import lru_cache
 
 import torch
 from transformers import AutoConfig
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
 from tt_models.models.gemma4.checkpoint import attention_dims, resolve_snapshot
+
+
+def draw(seed: int, name: str, shape: tuple[int, ...], std: float) -> torch.Tensor:
+    # crc32, not hash(): str hashes change per process, and tensors read without the
+    # weight cache must match the cached ones a previous process built.
+    g = torch.Generator().manual_seed(zlib.crc32(f"{seed}:{name}".encode()))
+    return torch.randn(shape, generator=g) * std
+
+
+@lru_cache(maxsize=2)
+def large(seed: int, name: str, shape: tuple[int, ...], std: float) -> torch.Tensor:
+    """Draw a large weight. Only the last two are kept: each takes seconds and GBs."""
+    return draw(seed, name, shape, std).to(torch.bfloat16)
 
 
 class FakeCheckpoint:
@@ -85,13 +100,9 @@ class FakeCheckpoint:
     def get(self, name: str) -> torch.Tensor:
         if name not in self._cache:
             shape, std = self._shape(name)
-            # crc32, not hash(): str hashes change per process, and tensors read without
-            # the
-            # weight cache must match the cached ones a previous process built.
-            g = torch.Generator().manual_seed(
-                zlib.crc32(f"{self.seed}:{name}".encode())
-            )
-            t = torch.randn(shape, generator=g) * std
+            if math.prod(shape) > 10_000_000:
+                return large(self.seed, name, shape, std)
+            t = draw(self.seed, name, shape, std)
             if (
                 name.endswith(("norm.weight", "layernorm.weight", "scale"))
                 or "layernorm_" in name
@@ -100,7 +111,5 @@ class FakeCheckpoint:
             if name.endswith("layer_scalar"):
                 t = torch.ones(1)
             t = t.to(torch.bfloat16)
-            if t.numel() > 10_000_000:
-                return t  # do not keep the large ones
             self._cache[name] = t
         return self._cache[name]

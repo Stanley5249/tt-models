@@ -149,7 +149,9 @@ def test_gemma4_config_rejects_unknown_keys():
         Gemma4Config.model_validate({"kv_pool": 1})
 
 
-def test_stream_choice_is_cached_and_unchanged(monkeypatch: pytest.MonkeyPatch):
+def test_stream_choice_is_stored_and_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     from tt_models.common.ops import routes
 
     monkeypatch.setattr(routes, "STEPS", 2000)
@@ -157,10 +159,11 @@ def test_stream_choice_is_cached_and_unchanged(monkeypatch: pytest.MonkeyPatch):
     workers = [(x, y) for y in range(3) for x in range(4)]
     spare = [(4, y) for y in range(4)]
     coords = {c: (c[0] + 1, c[1] + 1) for c in workers + spare}
-    routes._choose.cache_clear()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     first = routes.choose_streams(banks, coords, workers, spare)
     again = routes.choose_streams(banks, dict(reversed(coords.items())), workers, spare)
-    assert again is first
+    assert again == first
+    assert len(list(tmp_path.rglob("routes/*"))) == 1
     annealer = routes._Annealer(banks, coords, workers, spare)
     annealer.run(steps=2000)
     n = len(banks)
@@ -169,4 +172,3 @@ def test_stream_choice_is_cached_and_unchanged(monkeypatch: pytest.MonkeyPatch):
     ]
     assert first.prefetch == [annealer.state["prefetch", b, 0] for b in range(n)]
     assert first.prefetch_noc == [annealer.state["noc", b, 0] for b in range(n)]
-    routes._choose.cache_clear()

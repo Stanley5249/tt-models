@@ -2,8 +2,25 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ff_common.hpp"
 #include "ring.hpp"
+#include "weight_reads.hpp"
 
 constexpr auto r_args = TensorAccessorArgs<NEXT_CT>();
+
+// Fills a tile with the routing weights of an expert: the one of token t in all of row t.
+FORCE_INLINE void push_weights(volatile tt_l1_ptr uint16_t* route, uint32_t e) {
+    volatile tt_l1_ptr uint32_t* rw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_RW));
+    for (uint32_t t = 0; t < TILE_H; ++t) {
+        const uint32_t v = route_weight(route, t, e);
+        const uint32_t vv = (v << 16) | v;
+        for (uint32_t f = 0; f < 2; ++f) {
+            volatile tt_l1_ptr uint32_t* p = rw + face_row(t, f, 2) / 4;
+            for (uint32_t j = 0; j < 8; ++j) {
+                p[j] = vv;
+            }
+        }
+    }
+    cb_push_back(CB_RW, 1);
+}
 
 void kernel_main() {
     const uint32_t route_addr = get_arg_val<uint32_t>(0);
@@ -42,6 +59,9 @@ void kernel_main() {
 #ifdef PREFETCHED
     static_assert(!ROUTED);
     Ring ring = make_ring(8);
+#else
+    WeightReads<CB_GU, CB_D, W_TILE, 8> reads;
+    reads.limit = q < DOWN_WORKERS ? DOWN_DEPTH : UNIT_DEPTH;
 #endif
     for (uint32_t b = 0; b < n; b += BATCH) {
         const uint32_t nb = n - b < BATCH ? n - b : BATCH;
@@ -49,7 +69,11 @@ void kernel_main() {
         for (uint32_t i = b; i < b + nb; ++i) {
             for_my_units(list[i], bank, w, probe, [&](uint32_t, uint32_t) { ++mine; });
         }
+#ifdef PREFETCHED
         cb_reserve_back(CB_CTL, 1);
+#else
+        reads.reserve(CB_CTL, 1);
+#endif
         volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_CTL));
         ctl[0] = mine;
         ctl[1] = nb;
@@ -58,59 +82,42 @@ void kernel_main() {
         ring.feed(CB_GU, get_arg_val<uint32_t>(6));
         ring.feed(CB_D, get_arg_val<uint32_t>(7));
 #else
+        // Everything of a batch in the order in which the compute kernel needs it.
         for (uint32_t i = b; i < b + nb; ++i) {
             const uint32_t e = list[i];
             for_my_units(e, bank, w, seen, [&](uint32_t, uint32_t u) {
-                cb_reserve_back(CB_GU, GU_T);
-                noc_async_read(
-                    get_noc_addr_from_bank_id<true>(bank, gu_addr + (u / BANKS) * gu_bytes),
-                    get_write_ptr(CB_GU),
-                    gu_bytes);
+                reads.issue(
+                    CB_GU,
+                    GU_T,
+                    gu_bytes,
+                    get_noc_addr_from_bank_id<true>(bank, gu_addr + (u / BANKS) * gu_bytes));
                 if constexpr (ROUTED) {
-                    cb_reserve_back(CB_RW, 1);
-                    volatile tt_l1_ptr uint32_t* rw =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_RW));
-                    for (uint32_t t = 0; t < TILE_H; ++t) {
-                        const uint32_t v = route_weight(route, t, e);
-                        const uint32_t vv = (v << 16) | v;
-                        for (uint32_t f = 0; f < 2; ++f) {
-                            volatile tt_l1_ptr uint32_t* p =
-                                rw + face_row(t, f, 2) / 4;
-                            for (uint32_t j = 0; j < 8; ++j) {
-                                p[j] = vv;
-                            }
-                        }
-                    }
-                    cb_push_back(CB_RW, 1);
+                    reads.reserve(CB_RW, 1);
+                    push_weights(route, e);
                 }
-                noc_async_read_barrier();
-                cb_push_back(CB_GU, GU_T);
             });
         }
         if (q < DOWN_WORKERS) {
-            cb_reserve_back(CB_D, nb * D_T);
-            uint32_t p = get_write_ptr(CB_D);
-            for (uint32_t i = b; i < b + nb; ++i, p += d_bytes) {
+            for (uint32_t i = b; i < b + nb; ++i) {
 #ifdef COMPACT_DOWN
-                const uint32_t shard = list[i] * DOWN_WORKERS + q;
+                const uint32_t shard = COMPACT_DOWN + list[i] * DOWN_WORKERS + q;
                 const uint32_t down_bank = shard % BANKS;
 #else
                 const uint32_t shard = list[i] * STRIDE + q;
                 const uint32_t down_bank = bank;
 #endif
-                noc_async_read_set_trid(1 + i - b);
-                noc_async_read(
-                    get_noc_addr_from_bank_id<true>(down_bank, d_addr + (shard / BANKS) * d_bytes), p, d_bytes);
+                reads.issue(
+                    CB_D,
+                    D_T,
+                    d_bytes,
+                    get_noc_addr_from_bank_id<true>(down_bank, d_addr + (shard / BANKS) * d_bytes));
             }
-            // the blocks are used one by one, as they arrive
-            for (uint32_t i = 0; i < nb; ++i) {
-                noc_async_read_barrier_with_trid(1 + i);
-                cb_push_back(CB_D, D_T);
-            }
-            noc_async_read_set_trid(0);
         }
 #endif
     }
+#ifndef PREFETCHED
+    reads.retire_all();
+#endif
     cb_reserve_back(CB_CTL, 1);
     volatile tt_l1_ptr uint32_t* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_CTL));
     ctl[0] = 0;

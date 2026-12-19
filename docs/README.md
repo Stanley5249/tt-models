@@ -1,10 +1,10 @@
 # Documentation
 
-To run a model on the N300d, start with [Serving Gemma 4](serving.md) or [Serving Qwen4](qwen4.md). The [glossary](glossary.md) explains the terms used in both guides.
+To run a model on the N300d, start with [Serving Gemma 4](serving.md), [Serving Qwen4](qwen4.md) or [Serving Inkling 2 Mini](inkling2.md). The [glossary](glossary.md) explains the terms that the guides use.
 
 ## Find an earlier result
 
-- Look up a decision by question in the [Gemma 4](experiments/README.md#gemma-4) or [Qwen4](experiments/README.md#qwen4-optimization-rounds) records. Check the [measurement conditions](experiments/README.md#compare-measurements) before comparing runs.
+- Look up a decision by question in the [Gemma 4](experiments/README.md#gemma-4), [Qwen4](experiments/README.md#qwen4-optimization-rounds) or [Inkling 2 Mini](experiments/README.md#inkling-2-mini) records. Check the [measurement conditions](experiments/README.md#compare-measurements) before comparing runs.
 - Follow the [profiling report](reports/README.md) to see how Gemma 4 decode changed. The [integration record](experiments/2026-11-29-gemma4-integration.md) shows which changes carried over to the shared backend.
 
 ## Development

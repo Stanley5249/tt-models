@@ -20,9 +20,13 @@ void kernel_main() {
     const TailWriter<TAIL_CT> tail{3, q, COLS};
     tail.load();
 #endif
-    cb_reserve_back(CB_X, K_T);
+    cb_reserve_back(CB_X, INPUTS * K_T);
+#if INPUTS > 1
+    noc_semaphore_wait_min(x_ready, get_arg_val<uint32_t>(3) + 1);  // the input that this worker's block takes
+#else
     noc_semaphore_wait(x_ready, 1);
-    cb_push_back(CB_X, K_T);
+#endif
+    cb_push_back(CB_X, INPUTS * K_T);
     if constexpr (EXCHANGE) {
         exchange_partials(q, COLS, GATE_X, GATE_Y);
     }

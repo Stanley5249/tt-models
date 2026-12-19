@@ -40,7 +40,22 @@ void kernel_main() {
         noc_async_read(s_x.get_noc_addr(k), x, BF16_TILE);
     }
 #endif
+#ifdef BIAS
+    // the first row of a whole tile, to every row
+    const auto s_b = TensorAccessor(
+        TensorAccessorArgs<x_args.next_compile_time_args_offset()>(), get_arg_val<uint32_t>(3), 4096);
+    cb_reserve_back(BIAS, 1);
+    for (uint32_t side = 0; side < 2; ++side) {
+        const uint64_t from = s_b.get_noc_addr(col, side * 1024);
+        for (uint32_t row = 0; row < TILE_H; ++row) {
+            noc_async_read(from, get_write_ptr(BIAS) + face_row(row, side, 4), 64);
+        }
+    }
+#endif
     noc_async_read_barrier();
+#ifdef BIAS
+    cb_push_back(BIAS, 1);
+#endif
     cb_push_back(CB_X, K_T);
     cb_push_back(CB_W, K_T);
 #ifdef CANDIDATES

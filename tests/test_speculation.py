@@ -3,7 +3,7 @@
 import torch
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
-from tt_models.models.qwen4.sampling import Sampling, draw, probabilities, verify
+from tt_models.common.speculation import Sampling, draw, probabilities, verify
 
 
 def _candidates(logits: torch.Tensor, k: int = 64):

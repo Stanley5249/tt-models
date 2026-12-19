@@ -5,11 +5,16 @@ annealing with a fixed seed such that concurrent streams share as few links as p
 short: the latency of a read counts, because only few reads are in flight.
 """
 
-import functools
+import ast
+import hashlib
 import math
+import os
 import random
+import tempfile
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 type Coord = tuple[int, int]
 type Link = tuple[int, int, int, str]
@@ -17,6 +22,33 @@ type State = dict[tuple[str, int, int], Coord | int]
 
 NOC_X, NOC_Y = 10, 12  # the NoC torus of a Wormhole chip
 STEPS = 40000  # annealing steps of a search
+
+
+def remembered[**P, T](search: Callable[P, T]) -> Callable[P, T]:
+    """Keep the results of a search on disk, until this file changes.
+
+    The arguments and the result must be literals: numbers, strings, tuples, lists.
+    """
+    code = Path(__file__).read_bytes()
+
+    def found(*args: P.args, **kwargs: P.kwargs) -> T:
+        question = repr((search.__name__, args, sorted(kwargs.items()))).encode()
+        digest = hashlib.blake2b(code + question, digest_size=16).hexdigest()
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        file = cache / "tt-models" / "routes" / digest
+        try:
+            return ast.literal_eval(file.read_text())
+        except (OSError, SyntaxError, ValueError):
+            answer = search(*args, **kwargs)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            "w", dir=file.parent, delete=False, newline="\n"
+        ) as copy:
+            copy.write(repr(answer))
+        Path(copy.name).replace(file)
+        return answer
+
+    return found
 
 
 def links(source: Coord, target: Coord, noc: int) -> list[Link]:
@@ -162,26 +194,87 @@ def choose_streams(
     """coords: {logical core: physical core}; workers come from `decode`, prefetchers from `spare`.
 
     The search has a fixed seed, so equal inputs give equal streams. It takes about 2.5 s of
-    host time per chip, so a process that builds several models, such as the device tests,
-    searches once per chip.
+    host time per chip, so its result is kept on disk.
     """
-    return _choose(
+    workers, prefetch, nocs = _choose(
         tuple(banks), tuple(sorted(coords.items())), tuple(decode), tuple(spare)
     )
+    return Streams(workers, prefetch, nocs)
 
 
-@functools.cache
+@remembered
 def _choose(
     banks: tuple[Coord, ...],
     coords: tuple[tuple[Coord, Coord], ...],
     decode: tuple[Coord, ...],
     spare: tuple[Coord, ...],
-) -> Streams:
+) -> tuple[list[list[Coord]], list[Coord], list[int]]:
     annealer = _Annealer(list(banks), dict(coords), list(decode), list(spare))
     annealer.run(steps=STEPS)
     n = len(banks)
-    return Streams(
+    return (
         [[annealer.core("worker", b, w) for w in range(2)] for b in range(n)],
         [annealer.core("prefetch", b) for b in range(n)],
         [annealer.noc(b) for b in range(n)],
     )
+
+
+type Sources = tuple[tuple[Coord, float], ...]  # banks, and the load from each
+
+
+@remembered
+def spread_streams(
+    streams: tuple[Sources, ...],
+    coords: tuple[tuple[Coord, Coord], ...],
+    pool: tuple[Coord, ...],
+    fixed: int = 0,
+    steps: int = STEPS,
+) -> list[tuple[Coord, int]]:
+    """(logical core, NoC) for each stream, such that no link carries much more than the others.
+
+    coords: (logical core, physical core). pool: the logical cores to choose from. The first `fixed` streams get
+    the first cores, and NoC i // banks % 2. Like `choose_streams`, this anneals with a fixed seed.
+    """
+    rng, at, n = random.Random(0), dict(coords), len(streams)
+    cores = list(pool)
+    nocs = [(i // 12 if i < fixed else i) % 2 for i in range(n)]
+    usual = 2 * sum(load for s in streams for _, load in s) / n
+    total: defaultdict[Link, float] = defaultdict(float)
+    cost = 0.0
+
+    def add(i: int, sign: int) -> None:
+        nonlocal cost
+        for bank, load in streams[i]:
+            route = links(bank, at[cores[i]], nocs[i])
+            for link in route:
+                old = total[link]
+                total[link] = old + sign * load
+                cost += (total[link] / usual) ** 4 - (old / usual) ** 4
+            cost += sign * 0.01 * len(route) * load / usual
+
+    def change(i: int, j: int) -> None:
+        """Swap the cores of two places of the pool, or with i = j the NoC of a stream."""
+        both = [k for k in {i, j} if k < n]
+        for k in both:
+            add(k, -1)
+        if i == j:
+            nocs[i] ^= 1
+        else:
+            cores[i], cores[j] = cores[j], cores[i]
+        for k in both:
+            add(k, 1)
+
+    for i in range(n):
+        add(i, 1)
+    best, found = cost, list(zip(cores, nocs, strict=False))
+    for step in range(steps):
+        temperature = 3 * (1 - step / steps) ** 2 + 1e-3
+        i = rng.randrange(fixed, n)
+        j = i if rng.random() < 0.3 else rng.randrange(fixed, len(cores))
+        before = cost
+        change(i, j)
+        if cost > before and rng.random() >= math.exp((before - cost) / temperature):
+            change(i, j)
+        elif cost < best:
+            best, found = cost, list(zip(cores, nocs, strict=False))
+    return found

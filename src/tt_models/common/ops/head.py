@@ -11,6 +11,8 @@ from tt_models.common.ops.lm_head import LmHead
 from tt_models.common.ops.sampling import MAX_TOP_K, SampleHead
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from tt_models.common.device import WeightLoader
     from tt_models.common.ops.placement import Placement
 
@@ -20,27 +22,32 @@ class Head:
         self,
         place: Placement,
         loader: WeightLoader,
-        weight: torch.Tensor,
+        shape: tuple[int, int],
+        weight: Callable[[], torch.Tensor],
         dtype: ttnn.DataType = ttnn.bfloat8_b,
         name: str = "lm_head",
-        lists: bool = False,
+        tokens: int | None = None,
+        keep: int = MAX_TOP_K,
     ):
-        """lists: also build `top`, which keeps each row's MAX_TOP_K largest logits per chip."""
-        vocab, hidden = weight.shape
+        """weight: builds the matrix of this shape [V, H] when the weight cache misses it. tokens: the ids
+        before the padding, which `top` skips. `top` keeps each row's MAX_TOP_K largest logits per chip. keep: see `SampleHead`."""
+        vocab, hidden = shape
         assert vocab % (loader.tp * 32) == 0
         self.mesh = loader.mesh
         self.program = LmHead(place, hidden, vocab // loader.tp, dtype)
         # the same weight layout as `program`: both stream it as a DramLinear of 4 columns
         # in DRAM: every captured graph keeps its lists, and in L1 they would reach the kernels' buffers
-        self.top = (
-            SampleHead(
-                place, hidden, vocab // loader.tp, dtype, ttnn.DRAM_MEMORY_CONFIG
-            )
-            if lists
-            else None
+        self.top = SampleHead(
+            place,
+            hidden,
+            vocab // loader.tp,
+            dtype,
+            ttnn.DRAM_MEMORY_CONFIG,
+            tokens,
+            keep,
         )
         self.weight = self.program.upload(
-            loader, name, lambda: list(weight.T.chunk(loader.tp, dim=-1))
+            loader, name, lambda: list(weight().T.chunk(loader.tp, dim=-1))
         )
 
     def winners(self, best: ttnn.Tensor, rows: int):

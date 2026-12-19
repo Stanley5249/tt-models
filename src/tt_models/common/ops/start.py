@@ -139,7 +139,8 @@ def _norm_rows(
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         if transfer is not None:
             owners, size = transfer
-            gateway = direct_gateway(place, program, chip, owners, size, CB_Z, CB_Z)
+            senders = [[c for _, _, c in w[owners]] for w, _ in place.chips]
+            gateway = direct_gateway(place, program, chip, senders, size, CB_Z, CB_Z)
             program.kernels = list(program.kernels) + [gateway]
         return program
 

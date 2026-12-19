@@ -80,14 +80,19 @@ def load(path: Path) -> list[Record]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def replay(client: httpx.Client, url: str, body: dict[str, object]) -> Turn:
+def replay(
+    client: httpx.Client,
+    url: str,
+    body: dict[str, object],
+    headers: dict[str, str] | None = None,
+) -> Turn:
     """Stream one request and return its timing, usage and reply message."""
     t0 = time.perf_counter()
     first = last = None
     usage = None
     content = reasoning = ""
     calls: dict[int, dict[str, str]] = {}
-    with client.stream("POST", url, json=body) as r:
+    with client.stream("POST", url, json=body, headers=headers) as r:
         r.raise_for_status()
         for chunk in chunks(r):
             if chunk.usage:
@@ -159,6 +164,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("session", type=Path)
     ap.add_argument("--url", default="http://127.0.0.1:8000/v1/chat/completions")
+    ap.add_argument("--model", help="served model, if not the captured one")
     ap.add_argument("--greedy", action="store_true", help="temperature 0")
     ap.add_argument("--limit", type=int, default=0, help="only the first N requests")
     ap.add_argument("--out", type=Path)
@@ -176,6 +182,8 @@ def main():
                 "include_usage": True,
                 "continuous_usage_stats": False,
             }
+            if args.model:
+                body["model"] = args.model
             if args.greedy:
                 body["temperature"] = 0
             got = replay(client, args.url, body)

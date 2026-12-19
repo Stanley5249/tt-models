@@ -5,8 +5,8 @@ constexpr uint32_t N = get_compile_time_arg_val(0);  // pages per adder
 constexpr uint32_t PACKET_TILES = get_compile_time_arg_val(1);
 constexpr uint32_t PACKETS = get_compile_time_arg_val(2);
 constexpr uint32_t ADDERS = get_compile_time_arg_val(3);
-constexpr auto x_args = TensorAccessorArgs<4>();
-constexpr uint32_t TB = 2048;
+constexpr auto x_args = TensorAccessorArgs<5>();
+constexpr uint32_t TB = get_compile_time_arg_val(4);
 
 void kernel_main() {
     const auto s_x = TensorAccessor(x_args, get_arg_val<uint32_t>(0), TB);
