@@ -8,7 +8,7 @@ Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main
 
 Every device check needs the N300 to itself. `py` stands for `pixi run python`.
 
-Let `scripts/suite.py` stop its own server. For manual runs, follow [Stopping the server](docs/serving.md#stopping-the-server). Use `mktemp -d` for the session's manual server logs and debugging notes.
+Let `scripts/suite.py` stop its own server. For manual runs, follow [Stopping the server](docs/serve/README.md#stopping-the-server). Use `mktemp -d` for the session's manual server logs and debugging notes.
 
 Reset only an idle card. Record the reason, action and outcome in the session notes. Document recurring failures in the [experiment record](docs/experiments/README.md).
 
@@ -32,7 +32,7 @@ Follow the [backend configuration rules](https://github.com/Stanley5249/vllm-ten
 
 - Choose the layout that makes the reader's question easiest to answer.
 - Check related experiments before stating a conclusion. Look for changes in the workload, reference model or measurement method.
-- Keep model constraints and the decisions behind them in the [Gemma 4](docs/serving.md#architecture) and [Qwen4](docs/qwen4.md#architecture) guides. Use reports to explain how an optimization worked and link to the experiments behind it.
+- Keep model constraints and the decisions behind them in the model's [serving guide](docs/serve/README.md). Use reports to explain how an optimization worked and link to the experiments behind it.
 - Keep advice while it affects a choice. When guidance changes, preserve the evidence in the dated record. Quote only measurements that help readers choose.
 - Keep project instructions self-contained. Put verified TT terms and reusable techniques in the Tenstorrent skill with sources and conditions.
 - Explain recurring inference terms in the [glossary](docs/glossary.md). Keep historical timer details with the report. Explain unfamiliar terms on first use.

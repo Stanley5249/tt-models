@@ -2,11 +2,7 @@
 
 Serve language models on a Wormhole N300 with TTNN and [vllm-tenstorrent](https://github.com/Stanley5249/vllm-tenstorrent).
 
-| Model           | Guide                                                |
-| --------------- | ---------------------------------------------------- |
-| Gemma 4 26B-A4B | [Serving and accuracy](docs/serving.md)              |
-| Qwen4-35B-A3B   | [Serving and speculative decoding](docs/qwen4.md)    |
-| Inkling 2 Mini  | [Serving and speculative decoding](docs/inkling2.md) |
+See the [serving guides](docs/serve/README.md) for model settings and how to stop the server.
 
 ## Prerequisites
 
@@ -75,7 +71,7 @@ To use your own Pi setup, copy the `tt-vllm` provider into `~/.pi/agent/models.j
 - `supportsReasoningEffort: false` stops Pi from sending a top-level `reasoning_effort`.
 - `thinkingLevelMap` hides levels the model lacks.
 
-The provider assumes the default address `127.0.0.1:8000` and each recipe's default context length. Change `baseUrl` or `contextWindow` when you change those. See [Qwen4's agent settings](docs/qwen4.md#run-a-coding-agent) for its thinking levels and sampling.
+The provider assumes the default address `127.0.0.1:8000` and each recipe's default context length. Change `baseUrl` or `contextWindow` when you change those. See [Qwen4's agent settings](docs/serve/qwen4.md#run-a-coding-agent) for its thinking levels and sampling.
 
 ## Development
 

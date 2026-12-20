@@ -2,7 +2,7 @@
 
 The [December 20 integration checks](2026-12-20-model-integration.md) cover Qwen4, Gemma 4 and Inkling 2 Mini on N300.
 
-Use the guides for current [Gemma 4](../serving.md) and [Qwen4](../qwen4.md) settings. Each record describes the build it tested. For a regression, start with the [validation suite](2026-12-13-validation-suite.md) and [request isolation investigation](2026-12-12-shared-serving.md). The [development loop](2026-12-14-dev-loop.md) shows where the suite spent its time and which changes helped.
+See the [serving guides](../serve/README.md) for current settings. Each record describes the build it tested. For a regression, start with the [validation suite](2026-12-13-validation-suite.md) and [request isolation investigation](2026-12-12-shared-serving.md). The [development loop](2026-12-14-dev-loop.md) shows where the suite spent its time and which changes helped.
 
 ## Gemma 4
 

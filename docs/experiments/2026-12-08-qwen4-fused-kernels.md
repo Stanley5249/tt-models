@@ -43,4 +43,4 @@ The serving replay prototype captured GDN runs with fixed activations and recurr
 
 An isolated two-token recurrence benchmark prepacked FP32 inputs and split each 128-wide value head into independent outputs of width 64 or 32. One, two and four splits used 16, 32 and 64 worker cores per chip. Median replay times were 297.7, 272.0 and 339.2 µs, and the unpacked outputs and both recurrent states matched within `1e-6` absolute and `1e-5` relative tolerance. These timings exclude packing cost. The 25.7 µs gain for two splits sets an upper bound on savings from splitting the current operator without further changes.
 
-[Raw measurements](2026-12-08-qwen4-fused-kernels/) and [serving instructions](../qwen4.md).
+[Raw measurements](2026-12-08-qwen4-fused-kernels/) and [serving instructions](../serve/qwen4.md).

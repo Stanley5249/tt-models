@@ -6,7 +6,7 @@ last T positions of a long text, and `--attention dense` replaces QSA by dense a
 
     pixi run python scripts/accuracy/qwen4_kl.py reference artifacts/qwen4-kl/short.pt
     pixi run python scripts/accuracy/qwen4_kl.py reference artifacts/qwen4-kl/long.pt \\
-        --files docs/qwen4.md src/tt_models/models/qwen4/model.py --length 6144 --tail 512
+        --files scripts/accuracy/qwen4-prompt.txt src/tt_models/models/qwen4/model.py --length 6144 --tail 512
 
 `device` runs the reference ids through the decoder in steps of each `--widths` rows and prints
 the mean KL(reference || device) in nats, in FP64 over the whole vocabulary, and the top-1

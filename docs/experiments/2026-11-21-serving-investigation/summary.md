@@ -11,4 +11,4 @@ At the time of measurement, implementation had not started. The plan put correct
 
 [Raw measurements](measurements.json) and [prefill timings](prefill-timing.log) are saved alongside the report. The server stopped and released the device. No reset or dependency update was needed.
 
-See the [serving guide](../../serving.md) for the current configuration.
+See the [serving guide](../../serve/gemma4.md) for the current configuration.

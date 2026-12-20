@@ -1,18 +1,17 @@
 # Serving Inkling 2 Mini on an N300d
 
-Run `pixi install` and download the checkpoint. The default address is `127.0.0.1:8000`.
+Follow the [quick start](../../README.md#quick-start) to download the pinned checkpoint. Choose one server command.
 
-    pixi run hf download thinkingmachines/Inkling-2-Mini --revision 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c
     just serve-inkling2    # 4 requests at once, each with a context of up to 256K
     just serve-inkling2 1  # 1 request at once
 
-The first start packs weights into `cache/` and takes a few minutes. Later starts take about 30 seconds. [Stop the server](serving.md#stopping-the-server) before switching configurations.
+The first start packs weights into `cache/` and takes a few minutes. Later starts take about 30 seconds. [Stop the server](README.md#stopping-the-server) before switching configurations.
 
-The server exits when the device makes no progress for 30 seconds. We saw this twice and [fixed a likely cause](experiments/2026-12-20-multicast-hang.md). Run `tt-smi -r` and start it again. `DEVICE_TIMEOUT` changes the limit.
+The server exits when the device makes no progress for 30 seconds. We saw this twice and [fixed a likely cause](../experiments/2026-12-20-multicast-hang.md). After the server exits, check that the card is idle before running `tt-smi -r` and restarting. `DEVICE_TIMEOUT` changes the limit.
 
 ## Choose a number of requests
 
-The [recipe](../justfile) takes the number of concurrent requests first, up to 16. All requests share a KV cache of about 359K tokens. One request can use the model's whole context of 262,144 tokens if the others leave enough room. vLLM preempts requests when the cache fills.
+The [recipe](../../justfile) takes the number of concurrent requests first, up to 16. All requests share a KV cache of about 359K tokens. One request can use the model's whole context of 262,144 tokens if the others leave enough room. vLLM preempts requests when the cache fills.
 
 | Running requests | Rows per step        | Time of a step | Per request | All together |
 | ---------------: | -------------------- | -------------: | ----------: | -----------: |
@@ -22,23 +21,23 @@ The [recipe](../justfile) takes the number of concurrent requests first, up to 1
 |           5 to 8 | 1 each, no drafts    |          43 ms |    23 tok/s |    180 tok/s |
 |          9 to 16 | 1 each, no drafts    |          67 ms |    15 tok/s |    234 tok/s |
 
-The step times hold at a few hundred tokens of context, and [longer contexts](#limits) take longer. The speeds are for 1, 2, 4, 8 and 16 requests that write different programs. [Agents reach more](experiments/2026-12-17-inkling2-serving.md#live-pi-agents) with one request, because their text is easier to draft. Four suit coding agents: eight halve the speed of each and add only 11% to the total.
+The step times hold at a few hundred tokens of context, and [longer contexts](#limits) take longer. The speeds are for 1, 2, 4, 8 and 16 requests that write different programs. [Agents reach more](../experiments/2026-12-17-inkling2-serving.md#live-pi-agents) with one request, because their text is easier to draft. Four suit coding agents: eight halve the speed of each and add only 11% to the total.
 
 ## Run a coding agent
 
-Run `just pi-agent inkling2` as described in [Run a coding agent](../README.md#run-a-coding-agent).
+Run `just pi-agent inkling2` as described in [Run a coding agent](../../README.md#run-a-coding-agent).
 
 Pi sends its thinking level as the chat template's `reasoning_effort`, which the template turns into a number from 0 to 0.99. The model may still think for a few sentences at `none`. Leave room for that when you limit the output of a request.
 
 The recipe sets `top_k` to 64, because the device returns the 64 largest logits of each row. The checkpoint's default temperature is 1. Logprobs, penalties, structured output and larger top-k values need all logits, so they take a slower step and vLLM's sampler.
 
-To see how well agents do, give them small repositories with a bug or a missing feature. [pi_tasks.py](../scripts/serve/pi_tasks.py) starts a fresh Pi for each of six [tasks](../scripts/serve/tasks), then runs checks that the agent never saw. It needs `bwrap`, because the agents run any command the model writes.
+To see how well agents do, give them small repositories with a bug or a missing feature. [pi_tasks.py](../../scripts/serve/pi_tasks.py) starts a fresh Pi for each of six [tasks](../../scripts/serve/tasks), then runs checks that the agent never saw. It needs `bwrap`, because the agents run any command the model writes.
 
     pixi run python scripts/serve/pi_tasks.py --agents 1 --repeat 2 --thinking medium --out artifacts/serve/pi-tasks
 
 ## Checking a change
 
-[Stop any manual server](serving.md#stopping-the-server). Compute the [reference logits](../scripts/accuracy/inkling2_kl.py) once on the CPU, which takes about 20 minutes. Then compare the device with them.
+[Stop any manual server](README.md#stopping-the-server). Compute the [reference logits](../../scripts/accuracy/inkling2_kl.py) once on the CPU, which takes about 20 minutes. Then compare the device with them.
 
     pixi run python scripts/accuracy/inkling2_kl.py reference artifacts/inkling2-kl.pt
     pixi run python scripts/accuracy/inkling2_kl.py device artifacts/inkling2-kl.pt --lanes 1 --rows 8
@@ -53,7 +52,7 @@ A change that moves data and leaves the math alone must keep every output bit. T
 
 ## Architecture
 
-[reference.py](../src/tt_models/models/inkling2/reference.py) holds the model in plain PyTorch and explains its parts. [tenstorrent.py](../src/tt_models/models/inkling2/tenstorrent.py) connects the device model to vLLM.
+[reference.py](../../src/tt_models/models/inkling2/reference.py) holds the model in plain PyTorch and explains its parts. [tenstorrent.py](../../src/tt_models/models/inkling2/tenstorrent.py) connects the device model to vLLM.
 
 ### Layers and visits
 
@@ -77,7 +76,7 @@ A lane keeps the state of one running request. The keys, the values and the inpu
 
 The checkpoint comes with a drafter of three dense layers. It reads four features of the target and proposes seven tokens at once. A recurrent net on the host then corrects them from left to right, because the block alone does not know which token precedes a draft.
 
-The host cannot score 200,000 tokens for every draft. It looks at 64 tokens from the block's head and at 128 likely successors of the draft before. [Without the successors](experiments/2026-12-17-inkling2-decode.md#the-drafts-that-survive) the right token was often missing.
+The host cannot score 200,000 tokens for every draft. It looks at 64 tokens from the block's head and at 128 likely successors of the draft before. [Without the successors](../experiments/2026-12-17-inkling2-decode.md#the-drafts-that-survive) the right token was often missing.
 
 Drafting stops when the chance that all drafts so far are right falls below 0.2. Each row adds 1.4 to 1.9 ms to a step, because it selects experts that no other row reads. The sampler accepts or rejects drafts [as for Qwen4](qwen4.md#mtp), so the text follows the target's distribution.
 
@@ -87,7 +86,7 @@ vLLM's prefix cache holds keys and values, but not the inputs of the convolution
 
 ### Precision
 
-Routed experts are BFP4. The checkpoint stores most of them in a 4-bit float format, and BFP4 adds an error of 11% of their norm. Projections, the head and the KV cache are BFP8. The [serving record](experiments/2026-12-17-inkling2-serving.md#quality) shows what this costs.
+Routed experts are BFP4. The checkpoint stores most of them in a 4-bit float format, and BFP4 adds an error of 11% of their norm. Projections, the head and the KV cache are BFP8. The [serving record](../experiments/2026-12-17-inkling2-serving.md#quality) shows what this costs.
 
 ## Limits
 
@@ -103,6 +102,6 @@ Routed experts are BFP4. The checkpoint stores most of them in a 4-bit float for
   |    252K |          258 s |        49.5 ms |  7.1 ms |
 
 - Prefill runs one request at a time, in chunks of 1,024 tokens. Other requests decode one step after each chunk.
-- The weights of the experts limit a step. A visit reads [about 24 experts for five rows](experiments/2026-12-17-inkling2-decode.md#what-limits-a-step-now).
-- Greedy text can change when a prefix comes from the cache or when other requests run. The model [amplifies rounding](experiments/2026-12-17-inkling2-serving.md#the-model-amplifies-rounding).
+- The weights of the experts limit a step. A visit reads [about 24 experts for five rows](../experiments/2026-12-17-inkling2-decode.md#what-limits-a-step-now).
+- Greedy text can change when a prefix comes from the cache or when other requests run. The model [amplifies rounding](../experiments/2026-12-17-inkling2-serving.md#the-model-amplifies-rounding).
 - Images and audio are not supported.

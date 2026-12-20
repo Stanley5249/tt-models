@@ -50,7 +50,9 @@ def texts(ckpt: Checkpoint, length: int) -> dict[str, torch.Tensor]:
         # the end of the prompt, and the turns after it
         first = max(min(turns[0].prompt, len(ids) - length), 0)
         out[path.name.split(".")[0]] = ids[first : first + length]
-    page = tokenizer((ROOT / "docs/qwen4.md").read_text())["input_ids"]
+    # Keep the docs case identical across edits to the serving guides.
+    prompt = ROOT / "scripts/accuracy/qwen4-prompt.txt"
+    page = tokenizer(prompt.read_text())["input_ids"]
     out["docs"] = torch.tensor(page[:length])
     return out
 
