@@ -31,11 +31,9 @@ On chip 1, all 42 [writers](../../src/tt_models/common/ops/kernels/ff_writer.cpp
 | Non-posted writes sent |  324696629 |         324696631 |       2 |
 | Write acknowledgements | 2927521505 |        2927521599 |      94 |
 
-The compiled hub sends 16 rows of 2,304 BF16 values in nine 8 KiB packets, then a four-byte signal. Each multicast expects [47 acknowledgements](../../src/tt_models/common/ops/placement.py). The gap fits the last data packet and the signal. The counters cannot identify the packets or explain why transmission stopped. The dispatch cores on both chips also showed 64 outstanding acknowledgements each, so that observation alone cannot locate the fault.
+The compiled hub sends 16 rows of 2,304 BF16 values in nine 8 KiB packets, then a four-byte signal. Each multicast expects [47 acknowledgements](../../src/tt_models/common/ops/placement.py). The gap fits the last data packet and the signal. The dispatch cores on both chips also showed 64 outstanding acknowledgements each, so that observation alone cannot locate the fault.
 
-On N300 with TTNN `0.83.0+flight.543e3b9401`, we replayed the expert operation from layer 0 of `thinkingmachines/Inkling-2-Mini@5703cc202c340ac1bfcaa761345d5fd4cfc1d21c` with fixed random inputs and eight experts per row. The hub disassembly matched the stalled build. All 204,800 calls finished. Every 1,024 calls we compared both chips with the untraced output and found no differences. This isolated test omits the traffic and changing routes of four live requests.
-
-For a repeat, capture the stacks and NoC counters while the server is alive. Read NoC 1 command buffers 0 and 2 on the hub twice, including their busy bits, destinations and lengths. This can distinguish a pending data write and signal from a signal that left the hub but never woke a worker. Qwen4 uses the same hub with a different worker layout. Its host stack alone cannot establish that it hit this failure.
+Replaying the expert operation alone did not reproduce it. All 204,800 calls on fixed inputs finished with the right output. A [stress test of the multicast](2026-12-20-multicast-hang.md) did, and explains the two packets that never left.
 
 [integrated models]: https://github.com/Stanley5249/tt-models/commit/6adf9dda621d7b0f3eb26a765156293517ccdc7c
 [validation suite]: 2026-12-13-validation-suite.md

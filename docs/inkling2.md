@@ -8,7 +8,7 @@ Run `pixi install` and download the checkpoint. The default address is `127.0.0.
 
 The first start packs weights into `cache/` and takes a few minutes. Later starts take about 30 seconds. [Stop the server](serving.md#stopping-the-server) before switching configurations.
 
-The server exits when the device makes no progress for 30 seconds. [We saw this once](experiments/2026-12-17-inkling2-serving.md#one-hang-that-we-cannot-explain). Run `tt-smi -r` and start it again. `DEVICE_TIMEOUT` changes the limit.
+The server exits when the device makes no progress for 30 seconds. We saw this twice and [fixed a likely cause](experiments/2026-12-20-multicast-hang.md). Run `tt-smi -r` and start it again. `DEVICE_TIMEOUT` changes the limit.
 
 ## Choose a number of requests
 

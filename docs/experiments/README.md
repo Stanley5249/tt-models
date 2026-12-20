@@ -45,6 +45,7 @@ The [device decoder](2026-12-08-qwen4-consolidation.md) replaced the hybrid mode
 | --- | --- |
 | How did the model come to the device? | [First device version](2026-12-16-inkling2-device.md) |
 | Is the served model fast and good enough for live agents? | [Serving](2026-12-17-inkling2-serving.md) |
+| Why did the server stop? | [Multicast hang](2026-12-20-multicast-hang.md), which concerns all models |
 | What limits decode, and why were the drafts wrong? | [Decode](2026-12-17-inkling2-decode.md) |
 
 ## Compare measurements

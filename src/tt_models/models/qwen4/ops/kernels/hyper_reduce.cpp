@@ -1,13 +1,15 @@
 // Reducer: builds the selectors, collects the workers' stacked rows, then multicasts its result
 // (inverse norms or a low-rank tile) or writes the injection weights.
 #include "api/dataflow/dataflow_api.h"
+#include "../../../../common/ops/kernels/multicast.hpp"
 #include "hyper.hpp"
 
-constexpr uint32_t X0 = get_compile_time_arg_val(NEXT_CT);
-constexpr uint32_t Y0 = get_compile_time_arg_val(NEXT_CT + 1);
-constexpr uint32_t X1 = get_compile_time_arg_val(NEXT_CT + 2);
-constexpr uint32_t Y1 = get_compile_time_arg_val(NEXT_CT + 3);
-constexpr uint32_t DESTS = get_compile_time_arg_val(NEXT_CT + 4);
+constexpr MulticastGrid GRID = {
+    get_compile_time_arg_val(NEXT_CT),
+    get_compile_time_arg_val(NEXT_CT + 1),
+    get_compile_time_arg_val(NEXT_CT + 2),
+    get_compile_time_arg_val(NEXT_CT + 3),
+    get_compile_time_arg_val(NEXT_CT + 4)};
 constexpr auto wo_args = TensorAccessorArgs<NEXT_CT + 5>();
 
 void kernel_main() {
@@ -42,10 +44,8 @@ void kernel_main() {
     noc_semaphore_wait(arrived, W);
     cb_push_back(CB_RIN, STACK_T);
     cb_wait_front(CB_RINV, S);
-    noc_async_write_multicast(
-        get_read_ptr(CB_RINV), get_noc_multicast_addr(X0, Y0, X1, Y1, get_write_ptr(CB_INV)), S * F32_TILE, DESTS);
+    multicast_block(GRID, get_read_ptr(CB_RINV), get_write_ptr(CB_INV), S * F32_TILE, get_semaphore(SEM_INV), 1);
     noc_async_write_barrier();
-    noc_semaphore_inc_multicast(get_noc_multicast_addr(X0, Y0, X1, Y1, get_semaphore(SEM_INV)), 1, DESTS);
     cb_pop_front(CB_RINV, S);
 
     // u, then the low-rank tiles to every core
@@ -53,10 +53,8 @@ void kernel_main() {
     noc_semaphore_wait(arrived, 2 * W);
     cb_push_back(CB_RU, WD_COLS * STACK_T);
     cb_wait_front(CB_RLOW, LOW_T);
-    noc_async_write_multicast(
-        get_read_ptr(CB_RLOW), get_noc_multicast_addr(X0, Y0, X1, Y1, get_write_ptr(CB_LOW)), LOW_T * BF16_TILE, DESTS);
+    multicast_block(GRID, get_read_ptr(CB_RLOW), get_write_ptr(CB_LOW), LOW_T * BF16_TILE, get_semaphore(SEM_LOW), 1);
     noc_async_write_barrier();
-    noc_semaphore_inc_multicast(get_noc_multicast_addr(X0, Y0, X1, Y1, get_semaphore(SEM_LOW)), 1, DESTS);
     cb_pop_front(CB_RLOW, LOW_T);
     if constexpr (COMBINE) {
         const auto wo = TensorAccessor(wo_args, wo_addr, BF16_TILE);
@@ -68,5 +66,4 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(CB_RW, S);
     }
-    noc_async_atomic_barrier();
 }

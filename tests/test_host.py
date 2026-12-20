@@ -177,3 +177,15 @@ def test_stream_choice_is_stored_and_unchanged(
     ]
     assert first.prefetch == [annealer.state["prefetch", b, 0] for b in range(n)]
     assert first.prefetch_noc == [annealer.state["noc", b, 0] for b in range(n)]
+
+
+def test_kernels_share_one_multicast():
+    """A multicast that starts while another is moving can hang the NoC, see multicast.hpp."""
+    source = Path(placement.__file__).parents[2]
+    kernels = [*source.rglob("*.cpp"), *source.rglob("*.hpp")]
+    users = {
+        p.name
+        for p in kernels
+        if "_multicast(" in p.read_text().replace("get_noc_", "")
+    }
+    assert users == {"multicast.hpp"}

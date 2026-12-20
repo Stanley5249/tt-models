@@ -112,7 +112,7 @@ Requests beyond four run without drafts. One draft each for eight requests would
 
 ## One hang that we cannot explain
 
-The first run with four agents stopped after 92 seconds. A [later stall](2026-12-20-model-integration.md#where-inkling-stopped) left both chips readable. The following retries of the first workload and related stress tests all finished:
+The first run with four agents stopped after 92 seconds. A [later stall](2026-12-20-model-integration.md#where-inkling-stopped) left both chips readable and had [a cause that we fixed](2026-12-20-multicast-hang.md). The following retries of the first workload and related stress tests all finished:
 
 | Load after the hang                                                 |   Time |    Requests |
 | ------------------------------------------------------------------- | -----: | ----------: |

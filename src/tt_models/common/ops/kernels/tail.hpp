@@ -82,6 +82,7 @@ constexpr uint32_t tail_outputs() {
 }
 
 #if !defined(UCK_CHLKC_UNPACK) && !defined(UCK_CHLKC_MATH) && !defined(UCK_CHLKC_PACK)
+#include "multicast.hpp"
 // Worker writer. Runtime args from `arg` on: gamma addresses, residual addresses, output addresses.
 // All of these tensors are bf16 TILE interleaved [1, 1, 32, W] in L1 or DRAM; `TA` is the index of their
 // accessor compile-time args (gammas, residuals, outputs share one accessor each).
@@ -174,8 +175,7 @@ struct TailWriter {
 };
 
 // Hub: turns the workers' sums into inverses, round by round. The multicast rectangle is the whole grid.
-FORCE_INLINE void serve_norm_rounds(
-    uint32_t workers, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t dests) {
+FORCE_INLINE void serve_norm_rounds(uint32_t workers, const MulticastGrid& grid) {
     if constexpr (ROUNDS == 0) {
         return;
     }
@@ -198,13 +198,9 @@ FORCE_INLINE void serve_norm_rounds(
         noc_semaphore_set(arrived, 0);
         cb_push_back(CB_SQIN, workers);
         cb_wait_front(CB_INVOUT, 1);
-        noc_async_write_multicast(
-            get_read_ptr(CB_INVOUT), get_noc_multicast_addr(x0, y0, x1, y1, inv), F32_TILE, dests);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_inv) = r + 1;
-        noc_semaphore_set_multicast(sem_inv, get_noc_multicast_addr(x0, y0, x1, y1, sem_inv), dests);
-        noc_async_writes_flushed();
+        multicast_block(grid, get_read_ptr(CB_INVOUT), inv, F32_TILE, sem_inv, r + 1);
+        noc_async_write_barrier();
         cb_pop_front(CB_INVOUT, 1);
     }
-    noc_async_write_barrier();
 }
 #endif
