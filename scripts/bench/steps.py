@@ -128,7 +128,7 @@ def main() -> None:
             output.append(step())
             ms.append((time.perf_counter() - start) * 1e3)
     name = f"{args.model} {args.lanes}x{args.rows}"
-    report(name, ms[WARMUP:], output)
+    report(name, ms[WARMUP:], output[WARMUP:])
     times = ms[WARMUP:]
     print(f"{name}: mean {statistics.mean(times):.3f} ms, max {max(times):.3f} ms")
 
