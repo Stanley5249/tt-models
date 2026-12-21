@@ -122,7 +122,7 @@ The default checkpoint is Google's original BF16 one, which stays closer to the 
 
 Set `LAUNCHER` to wrap the server inside the Pixi environment. For example, `LAUNCHER="/usr/bin/time -v" just serve-gemma4` reports resource use when the server exits. Leave it unset for a normal run.
 
-The pinned TTNN wheel includes the [Flight Recorder](https://github.com/Stanley5249/tt-metal/blob/v0.83.0-conda.5/fork/flight-recorder.md). Record the server with [tt-warm](https://github.com/Stanley5249/tt-warm/blob/v0.4.0/docs/usage.md#servers) and stop it with Ctrl+C to finish the recording:
+The pinned TTNN wheel includes the [Flight Recorder](https://github.com/Stanley5249/tt-metal/blob/v0.83.0-conda.5/fork/flight-recorder.md). Record the server with [tt-warm](https://github.com/Stanley5249/tt-warm/blob/main/docs/usage.md#servers) and stop it with Ctrl+C to finish the recording:
 
     pixi run tt-warm record --name gemma4 -- just serve-gemma4
 
