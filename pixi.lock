@@ -46,12 +46,12 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_7.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-      - conda: https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/tt-metal-0.83.0%2Bconda.2-0.conda
+      - conda: https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.5/tt-metal-0.83.0%2Bconda.5-0.conda
       - pypi: ./
-      - pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl
+      - pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.5/ttnn-0.83.0%2Bconda.5-cp312-cp312-linux_x86_64.whl
       - pypi: direct+https://github.com/Stanley5249/tt-warm/releases/download/v0.1.0/tt_warm-0.1.0-py3-none-any.whl
       - pypi: direct+https://github.com/Stanley5249/vllm-tenstorrent/releases/download/vllm-build-d865a269/vllm-0.35.0rc1.dev271%2Bgd865a269a.empty-cp312-cp312-linux_x86_64.whl
-      - pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=22a10bd39033200f211cc6dd7d9d557e66be691e#22a10bd39033200f211cc6dd7d9d557e66be691e
+      - pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=4679ddc6fea19bef97d6b48a906d83e1afe76ce8#4679ddc6fea19bef97d6b48a906d83e1afe76ce8
       - pypi: https://download-r2.pytorch.org/whl/cpu/torch-2.14.1%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl
       - pypi: https://download-r2.pytorch.org/whl/cpu/torchvision-0.29.2%2Bcpu-py3-none-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/02/c3/253a89ee03fc9b9682f1541728eb66db7db22148cd94f89ab22528cd1e1b/deprecation-2.1.0-py2.py3-none-any.whl
@@ -697,12 +697,12 @@ packages:
   run_exports: {}
   size: 119208
   timestamp: 1792758382821
-- conda: https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/tt-metal-0.83.0%2Bconda.2-0.conda
+- conda: https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.5/tt-metal-0.83.0%2Bconda.5-0.conda
   name: tt-metal
-  version: 0.83.0+conda.2
+  version: 0.83.0+conda.5
   build: '0'
   subdir: noarch
-  sha256: 955668d6800abac9d78475c7c6a3db94801352b8d164d24244d5f7593d3ff9fe
+  sha256: 30c80e98b5e24a036640e1897dca7c6082b1c31d6d77d0b96920d63f070852d7
   depends:
   - __glibc >=2.34
   - libgcc >=13
@@ -711,8 +711,9 @@ packages:
   - libnuma
   - mpc
   - zstd
+  file_name: tt-metal-0.83.0+conda.5-0.conda
   license: Apache-2.0
-  timestamp: 1796545440620
+  timestamp: 1797797777844
 - pypi: ./
   name: tt-models
   requires_dist:
@@ -727,9 +728,9 @@ packages:
   - vllm-tenstorrent
   - xgrammar>=0.2.9,<0.3
   requires_python: '>=3.12'
-- pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl
+- pypi: direct+https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.5/ttnn-0.83.0%2Bconda.5-cp312-cp312-linux_x86_64.whl
   name: ttnn
-  version: 0.83.0+conda.2
+  version: 0.83.0+conda.5
   requires_dist:
   - numpy>=1.24.4,<2
   - loguru>=0.6.0
@@ -841,7 +842,7 @@ packages:
   - opentelemetry-semantic-conventions-ai>=0.4.1 ; extra == 'otel'
   - vllm-gguf-plugin>=0.0.2 ; extra == 'extra-quant'
   requires_python: '>=3.11,<3.15'
-- pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=22a10bd39033200f211cc6dd7d9d557e66be691e#22a10bd39033200f211cc6dd7d9d557e66be691e
+- pypi: git+https://github.com/Stanley5249/vllm-tenstorrent.git?rev=4679ddc6fea19bef97d6b48a906d83e1afe76ce8#4679ddc6fea19bef97d6b48a906d83e1afe76ce8
   name: vllm-tenstorrent
   version: 0.1.0
   requires_dist:

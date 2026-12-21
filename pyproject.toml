@@ -53,7 +53,7 @@ platforms = [{ subdir = "linux-64", glibc = "2.34" }]
 # Pin the native libraries and the TTNN wheel to the same tt-metal release.
 [tool.pixi.dependencies]
 python = "3.12.*"
-tt-metal = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/tt-metal-0.83.0%2Bconda.2-0.conda", sha256 = "955668d6800abac9d78475c7c6a3db94801352b8d164d24244d5f7593d3ff9fe" }
+tt-metal = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.5/tt-metal-0.83.0%2Bconda.5-0.conda", sha256 = "30c80e98b5e24a036640e1897dca7c6082b1c31d6d77d0b96920d63f070852d7" }
 
 [tool.pixi.activation.env]
 LD_LIBRARY_PATH = "$CONDA_PREFIX/lib"
@@ -68,13 +68,13 @@ TT_METAL_PROFILER_DIR = "${TT_METAL_PROFILER_DIR:-$PIXI_PROJECT_ROOT/artifacts/p
 [tool.pixi.pypi-dependencies]
 # This repository's package (src/tt_models), editable.
 tt-models = { path = ".", editable = true }
-ttnn = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.2/ttnn-0.83.0%2Bconda.2-cp312-cp312-linux_x86_64.whl" }
+ttnn = { url = "https://github.com/Stanley5249/tt-metal/releases/download/v0.83.0-conda.5/ttnn-0.83.0%2Bconda.5-cp312-cp312-linux_x86_64.whl" }
 # TTNN 0.83.0 bundles triage without declaring its Python dependencies.
 pycapnp = "==2.0.0"
 tt-exalens = "==0.4.1"
 tt-umd = "==0.9.12"
 # The vLLM platform: Model Runner V2 on Tenstorrent devices.
-vllm-tenstorrent = { git = "https://github.com/Stanley5249/vllm-tenstorrent.git", rev = "22a10bd39033200f211cc6dd7d9d557e66be691e" }
+vllm-tenstorrent = { git = "https://github.com/Stanley5249/vllm-tenstorrent.git", rev = "4679ddc6fea19bef97d6b48a906d83e1afe76ce8" }
 # Upstream main d865a2 with Model Runner V2 and the Rust frontend, the
 # revision vllm-tenstorrent is tested with, as an `empty` target wheel.
 vllm = { url = "https://github.com/Stanley5249/vllm-tenstorrent/releases/download/vllm-build-d865a269/vllm-0.35.0rc1.dev271%2Bgd865a269a.empty-cp312-cp312-linux_x86_64.whl" }
