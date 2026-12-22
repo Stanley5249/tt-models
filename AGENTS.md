@@ -37,7 +37,7 @@ Follow the [backend configuration rules](https://github.com/Stanley5249/vllm-ten
 - Keep project instructions self-contained. Put verified TT terms and reusable techniques in the Tenstorrent skill with sources and conditions.
 - Explain recurring inference terms in the [glossary](docs/glossary.md). Keep historical timer details with the report. Explain unfamiliar terms on first use.
 - Keep runs under `artifacts/`. Include only the suite metrics needed for the [experiment record](docs/experiments/README.md).
-- Follow the [evidence and cleanup rules](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/references/profiling.md#keep-evidence-for-a-decision). Verify that a clean checkout suffices to review the result. You may remove obsolete outputs from earlier runs under those rules.
+- Cite only files that a clean checkout contains. Ask before you delete an output that is costly or hard to reproduce.
 
 ## Privacy
 
