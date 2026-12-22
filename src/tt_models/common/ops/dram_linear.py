@@ -8,7 +8,7 @@ grid while the workers already stream their first blocks.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, overload
+from typing import TYPE_CHECKING
 
 import torch
 import ttnn
@@ -32,6 +32,7 @@ from tt_models.common.ops.program import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import overload
 
     from tt_models.common.device import WeightLoader
     from tt_models.common.ops.companion import Companion
@@ -112,24 +113,27 @@ class DramLinear:
         assert not self.exchange or self.blocks <= self.place.stride
         return prefetcher.add(weight, self.block_tiles, self.blocks)
 
-    @overload
-    def __call__(
-        self,
-        x: ttnn.Tensor | list[ttnn.Tensor],
-        weight: ttnn.Tensor,
-        tail: None = None,
-        fetch: Fetch | None = None,
-        maker: Companion | None = None,
-    ) -> ttnn.Tensor: ...
+    # Registering overloads at runtime keeps these module globals and TTNN objects alive at shutdown.
+    if TYPE_CHECKING:
 
-    @overload
-    def __call__(
-        self,
-        x: ttnn.Tensor,
-        weight: ttnn.Tensor,
-        tail: Tail,
-        fetch: Fetch | None = None,
-    ) -> list[ttnn.Tensor]: ...
+        @overload
+        def __call__(
+            self,
+            x: ttnn.Tensor | list[ttnn.Tensor],
+            weight: ttnn.Tensor,
+            tail: None = None,
+            fetch: Fetch | None = None,
+            maker: Companion | None = None,
+        ) -> ttnn.Tensor: ...
+
+        @overload
+        def __call__(
+            self,
+            x: ttnn.Tensor,
+            weight: ttnn.Tensor,
+            tail: Tail,
+            fetch: Fetch | None = None,
+        ) -> list[ttnn.Tensor]: ...
 
     def __call__(
         self,
