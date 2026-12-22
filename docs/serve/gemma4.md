@@ -132,7 +132,7 @@ Use [`agents.py`](../../scripts/serve/agents.py) to load the server as several P
 
     pixi run python scripts/serve/agents.py --model gemma4 --agents 4 --turns 12 --events "$RECORDER"
 
-`--events` adds each agent's turns and tool waits to the same timeline. Two runs with the same options send the same load, so you can compare their totals. For one decode step without a server, record [`decode.py`](../../scripts/bench/decode.py).
+`--events` adds each agent's turns and tool waits to the same timeline. Match the client turn to the engine request by looking for its `X-Request-Id` inside the engine ID. Check the full turn number so turn 1 does not match turn 10. Two runs with the same options send the same load, so you can compare their totals. For one decode step without a server, record [`decode.py`](../../scripts/bench/decode.py).
 
 For a running server, set `timing` in `--additional-config.tenstorrent` to log host time for prefill and decode submission. The decode timer stops when the host submits the work. Use the device trace for execution time.
 

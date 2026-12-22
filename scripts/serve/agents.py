@@ -12,7 +12,8 @@ It prints each agent's totals and what a user of the server feels: the time to t
 decode rate, and the output tokens per second over all agents.
 
 `--events` writes one JSON line per turn to `<dir>/<pid>/events.jsonl`, on the clock that
-tt-metal's flight recorder uses. The turn's text is the id that the engine gives the request.
+tt-metal's flight recorder uses. The turn's text is the X-Request-Id sent by the client.
+Look for that value inside the engine request ID, which can add a prefix and suffix.
 """
 
 import argparse
