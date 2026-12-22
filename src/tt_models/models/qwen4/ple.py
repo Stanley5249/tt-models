@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 
 class HostPLE:
-    """Map the BF16 rows read-only."""
+    """Look up BF16 rows without loading entire shards into RAM."""
 
     def __init__(self, snapshot: Path):
         config = json.loads((snapshot / "config.json").read_bytes())["text_config"]

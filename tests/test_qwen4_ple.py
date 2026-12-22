@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+import pytest
 import torch
 from safetensors.torch import save_file
 
+from tt_models.models.qwen4.checkpoint import Weights
 from tt_models.models.qwen4.ple import HostPLE
 
 if TYPE_CHECKING:
@@ -46,6 +48,23 @@ def _snapshot(root: Path):
         json.dumps({"weight_map": weight_map})
     )
     return table
+
+
+@pytest.mark.filterwarnings("error:The given NumPy array is not writable")
+def test_mapped_writes_stay_private(tmp_path: Path):
+    table = _snapshot(tmp_path)
+    weights = Weights(tmp_path)
+    name = (
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+    )
+    path, *_ = weights.region(name)
+    path.chmod(0o444)
+    original = path.read_bytes()
+    mapped = weights.tensor(name)
+    mapped[0].fill_(1)
+    assert mapped[0].eq(1).all()
+    assert path.read_bytes() == original
+    torch.testing.assert_close(weights.tensor(name), table[:17], rtol=0, atol=0)
 
 
 def test_ple_lookup_chunks_and_rollback(tmp_path: Path):

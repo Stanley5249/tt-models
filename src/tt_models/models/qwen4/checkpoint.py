@@ -1,4 +1,4 @@
-"""Read-only tensor mappings for the Qwen4 BF16 checkpoint."""
+"""Copy-on-write tensor mappings for the Qwen4 BF16 checkpoint."""
 
 from __future__ import annotations
 
@@ -38,5 +38,6 @@ class Weights(TensorIndex):
 
     def tensor(self, name: str) -> torch.Tensor:
         path, offset, size, dtype, shape = self.region(name)
-        mapped = np.memmap(path, mode="r", dtype=np.uint8, offset=offset, shape=(size,))
+        # PyTorch needs writable storage. Only modified pages get private copies.
+        mapped = np.memmap(path, mode="c", dtype=np.uint8, offset=offset, shape=(size,))
         return torch.from_numpy(mapped).view(dtype).reshape(shape)
