@@ -57,6 +57,8 @@ from serve.api import metrics as server_metrics
 from serve.replay import Totals
 from serve.schemas import COEXIST, QUALITY, REPLAY, Coexist, Quality
 
+from tt_models.common.cache import CACHE
+
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable
     from typing import TextIO
@@ -64,7 +66,7 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
-KL_TEXTS = ROOT / "cache/qwen4-kl"
+KL_TEXTS = CACHE / "qwen4-kl"
 DEVICE = "/dev/tenstorrent/0"
 # Held for a whole run, so a second suite fails at once instead of racing for the device.
 LOCK = Path(tempfile.gettempdir()) / "tt-models-suite.lock"

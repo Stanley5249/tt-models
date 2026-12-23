@@ -2,7 +2,7 @@
 
 The TT side prefills `--prompt-len` tokens and then decodes the following
 `--decode-steps` reference tokens one at a time, so every compared row has the
-same context on both sides. Reference logits are cached under cache/ref/.
+same context on both sides. Reference logits are cached under ~/.cache/tt-models/ref/.
 With several `--offsets`, each one starts a text segment at that token of the
 README and the rows of all segments are pooled (one model load). Every segment
 starts with BOS, as Gemma expects. Without it, even BF16 against fp32 arithmetic
@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 import torch
 from transformers import AutoTokenizer
 
+from tt_models.common.cache import CACHE
 from tt_models.models.gemma4.checkpoint import Checkpoint
 
 if __package__:
@@ -33,8 +34,6 @@ else:
 
 if TYPE_CHECKING:
     from accuracy.schemas import Compare, Row
-
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def segments(ckpt: Checkpoint, offsets: list[int], n: int) -> list[torch.Tensor]:
@@ -59,7 +58,7 @@ def reference_logits(
 ) -> torch.Tensor:
     tag = f"-at{offset}" if offset else ""
     name = f"readme-bos{tag}-n{ids.shape[0]}-from{first}-L{layers}{suffix}.pt"
-    path = ROOT / "cache" / "ref" / ckpt.cache_name / name
+    path = CACHE / "ref" / ckpt.cache_name / name
     if path.exists():
         return torch.load(path)
     if suffix:
@@ -162,7 +161,6 @@ def main():
         model = Gemma4TT(
             mesh,
             Checkpoint(args.model) if args.model else ckpt,
-            cache_root=ROOT / "cache",
             max_batch=args.batch,
             num_layers=args.layers,
             precision=Precision.parse(args.precision),

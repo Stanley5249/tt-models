@@ -164,7 +164,7 @@ def test_stream_choice_is_stored_and_unchanged(
     workers = [(x, y) for y in range(3) for x in range(4)]
     spare = [(4, y) for y in range(4)]
     coords = {c: (c[0] + 1, c[1] + 1) for c in workers + spare}
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(routes, "CACHE", tmp_path)
     first = routes.choose_streams(banks, coords, workers, spare)
     again = routes.choose_streams(banks, dict(reversed(coords.items())), workers, spare)
     assert again == first

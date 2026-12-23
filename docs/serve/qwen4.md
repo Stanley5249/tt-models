@@ -6,7 +6,7 @@ Follow the [quick start](../../README.md#quick-start) to download the pinned che
     just serve-qwen4 1 8  # 1 draft, 8 requests at once with up to 64K each
     just serve-qwen4 0    # target only, any sampling option
 
-The first start packs weights into `cache/qwen4/` and takes a few minutes. Later starts take about a minute. [Stop the server](README.md#stopping-the-server) before switching configurations.
+The first start packs weights into `~/.cache/tt-models/qwen4/` and takes a few minutes. Later starts take about a minute. [Stop the server](README.md#stopping-the-server) before switching configurations.
 
 ## Choose a context length and draft count
 
@@ -45,8 +45,8 @@ To measure the workload, replay a captured Pi session against the running server
 
 [Stop any manual server](README.md#stopping-the-server). Generate only the missing [reference logits](../../scripts/accuracy/qwen4_kl.py). The short reference covers four texts. The long reference stores the final 512 positions of a 6144-token input. The check scores 511 because the last token has no successor.
 
-    pixi run python scripts/accuracy/qwen4_kl.py reference cache/qwen4-kl/short.pt
-    pixi run python scripts/accuracy/qwen4_kl.py reference cache/qwen4-kl/long.pt \
+    pixi run python scripts/accuracy/qwen4_kl.py reference ~/.cache/tt-models/qwen4-kl/short.pt
+    pixi run python scripts/accuracy/qwen4_kl.py reference ~/.cache/tt-models/qwen4-kl/long.pt \
         --files scripts/accuracy/qwen4-prompt.txt src/tt_models/models/qwen4/model.py --length 6144 --tail 512
 
 The long input includes this guide. To compare with [the recorded KL](../experiments/2026-12-13-validation-suite.md#the-kl-gate), use the original cached `long.pt`. Regenerating it from the revised guide changes the text. Reuse the same files for the baseline and candidate. If you regenerate a reference after either input changes, rerun the baseline.

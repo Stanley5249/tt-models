@@ -22,6 +22,7 @@ from typing import Any
 import torch
 import ttnn
 
+from tt_models.common.cache import CACHE
 from tt_models.common.device import HIFI3, TILE, WeightLoader
 from tt_models.common.ops.dram_linear import DramLinear
 from tt_models.common.ops.feed_forward import FeedForwardOp, down_blocks, gate_up_units
@@ -459,7 +460,7 @@ class Inkling2:
         self,
         mesh: ttnn.MeshDevice,
         ckpt: Checkpoint,
-        cache_root: Path = Path("cache"),
+        cache_root: Path = CACHE,
         lanes: int = 4,
         max_tokens: int = 8192,
         snapshots: int = 0,

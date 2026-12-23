@@ -42,7 +42,7 @@ pixi run hf download thinkingmachines/Inkling-2-Mini --revision 5703cc202c340ac1
 just serve-inkling2
 ```
 
-The first run packs weights into `cache/`. Once the server starts, check the OpenAI-compatible API from another terminal.
+The first run packs weights into `~/.cache/tt-models/`. Once the server starts, check the OpenAI-compatible API from another terminal.
 
 ```sh
 curl -fsS http://127.0.0.1:8000/v1/models

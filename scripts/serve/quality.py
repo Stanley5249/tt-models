@@ -17,7 +17,7 @@ and tool calls, scored automatically, in about 10 minutes at the default sizes.
 
 Coding and tools are greedy.
 
-The texts download once to `cache/texts/`. Each seed's results are kept, so that two servers
+The texts download once to `~/.cache/tt-models/texts/`. Each seed's results are kept, so that two servers
 compare per seed and as a mean.
 """
 
@@ -40,6 +40,8 @@ from typing import TYPE_CHECKING
 import httpx
 from api import Completion
 
+from tt_models.common.cache import CACHE
+
 if TYPE_CHECKING:
     from serve.schemas import Passed, Quality, RetrievalRun, Seed
     from tokenizers import Tokenizer
@@ -53,7 +55,7 @@ TEXTS = {
 MATH500 = (
     "https://huggingface.co/datasets/HuggingFaceH4/MATH-500/resolve/main/test.jsonl"
 )
-CACHE = Path("cache/texts")
+TEXT_CACHE = CACHE / "texts"
 ADJECTIVES = "amber azure crimson golden ivory jade scarlet silver violet copper"
 ANIMALS = "falcon otter badger heron lynx marten raven salmon tiger walrus"
 NAMES = [
@@ -340,9 +342,9 @@ async def tools(client: httpx.AsyncClient) -> Passed:
 
 
 def fetch(name: str, url: str) -> str:
-    path = CACHE / name
+    path = TEXT_CACHE / name
     if not path.exists():
-        CACHE.mkdir(parents=True, exist_ok=True)
+        TEXT_CACHE.mkdir(parents=True, exist_ok=True)
         r = httpx.get(url, timeout=60, follow_redirects=True)
         r.raise_for_status()
         path.write_bytes(r.content)

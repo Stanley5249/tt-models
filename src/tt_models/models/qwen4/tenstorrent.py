@@ -28,7 +28,6 @@ import time
 from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, ClassVar, Self
 
 import torch
@@ -48,7 +47,7 @@ from vllm_tenstorrent.model import (
 from tt_models.common.mesh import n300_spec
 from tt_models.common.ops.sampling import MAX_TOP_K
 from tt_models.common.speculation import Sampling
-from tt_models.models.qwen4.checkpoint import cache_revision, snapshot_path
+from tt_models.models.qwen4.checkpoint import cache_dir, snapshot_path
 from tt_models.models.qwen4.engine import Engine, Entry
 from tt_models.models.qwen4.lanes import Snapshot, dram_free
 from tt_models.models.qwen4.model import Qwen4TT
@@ -197,7 +196,7 @@ class Qwen4:
     def load(cls, vllm_config: VllmConfig, mesh: Any) -> Self:
         cfg = vllm_config.model_config
         snapshot = snapshot_path(cfg)
-        cache = Path("cache/qwen4") / cache_revision(snapshot)
+        cache = cache_dir(snapshot)
         cache.mkdir(parents=True, exist_ok=True)
         spec = vllm_config.speculative_config
         depth = spec.num_speculative_tokens if spec is not None else 0

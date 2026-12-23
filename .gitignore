@@ -5,4 +5,3 @@ __pycache__/
 
 # Outputs may be directories or symlinks.
 artifacts
-cache

@@ -154,7 +154,7 @@ def reference(args: argparse.Namespace) -> None:
 
 def device(args: argparse.Namespace) -> None:
     from tt_models.common.mesh import open_n300
-    from tt_models.models.qwen4.checkpoint import cache_revision
+    from tt_models.models.qwen4.checkpoint import cache_dir
     from tt_models.models.qwen4.engine import Engine
     from tt_models.models.qwen4.model import Qwen4TT
     from tt_models.models.qwen4.steps import STEP_ROWS
@@ -162,7 +162,7 @@ def device(args: argparse.Namespace) -> None:
     root = snapshot()
     entries = torch.load(args.path)
     longest = max(len(e["ids"]) for e in entries)
-    cache = Path("cache/qwen4") / cache_revision(root)
+    cache = cache_dir(root)
     results: dict[str, KL] = {}
     with open_n300(trace_region_size=400_000_000) as mesh:
         model = Qwen4TT(

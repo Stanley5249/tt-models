@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from huggingface_hub import snapshot_download
 
+from tt_models.common.cache import CACHE
 from tt_models.common.checkpoint import TensorIndex
 
 if TYPE_CHECKING:
@@ -25,12 +26,13 @@ def snapshot_path(cfg: ModelConfig) -> Path:
     )
 
 
-def cache_revision(snapshot: Path) -> str:
+def cache_dir(snapshot: Path) -> Path:
+    """The packed weights of a snapshot, named by its revision or else by its path."""
     path = snapshot.resolve()
     name = path.name
-    if len(name) == 40 and all(c in "0123456789abcdef" for c in name):
-        return name
-    return sha256(str(path).encode()).hexdigest()
+    if len(name) != 40 or any(c not in "0123456789abcdef" for c in name):
+        name = sha256(str(path).encode()).hexdigest()
+    return CACHE / "qwen4" / name
 
 
 class Weights(TensorIndex):

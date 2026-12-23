@@ -5,7 +5,7 @@ Follow the [quick start](../../README.md#quick-start) to download the pinned che
     just serve-inkling2    # 4 requests at once, each with a context of up to 256K
     just serve-inkling2 1  # 1 request at once
 
-The first start packs weights into `cache/` and takes a few minutes. Later starts take about 30 seconds. [Stop the server](README.md#stopping-the-server) before switching configurations.
+The first start packs weights into `~/.cache/tt-models/` and takes a few minutes. Later starts take about 30 seconds. [Stop the server](README.md#stopping-the-server) before switching configurations.
 
 The server exits when the device makes no progress for 30 seconds. We saw this twice and [fixed a likely cause](../experiments/2026-12-20-multicast-hang.md). After the server exits, check that the card is idle before running `tt-smi -r` and restarting. `DEVICE_TIMEOUT` changes the limit.
 

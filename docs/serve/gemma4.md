@@ -29,7 +29,7 @@ Use the default Python frontend for required or named tool calls. The pinned Rus
 
 ## Checking a change
 
-Gemma 4 accuracy scripts use the original BF16 checkpoint for input text and the default reference. Each snapshot has its own reference logits under `cache/ref/<cache_name>/`. Device tests use random weights but still read its `config.json`.
+Gemma 4 accuracy scripts use the original BF16 checkpoint for input text and the default reference. Each snapshot has its own reference logits under `~/.cache/tt-models/ref/<cache_name>/`. Device tests use random weights but still read its `config.json`.
 
 ```sh
 pixi run hf download google/gemma-4-26B-A4B-it

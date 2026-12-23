@@ -7,7 +7,6 @@ prefix-hit prefill against one full prefill, and the greedy step against the
 argmax of the full logits, ties included.
 """
 
-from pathlib import Path
 from typing import override
 
 import pytest
@@ -15,13 +14,13 @@ import torch
 import ttnn
 from fake_checkpoint import FakeCheckpoint
 
+from tt_models.common.cache import CACHE
 from tt_models.common.mesh import open_n300
 from tt_models.common.ops.lm_head import finish_step
 from tt_models.models.gemma4.model import GREEDY, LOGITS, SAMPLE, Gemma4TT
 
 pytestmark = pytest.mark.device
 
-CACHE = Path(__file__).resolve().parents[1] / "cache"
 PCC = 0.9995
 TYPES = ["sliding_attention", "full_attention"]
 

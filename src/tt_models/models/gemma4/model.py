@@ -12,13 +12,13 @@ moved, preempted, resumed and share cached prefixes without telling the model.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
 import ttnn
 from transformers.models.gemma4 import modeling_gemma4 as hf
 
+from tt_models.common.cache import CACHE
 from tt_models.common.device import (
     DRAM,
     HIFI3,
@@ -50,6 +50,7 @@ from tt_models.models.gemma4.reference import embed_scale
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
@@ -195,7 +196,7 @@ class Gemma4TT:
         self,
         mesh: ttnn.MeshDevice,
         ckpt: WeightSource | None = None,
-        cache_root: Path = Path("cache"),
+        cache_root: Path = CACHE,
         precision: Precision | None = None,
         max_batch: int = 4,
         max_seq_len: int = 32768,
@@ -225,8 +226,7 @@ class Gemma4TT:
         # "streams": the packed layouts of the stream programs (ops/), which share
         # names but not layouts with earlier caches of the same precision tag.
         cache_dir = (
-            Path(cache_root)
-            / f"{ckpt.cache_name}-tp{self.tp}-{precision.tag()}-streams"
+            cache_root / f"{ckpt.cache_name}-tp{self.tp}-{precision.tag()}-streams"
         )
         loader = WeightLoader(mesh, cache_dir)
         self.place = place = Placement(mesh)

@@ -78,7 +78,7 @@ def qwen4(mesh: Any, args: argparse.Namespace, length: int) -> Step:
     """Load the model and record its step."""
     from huggingface_hub import snapshot_download
 
-    from tt_models.models.qwen4.checkpoint import cache_revision
+    from tt_models.models.qwen4.checkpoint import cache_dir
     from tt_models.models.qwen4.engine import Engine, Entry
     from tt_models.models.qwen4.model import Qwen4TT
 
@@ -88,7 +88,7 @@ def qwen4(mesh: Any, args: argparse.Namespace, length: int) -> Step:
     model = Qwen4TT(
         mesh,
         root,
-        ROOT / "cache/qwen4" / cache_revision(root),
+        cache_dir(root),
         max_seq_len=-(-length // 64) * 64,
         lanes=args.lanes,
         mtp=False,

@@ -8,13 +8,14 @@ short: the latency of a read counts, because only few reads are in flight.
 import ast
 import hashlib
 import math
-import os
 import random
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+from tt_models.common.cache import CACHE
 
 type Coord = tuple[int, int]
 type Link = tuple[int, int, int, str]
@@ -34,8 +35,7 @@ def remembered[**P, T](search: Callable[P, T]) -> Callable[P, T]:
     def found(*args: P.args, **kwargs: P.kwargs) -> T:
         question = repr((search.__name__, args, sorted(kwargs.items()))).encode()
         digest = hashlib.blake2b(code + question, digest_size=16).hexdigest()
-        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-        file = cache / "tt-models" / "routes" / digest
+        file = CACHE / "routes" / digest
         try:
             return ast.literal_eval(file.read_text())
         except (OSError, SyntaxError, ValueError):
