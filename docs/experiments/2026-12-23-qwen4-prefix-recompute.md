@@ -51,7 +51,7 @@ The `prefix` check agreed on 48 of 48 tokens in every run, 9 with the fix and 13
 
 We added `test_recompute`, which compares the logprobs of a repeated prompt bit for bit. On `main` 0 of 48 positions were equal, with the fix all 48. It also passes on Gemma 4. We left `prefix` as it was.
 
-`suite.py long` passed every step. The device logits equal those of `main`, and retrieval at 161K found 48 facts and six chains again. It flagged one number: the Pi replay ran at 80.4 tok/s instead of 82.9, 3.02% slower against a limit of 3%. The first ten turns gave the same number of tokens at the same speed. The text differed from turn 10 on, and the run wrote 3,544 tokens instead of 4,083, so the time to the first tokens weighed more. That time fell from 12.1 to 11.5 s in total, and decode ran at 107.9 instead of 109.2 tok/s. We ran the replay once per build, so we cannot rule out a small slowdown.
+`suite.py long` passed every step. The device logits equal those of `main`, and retrieval at 161K found 48 facts and six chains again. It flagged one number: the Pi replay ran at 80.4 tok/s instead of 82.9, 3.02% slower against a limit of 3%. The first ten turns gave the same number of tokens at the same speed. The text differed from turn 10 on, and the run wrote 3,544 tokens instead of 4,083, so the time to the first tokens weighed more. That time fell from 12.1 to 11.5 s in total, and decode ran at 107.9 instead of 109.2 tok/s. Three more replays per build, each with its own `cache_salt`, showed no real slowdown. Each build repeated its output token count, and median decode ran at 109.8 tok/s against 110.4. The overall rate stayed 2.9% lower because the shorter replies spread the time to the first tokens over fewer tokens.
 
 ## Still open
 
