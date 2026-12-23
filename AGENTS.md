@@ -8,7 +8,7 @@ Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main
 
 Every device check needs the N300 to itself. `py` stands for `pixi run python`.
 
-Let `scripts/suite.py` stop its own server. For manual runs, follow [Stopping the server](docs/serve/README.md#stopping-the-server). Use `mktemp -d` for the session's manual server logs and debugging notes.
+Let `scripts/suite.py` stop its own server. For manual runs, follow [Stopping the server](docs/serve/README.md#stopping-the-server).
 
 Reset only an idle card. Record the reason, action and outcome in the session notes. Document recurring failures in the [experiment record](docs/experiments/README.md).
 
@@ -37,7 +37,7 @@ Follow the [backend configuration rules](https://github.com/Stanley5249/vllm-ten
 - Keep project instructions self-contained. Put verified TT terms and reusable techniques in the Tenstorrent skill with sources and conditions.
 - Explain recurring inference terms in the [glossary](docs/glossary.md). Keep historical timer details with the report. Explain unfamiliar terms on first use.
 - Keep runs under `artifacts/`. Include only the suite metrics needed for the [experiment record](docs/experiments/README.md).
-- Cite only files that a clean checkout contains. Ask before you delete an output that is costly or hard to reproduce.
+- Cite only files that a clean checkout contains.
 
 ## Privacy
 
