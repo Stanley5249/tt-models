@@ -2,11 +2,15 @@
 server with request checks and Pi replays, compared against a baseline run.
 
     pixi run python scripts/suite.py quick artifacts/suite/<label> [--baseline artifacts/suite/<base>]
+    pixi run python scripts/suite.py long artifacts/suite/<label> [--baseline ...]
     pixi run python scripts/suite.py full artifacts/suite/<label> [--baseline ...] [-- <serve args>]
 
 - kl, about 1 minute: only the KL step of quick, for changes that must keep the numerics;
 - quick, 4 to 5 minutes: KL of the four short texts at width 4, then `just serve-qwen4`, the
   lifecycle checks and one replay of the Pi fix-bug session;
+- long, about 7 minutes: quick, the KL of every width and of the long text, a 32K prompt next to
+  a decoding stream and one 161K retrieval. It shows whether long contexts still work. If the
+  logits also repeat the baseline's, the quality scores of full add little;
 - full, about 26 minutes: KL of the short texts at widths 1, 2, 4 and 8 and of the long text,
   every lifecycle check, quality with three seeds, three alternating replays of both Pi sessions,
   a 32K prompt next to a decoding stream and one 161K retrieval.
@@ -65,7 +69,8 @@ DEVICE = "/dev/tenstorrent/0"
 # Held for a whole run, so a second suite fails at once instead of racing for the device.
 LOCK = Path(tempfile.gettempdir()) / "tt-models-suite.lock"
 # A single replay from a fresh server repeated within 1%; the medians of three within 0.5%.
-REPLAY_TOLERANCE = {"kl": 0.03, "quick": 0.03, "full": 0.02}
+LONG_TIERS = {"long", "full"}
+REPLAY_TOLERANCE = {"kl": 0.03, "quick": 0.03, "long": 0.03, "full": 0.02}
 KL_TOLERANCE = 0.02  # relative; the device is deterministic, so any change shows
 TOP1_TOLERANCE = 0.01
 DECODE_TOLERANCE = 0.03  # Gemma's mean step time, from 100 steps after warm-up
@@ -653,18 +658,21 @@ def kl_regressed(
     )
 
 
-def server_steps(suite: Suite, url: str, model: str, *, full: bool) -> None:
+def server_steps(suite: Suite, url: str, model: str, tier: str) -> None:
     checks = ["raw", "arrival", "cancel", "prefix", "seeded", "isolation"]
-    if model == "qwen4" and not full:
+    if model == "qwen4" and tier != "full":
         checks.remove("arrival")
     suite.serve_check(url, model, checks)
     if model == "gemma4":
         return
-    if full:
+    if tier == "full":
         suite.quality(url, "quality")
         for run in (1, 2, 3):
             for session in ("fix-bug", "explain"):
                 suite.replay(url, session, run)
+    else:
+        suite.replay(url, "fix-bug", 1)
+    if tier in LONG_TIERS:
         suite.coexist(url)
         suite.quality(
             url,
@@ -676,11 +684,9 @@ def server_steps(suite: Suite, url: str, model: str, *, full: bool) -> None:
             "--seeds",
             "0",
         )
-    else:
-        suite.replay(url, "fix-bug", 1)
 
 
-def serve(suite: Suite, args: argparse.Namespace, *, full: bool) -> None:
+def serve(suite: Suite, args: argparse.Namespace) -> None:
     server = None
     try:
         with _deferred_signals():
@@ -693,7 +699,7 @@ def serve(suite: Suite, args: argparse.Namespace, *, full: bool) -> None:
         }
         suite.server = server
         suite.progress = Progress(server.url, args.stall_after)
-        server_steps(suite, server.url, args.model, full=full)
+        server_steps(suite, server.url, args.model, args.tier)
     except (RuntimeError, TimeoutError) as error:
         print(error, file=sys.stderr)
         suite.failed.append("serve")
@@ -710,7 +716,7 @@ def serve(suite: Suite, args: argparse.Namespace, *, full: bool) -> None:
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("tier", choices=["kl", "quick", "full"])
+    ap.add_argument("tier", choices=["kl", "quick", "long", "full"])
     ap.add_argument("--model", choices=["qwen4", "gemma4"], default="qwen4")
     ap.add_argument("out", type=Path)
     ap.add_argument("--baseline", type=Path, help="an earlier run's directory")
@@ -741,7 +747,7 @@ def parse_args() -> argparse.Namespace:
     if args.baseline and not (args.baseline / "results.json").is_file():
         ap.error("missing baseline results.json")
     if args.baseline and args.model == "qwen4" and not args.no_kl:
-        for text in ("short", "long") if args.tier == "full" else ("short",):
+        for text in ("short", "long") if args.tier in LONG_TIERS else ("short",):
             if not (args.baseline / f"logits-{text}.pt").is_file():
                 ap.error(
                     f"missing baseline logits-{text}.pt. Use the original baseline or rerun with --keep-logits"
@@ -770,20 +776,20 @@ def _main(args: argparse.Namespace) -> None:
     suite.results["serve_args"] = args.serve_args
     suite.results["pythonpath"] = os.environ.get("PYTHONPATH", "")
     t0 = time.perf_counter()
-    full = args.tier == "full"
+    long = args.tier in LONG_TIERS
     gemma = args.model == "gemma4"
     suite.results["model"] = args.model
     if gemma:
         if not args.no_kl:
-            suite.gemma_kl(["0", "1024", "2048", "3072"] if full else ["0", "1024"])
+            suite.gemma_kl(["0", "1024", "2048", "3072"] if long else ["0", "1024"])
         if args.tier != "kl":
             suite.gemma_decode()
     elif not args.no_kl:
         suite.kl(
-            {"short": ["4", "1", "2", "8"], "long": ["4"]} if full else {"short": ["4"]}
+            {"short": ["4", "1", "2", "8"], "long": ["4"]} if long else {"short": ["4"]}
         )
     if args.tier != "kl":
-        serve(suite, args, full=full)
+        serve(suite, args)
     suite.results["seconds"] = round(time.perf_counter() - t0)
     suite.results["failed"] = suite.failed
     worse: list[str] = []

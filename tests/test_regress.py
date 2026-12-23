@@ -372,7 +372,7 @@ def test_interrupt_during_launch_stops_the_server(
     monkeypatch.setattr(suite.Server, "stop", stopped)
     args = argparse.Namespace(model="qwen4", serve_args=[], out=tmp_path, port=8000)
     with pytest.raises(KeyboardInterrupt):
-        suite.serve(suite.Suite(tmp_path, "quick", suite.ROOT), args, full=False)
+        suite.serve(suite.Suite(tmp_path, "quick", suite.ROOT), args)
     stopped.assert_called_once()
 
 

@@ -16,10 +16,11 @@ When the change is ready, run the checks that match it once. Each device check n
 | Any | `just ci` | 10 s |
 | Qwen4 code that must keep its numerics | `py scripts/suite.py kl <out> --baseline <base>`, which fails unless the device logits repeat | 1 min |
 | Qwen4 model or serving code | `py scripts/suite.py quick <out> --baseline <base>` | 4 to 5 min |
+| Qwen4 KV cache, attention or long contexts | `py scripts/suite.py long <out> --baseline <base>` | 7 min |
 | Gemma 4 or shared code | `py scripts/suite.py quick <out> --model gemma4 --baseline <base>` | 2 min |
 | Kernels and ops | `pixi run pytest -m device` | 50 s |
 | Serving, chat templates or the [Pi provider](scripts/serve/pi/models.json) | `pixi run pytest tests/serve/test_pi.py -m server --serve-model <name>` with that model's server running | 10 s |
-| A release or a performance claim | `py scripts/suite.py full <out> --baseline <base>` | 26 min |
+| New Qwen4 numerics in a release, or a performance claim | `py scripts/suite.py full <out> --baseline <base>` | 26 min |
 
 `full` does not block a commit or a merge. Say when you skipped it.
 
