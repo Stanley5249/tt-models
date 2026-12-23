@@ -660,8 +660,10 @@ def kl_regressed(
 
 def server_steps(suite: Suite, url: str, model: str, tier: str) -> None:
     checks = ["raw", "arrival", "cancel", "prefix", "seeded", "isolation"]
-    if model == "qwen4" and tier != "full":
-        checks.remove("arrival")
+    if model == "qwen4":
+        checks.append("recompute")
+        if tier != "full":
+            checks.remove("arrival")
     suite.serve_check(url, model, checks)
     if model == "gemma4":
         return

@@ -19,6 +19,9 @@ ids with the same request run alone:
   that misses it; reports TTFT and the agreeing tokens. A hit reads BFP8 K/V from the cache where
   the fresh prefill used BF16 rows, so a near-tie can flip a late token: only the first 16 tokens
   must agree;
+- recompute: a prompt again from the prefix cache, after other prompts took the place of its newest
+  snapshot. The server recomputes a part of it in the same chunks as the first run, so the
+  logprobs must be equal, not only close;
 - seeded: a sampled request with a seed, twice;
 - preempt (marked `small_pool`, for a server with a small pool, see test_preempt): four requests that outgrow a small KV
   pool together, so vLLM preempts and resumes some;
@@ -166,7 +169,7 @@ class Server:
         return self.post("/tokenize", body, Tokens).tokens
 
     def top_logprobs(
-        self, prompt: list[int], max_tokens: int
+        self, prompt: list[int], max_tokens: int, **extra: object
     ) -> list[dict[int, float]]:
         """A greedy completion alone: each position's TOP tokens and their logprobs."""
         body = {
@@ -176,6 +179,7 @@ class Server:
             "logprobs": TOP,
             "return_tokens_as_token_ids": True,
             **GREEDY,
+            **extra,
         }
         logprobs = self.post("/v1/completions", body, Completion).choices[0].logprobs
         assert logprobs is not None, "the response has no logprobs"
@@ -328,6 +332,24 @@ def test_prefix(server: Server) -> None:
     assert h1 > h0, "the cached turn missed the prefix cache"
     assert h2 == h1, "the salted turn hit the prefix cache"
     assert same
+
+
+def test_recompute(server: Server) -> None:
+    prompt = server.tokens(document(24000))
+    salt = f"recompute-{random.random()}"
+    cold = server.top_logprobs(prompt, 48, cache_salt=salt)
+    # Qwen4 keeps the states at the ends of the last four prompts, so these must be new ones
+    for first in random.sample(range(1000, 50000), 4):
+        server.complete([first, *prompt[:1200]], 1)
+    hits = "vllm:prefix_cache_hits_total"
+    before = server.counter(hits)
+    again = server.top_logprobs(prompt, 48, cache_salt=salt)
+    hit = server.counter(hits) - before
+    print(f"    {hit:.0f} of {len(prompt)} prompt tokens hit", flush=True)
+    assert hit > 0, "the repeated prompt missed the prefix cache"
+    same = sum(a == b for a, b in zip(cold, again, strict=True))
+    print(f"    {same}/{len(cold)} positions have equal logprobs", flush=True)
+    assert again == cold, "the recompute differs from the first run"
 
 
 def test_seeded(server: Server) -> None:
