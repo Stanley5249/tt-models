@@ -1,10 +1,10 @@
 # How profiling helped speed up Gemma 4 inference
 
-With 16 concurrent requests, the server could initially run only four at a time. When the server began [processing all 16 together][shared], the first token arrived sooner on average, but the wait between later tokens grew. Server throughput nearly doubled. These [three measurements](../glossary.md#what-the-user-sees) capture different parts of the same workload.
+With 16 concurrent requests, the server could initially run only four at a time. When the server began [processing all 16 together][shared], the first token arrived sooner on average, but the wait between later tokens grew. Server throughput nearly doubled. These [three measurements](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/references/glossary.md#serve-many-requests) capture different parts of the same workload.
 
-The experiments used tt-scope to profile Gemma 4 on a single N300d card with two Wormhole chips. The tests used Google's Gemma 4 26B-A4B quantization-aware checkpoint. The model used two [block floating-point formats](../glossary.md#how-the-model-stores-weights), BFP4 for expert weights and BFP8 for other weights. The [revision covered here][head] ran with TTNN 0.82.0, vLLM 0.32.0 and tt-scope 0.5.0. Earlier tests used a different stack.
+The experiments used tt-scope to profile Gemma 4 on a single N300d card with two Wormhole chips. The tests used Google's Gemma 4 26B-A4B quantization-aware checkpoint. The model used two [block floating-point formats](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/references/glossary.md#tensors-in-memory), BFP4 for expert weights and BFP8 for other weights. The [revision covered here][head] ran with TTNN 0.82.0, vLLM 0.32.0 and tt-scope 0.5.0. Earlier tests used a different stack.
 
-Read each comparison on its own. Runtime versions and generation settings changed between experiments, so the [results][summary] do not give a single overall speedup. The [glossary](../glossary.md) explains the metrics. The [appendix](gemma4-optimization-with-tt-scope-appendix.md) covers timers, code revisions and validation limits.
+Read each comparison on its own. Runtime versions and generation settings changed between experiments, so the [results][summary] do not give a single overall speedup. The [glossary](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/references/glossary.md) explains the metrics. The [appendix](gemma4-optimization-with-tt-scope-appendix.md) covers timers, code revisions and validation limits.
 
 ## Send back only the scores the host needs
 

@@ -1,6 +1,6 @@
 # Documentation
 
-Start with the [serving guides](serve/README.md) to choose a model and run it on the N300d. The [glossary](glossary.md) explains the terms that the guides use.
+Start with the [serving guides](serve/README.md) to choose a model and run it on the N300d. The [glossary](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/references/glossary.md) explains the terms that the guides use.
 
 ## Find an earlier result
 

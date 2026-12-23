@@ -32,5 +32,5 @@ Follow the [backend configuration rules](https://github.com/Stanley5249/vllm-ten
 ## Documentation
 
 - Put a model's constraints and the reasons for them in its [serving guide](docs/serve/README.md). Put measurements in a dated [experiment record](docs/experiments/README.md) and leave old records as they are.
-- Explain recurring inference terms in the [glossary](docs/glossary.md).
+- Shared terms belong in the [Tenstorrent glossary](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/references/glossary.md). Explain a term of one model in its serving guide.
 - The repository is public. The commit authorship and local paths in experiment logs are public on purpose.

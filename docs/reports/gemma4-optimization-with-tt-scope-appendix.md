@@ -4,7 +4,7 @@
 
 ## Decode timers
 
-The [glossary](../glossary.md) explains what a decode step does. The benchmarks below stop at different points in that step.
+The [glossary](https://github.com/Stanley5249/tt-skills/blob/main/skills/tenstorrent/references/glossary.md#generate-text) explains what a decode step does. The benchmarks below stop at different points in that step.
 
 | Timer | What it includes | What to watch for |
 | --- | --- | --- |
