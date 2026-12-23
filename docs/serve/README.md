@@ -17,3 +17,10 @@ For a manual run, identify the Python `vllm serve` process started by your `just
 Send `kill -TERM <pid>` to that Python process. Stopping only the launcher or the optional Rust listener can leave `EngineCore` holding the N300. The server aborts its requests and gives `EngineCore` up to `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS`, 120 s by default, to close the mesh. Wait that long, then verify that the server's workers have exited and the port and card are free.
 
 Ctrl-C in the launch terminal signals every process in the group at once, so `EngineCore` may exit before it closes the mesh. The card stays usable afterwards. Use SIGTERM when you need the close.
+
+## Checking speculative decoding
+
+- Report acceptance by draft position, as the share of drafts accepted when all earlier ones were. One average hides a drafter that fails from the second draft on.
+- Compare the drafter's probability of its drafts with the share that the target accepts. If the drafter claims much more, compare its distributions with a reference drafter at the same positions. Test the target separately by scoring the same tokens in a prefill pass.
+- If a later stage corrects the drafter's scores, check that its candidates contain the tokens that the correction favors. On Inkling 2 Mini, [adding likely successors](../experiments/2026-12-17-inkling2-decode.md#the-drafts-that-survive) of the previous token raised output from 98 to 120 tokens per second.
+- Exercise every sampling path of the server, including log probabilities, penalties and structured output. They can read logits that greedy or on-device sampling never returns. Compare the width of those logits with the vocabulary size that the server expects.
