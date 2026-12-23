@@ -3,14 +3,14 @@
 `reference` writes the logits of `reference.py` for four texts: three stretches of captured Pi sessions, which hold
 tool calls, code and prose, and one page of documentation. They take a few minutes each.
 
-    pixi run python scripts/accuracy/inkling2_kl.py reference artifacts/inkling2-kl.pt
+    pixi run python scripts/accuracy/inkling2_kl.py reference /tmp/tt-models/inkling2-kl.pt
 
 `device` computes the same positions, first with prefill passes and then with verify steps. A step feeds a lane
 the next `--rows` tokens of its text, and then continues after a random number of them, as if the later ones
 had been rejected drafts. Every lane reads a text of its own. Prints the mean KL(reference || device) of the prefill
 passes in nats and how often the best token agrees.
 
-    pixi run python scripts/accuracy/inkling2_kl.py device artifacts/inkling2-kl.pt --lanes 2 --rows 8
+    pixi run python scripts/accuracy/inkling2_kl.py device /tmp/tt-models/inkling2-kl.pt --lanes 2 --rows 8
 """
 
 import argparse

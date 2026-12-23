@@ -1,7 +1,7 @@
 """Replay a captured agent session against a local server, request by request.
 
     pixi run python scripts/serve/replay.py scripts/serve/sessions/pi-fix-bug.jsonl.gz
-    pixi run python scripts/serve/replay.py <session> --out artifacts/serve/replay.json
+    pixi run python scripts/serve/replay.py <session> --out /tmp/tt-models/serve/replay.json
 
 A session holds one JSON line per chat request, as an agent sent it, with the completion tokens
 the capture produced (`completion_tokens`). Each request is replayed in order with streaming. As

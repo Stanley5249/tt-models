@@ -151,7 +151,9 @@ def main() -> None:
     parser.add_argument("--agents", type=int, default=1, help="how many work at once")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--limit", type=int, default=900, help="seconds per task")
-    parser.add_argument("--out", type=Path, default=Path("artifacts/serve/pi-tasks"))
+    parser.add_argument(
+        "--out", type=Path, default=Path(tempfile.gettempdir(), "tt-models/pi-tasks")
+    )
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     names = args.tasks or sorted(p.name for p in TASKS.iterdir())

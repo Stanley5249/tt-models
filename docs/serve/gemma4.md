@@ -38,8 +38,8 @@ pixi run hf download google/gemma-4-26B-A4B-it
 Run the suite from the repository root with no other job on the card. It runs the teacher-forced KL against the fp32 reference, standalone decode timing and tokens, then starts the server, runs the lifecycle checks and stops it, in about 2 minutes. Create the `main` worktree once. Compare fresh baseline and candidate output directories ([validation record](../experiments/2026-12-13-validation-suite.md)).
 
     git worktree add .agents/worktrees/baseline main
-    pixi run python scripts/suite.py quick artifacts/suite/main-gemma --model gemma4 --src .agents/worktrees/baseline
-    pixi run python scripts/suite.py quick artifacts/suite/candidate-gemma --model gemma4 --baseline artifacts/suite/main-gemma
+    pixi run python scripts/suite.py quick /tmp/tt-models/suite/main-gemma --model gemma4 --src .agents/worktrees/baseline
+    pixi run python scripts/suite.py quick /tmp/tt-models/suite/candidate-gemma --model gemma4 --baseline /tmp/tt-models/suite/main-gemma
 
 A change that keeps the numerics repeats every KL row and decoded token, which the comparison reports under `same_logits`. Other checks, where `py` stands for `pixi run python`:
 

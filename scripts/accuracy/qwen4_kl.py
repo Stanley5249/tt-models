@@ -4,8 +4,8 @@
 or by default four short texts in English, Python, a chat and Chinese. With `--tail T` it keeps the
 last T positions of a long text, and `--attention dense` replaces QSA by dense attention.
 
-    pixi run python scripts/accuracy/qwen4_kl.py reference artifacts/qwen4-kl/short.pt
-    pixi run python scripts/accuracy/qwen4_kl.py reference artifacts/qwen4-kl/long.pt \\
+    pixi run python scripts/accuracy/qwen4_kl.py reference /tmp/tt-models/qwen4-kl/short.pt
+    pixi run python scripts/accuracy/qwen4_kl.py reference /tmp/tt-models/qwen4-kl/long.pt \\
         --files scripts/accuracy/qwen4-prompt.txt src/tt_models/models/qwen4/model.py --length 6144 --tail 512
 
 `device` runs the reference ids through the decoder in steps of each `--widths` rows and prints
@@ -15,7 +15,7 @@ agreement. With `--prefill N`, `Engine.prefill` commits the first N tokens of ev
 both on the same positions, and `--prefill 70,150` prefills to 70, then on to 150 (a rewind and a
 pass that starts within an attention grid row).
 
-    pixi run python scripts/accuracy/qwen4_kl.py device artifacts/qwen4-kl/short.pt
+    pixi run python scripts/accuracy/qwen4_kl.py device /tmp/tt-models/qwen4-kl/short.pt
 """
 
 # ruff: noqa: RUF001 - the Chinese text uses full-width commas

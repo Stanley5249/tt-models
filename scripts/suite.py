@@ -1,9 +1,9 @@
 """Validate a change on the N300 in one command: a teacher-forced KL gate on the device, then a
 server with request checks and Pi replays, compared against a baseline run.
 
-    pixi run python scripts/suite.py quick artifacts/suite/<label> [--baseline artifacts/suite/<base>]
-    pixi run python scripts/suite.py long artifacts/suite/<label> [--baseline ...]
-    pixi run python scripts/suite.py full artifacts/suite/<label> [--baseline ...] [-- <serve args>]
+    pixi run python scripts/suite.py quick /tmp/tt-models/suite/<label> [--baseline /tmp/tt-models/suite/<base>]
+    pixi run python scripts/suite.py long /tmp/tt-models/suite/<label> [--baseline ...]
+    pixi run python scripts/suite.py full /tmp/tt-models/suite/<label> [--baseline ...] [-- <serve args>]
 
 - kl, about 1 minute: only the KL step of quick, for changes that must keep the numerics;
 - quick, 4 to 5 minutes: KL of the four short texts at width 4, then `just serve-qwen4`, the

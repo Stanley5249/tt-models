@@ -54,8 +54,8 @@ The long input includes this guide. To compare with [the recorded KL](../experim
 Run the [suite](../experiments/2026-12-13-validation-suite.md) with exclusive access to the N300. It manages its own server. Create the baseline worktree once and run the following commands from the project root.
 
     git worktree add .agents/worktrees/baseline main
-    pixi run python scripts/suite.py quick artifacts/suite/main --src .agents/worktrees/baseline
-    pixi run python scripts/suite.py quick artifacts/suite/candidate --baseline artifacts/suite/main
+    pixi run python scripts/suite.py quick /tmp/tt-models/suite/main --src .agents/worktrees/baseline
+    pixi run python scripts/suite.py quick /tmp/tt-models/suite/candidate --baseline /tmp/tt-models/suite/main
 
 Use a fresh output directory for each run. The suite keeps the baseline logits. After a successful comparison it removes candidate files that match the baseline byte for byte. Pass `--keep-logits` if you plan to use that candidate as a baseline.
 

@@ -33,20 +33,20 @@ The recipe sets `top_k` to 64, because the device returns the 64 largest logits 
 
 To see how well agents do, give them small repositories with a bug or a missing feature. [pi_tasks.py](../../scripts/serve/pi_tasks.py) starts a fresh Pi for each of six [tasks](../../scripts/serve/tasks), then runs checks that the agent never saw. It needs `bwrap`, because the agents run any command the model writes.
 
-    pixi run python scripts/serve/pi_tasks.py --agents 1 --repeat 2 --thinking medium --out artifacts/serve/pi-tasks
+    pixi run python scripts/serve/pi_tasks.py --agents 1 --repeat 2 --thinking medium --out /tmp/tt-models/serve/pi-tasks
 
 ## Checking a change
 
 [Stop any manual server](README.md#stopping-the-server). Compute the [reference logits](../../scripts/accuracy/inkling2_kl.py) once on the CPU, which takes about 20 minutes. Then compare the device with them.
 
-    pixi run python scripts/accuracy/inkling2_kl.py reference artifacts/inkling2-kl.pt
-    pixi run python scripts/accuracy/inkling2_kl.py device artifacts/inkling2-kl.pt --lanes 1 --rows 8
+    pixi run python scripts/accuracy/inkling2_kl.py reference /tmp/tt-models/inkling2-kl.pt
+    pixi run python scripts/accuracy/inkling2_kl.py device /tmp/tt-models/inkling2-kl.pt --lanes 1 --rows 8
 
 Run the device tests and, with a server, the request checks and the quality benchmark.
 
     pixi run pytest -m device -k inkling2
     pixi run pytest -m "server and not small_pool" --serve-model inkling2
-    pixi run python scripts/serve/quality.py --model inkling2 --out artifacts/quality/inkling2.json
+    pixi run python scripts/serve/quality.py --model inkling2 --out /tmp/tt-models/quality/inkling2.json
 
 A change that moves data and leaves the math alone must keep every output bit. The validation suite does not cover this model yet.
 
