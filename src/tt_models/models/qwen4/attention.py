@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from tt_models.common.ops.placement import Placement
     from tt_models.common.ops.prefetch import Item, Prefetcher
     from tt_models.models.qwen4.checkpoint import Weights
-    from tt_models.models.qwen4.model import Step
+    from tt_models.models.qwen4.steps import Step
 
 
 type KVCache = tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]
@@ -318,7 +318,7 @@ class Attention:
     ) -> ttnn.Tensor:
         """x: the mixed block input as `row_tiles` of B rows -> the block output as `row_tiles`.
 
-        step: the step's inputs (`model.Step`): the RoPE rows, the int32 positions `cur_pos` (-1 for
+        step: the step's inputs (`steps.Step`): the RoPE rows, the int32 positions `cur_pos` (-1 for
         inactive rows), the page table [B, width] of every row's lane and `lane_table`, that of
         every lane. kv: the paged (k, v, indexer) caches, k and v [blocks, KV heads per chip, block
         size, head dim]. rings: the raw-key ring of each lane (`ring`).

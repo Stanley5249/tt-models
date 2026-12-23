@@ -2,7 +2,7 @@
 
 Every request runs in a lane (`--max-num-seqs` lanes): its GDN and PLE states live in the lane,
 and its attention caches in vLLM's KV blocks, whose page tables the batch carries. A step runs the
-decode rows of every lane at once (`Qwen4TT.run`); prompt chunks first run prefill passes in their
+decode rows of every lane at once (`Engine.run`); prompt chunks first run prefill passes in their
 lane, one lane after the other, and their last tokens join the step. A step costs as much as its
 highest lane, so the n running requests keep lanes 0 .. n - 1: when one ends below others, the
 highest moves down.
@@ -48,14 +48,10 @@ from tt_models.common.mesh import n300_spec
 from tt_models.common.ops.sampling import MAX_TOP_K
 from tt_models.common.speculation import Sampling
 from tt_models.models.qwen4.checkpoint import cache_revision, snapshot_path
-from tt_models.models.qwen4.model import (
-    LANE_COUNTS,
-    STEP_ROWS,
-    Entry,
-    Qwen4TT,
-    Snapshot,
-    step_configs,
-)
+from tt_models.models.qwen4.engine import Engine, Entry
+from tt_models.models.qwen4.lanes import Snapshot, dram_free
+from tt_models.models.qwen4.model import Qwen4TT
+from tt_models.models.qwen4.steps import LANE_COUNTS, STEP_ROWS, step_configs
 
 # The traces of a target step config with its draft graphs take about 8 MiB at 128K (31 MiB for
 # the 4 configs of one lane, 48 MiB for the 6 of four lanes); the rest of the region is lost to
@@ -158,6 +154,7 @@ class Qwen4:
         max_model_len: int,
     ) -> None:
         self.model = model
+        self.engine = Engine(model)
         self.settings = settings
         self.depth = depth  # drafts per step, 0 without MTP
         self.max_model_len = max_model_len
@@ -252,15 +249,15 @@ class Qwen4:
         m = self.model
         lanes = len(m.lanes)
         # a lane's page table spans `table_width` blocks, which the caches must hold
-        blocks = max(m.table_width, -(-lanes * KV_TOKENS_PER_LANE // BLOCK_SIZE))
+        blocks = max(m.inputs.table_width, -(-lanes * KV_TOKENS_PER_LANE // BLOCK_SIZE))
         kv_min = blocks * m.kv_bytes_per_block()
         marks = min(lanes, self.settings.device_marks)
         spare = m.spare_dram()
-        m.allocate_snapshots(marks + self.settings.snapshots, spare + kv_min)
-        self.mark_slots = min(marks, len(m.saved))
-        free = m._dram_free() - spare  # noqa: SLF001 - one free-memory probe
+        m.lanes.allocate_snapshots(marks + self.settings.snapshots, spare + kv_min)
+        self.mark_slots = min(marks, len(m.lanes.saved))
+        free = dram_free(m.mesh) - spare
         logger.info(
-            f"Qwen4 N300: {len(m.saved)} snapshot buffers, {free / 2**20:.0f} MiB for KV"
+            f"Qwen4 N300: {len(m.lanes.saved)} snapshot buffers, {free / 2**20:.0f} MiB for KV"
         )
         # vLLM sizes blocks by the BF16 spec of `kv_cache_layer_configs`
         bf16_block = 2 * BLOCK_SIZE * m.ops.attention.n_kv * m.ops.attention.dim * 2
@@ -274,7 +271,7 @@ class Qwen4:
         t0 = time.perf_counter()
         self.model.compile_prefill()
         self.model.prepare(depth=self.depth, write_logits=not self.depth)
-        free, need = self.model._dram_free(), self.model.pass_dram()  # noqa: SLF001
+        free, need = dram_free(self.model.mesh), self.model.pass_dram()
         if free < need:
             logger.warning(
                 f"Qwen4 N300: {free / 2**20:.0f} MiB free after the warm-up, but a prefill pass "
@@ -300,14 +297,14 @@ class Qwen4:
         snaps = [x.snap for x in self.saved] + list(self.marks.values())
         for snap in sorted(snaps, key=lambda x: len(x.tokens), reverse=True):
             if _matches(snap.tokens, tokens, limit):
-                m.restore(snap, lane)
+                m.lanes.restore(snap, lane)
                 return
-        m.reset(lane)
+        m.lanes.reset(lane)
 
     def _save(self, lane: int, end: bool) -> None:
         m = self.model
         # the device slots that no mark holds, then host memory
-        capacity = len(m.saved) - self.mark_slots + self.settings.host_snapshots
+        capacity = len(m.lanes.saved) - self.mark_slots + self.settings.host_snapshots
         if capacity <= 0:
             return
         length = m.lanes[lane].position
@@ -325,22 +322,24 @@ class Qwen4:
             self._drop(ends[0] if ends else max(live, key=lambda s: s.length))
         if len(live) == capacity:
             return
-        free = set(range(self.mark_slots, len(m.saved))) - {s.snap.slot for s in live}
+        free = set(range(self.mark_slots, len(m.lanes.saved))) - {
+            s.snap.slot for s in live
+        }
         slot = min(free) if free else None
-        live.append(_Saved(m.snapshot(slot, lane), end))
+        live.append(_Saved(m.lanes.snapshot(slot, lane), end))
 
     def _drop(self, saved: _Saved) -> None:
         self.saved.remove(saved)
-        self.model.release(saved.snap)
+        self.model.lanes.release(saved.snap)
 
     def _prefill(self, lane: int, tokens: list[int], stop: int, depth: int):
-        """`Qwen4TT.prefill` of a lane with a snapshot at every power of two from `FIRST_SNAPSHOT`."""
+        """`Engine.prefill` of a lane with a snapshot at every power of two from `FIRST_SNAPSHOT`."""
         m = self.model
         s = m.lanes[lane]
         out = None
         while s.position < stop:
             mark = max(FIRST_SNAPSHOT, 1 << s.position.bit_length())
-            out = m.prefill(tokens, min(stop, mark), depth, lane)
+            out = self.engine.prefill(tokens, min(stop, mark), depth, lane)
             if s.position == mark:
                 self._save(lane, end=False)
         return out
@@ -364,7 +363,7 @@ class Qwen4:
         for s, b in sorted(lane_of.items(), key=lambda x: -x[1]):
             if b >= n:
                 lane_of[s] = free.pop(0)
-                m.move(b, lane_of[s])
+                m.lanes.move(b, lane_of[s])
         self.lane_of = lane_of
         self.chunked &= rows.keys()  # a request that left, mid prompt
         return lane_of
@@ -382,10 +381,10 @@ class Qwen4:
     def _run(
         self, step: dict[int, Entry], depth: int = 0, host: frozenset[int] = frozenset()
     ) -> dict[int, tuple[list[int], list[int]]]:
-        """`Qwen4TT.run`, then mark the lanes that crossed a block boundary (see `marks`)."""
+        """`Engine.run`, then mark the lanes that crossed a block boundary (see `marks`)."""
         m = self.model
         before = {b: m.lanes[b].position for b in step}
-        out = m.run(step, depth, host)
+        out = self.engine.run(step, depth, host)
         self._mark(before)
         return out
 
@@ -399,8 +398,8 @@ class Qwen4:
             if first < end:
                 old = self.marks.pop(b, None)
                 if old is not None:
-                    m.release(old)  # its host buffers take the new one
-                snap = m.snapshot(b if b < self.mark_slots else None, b)
+                    m.lanes.release(old)  # its host buffers take the new one
+                snap = m.lanes.snapshot(b if b < self.mark_slots else None, b)
                 cut = s.position - end
                 snap.tokens, snap.keep = snap.tokens[:end], snap.keep - cut
                 self.marks[b] = snap
@@ -434,7 +433,7 @@ class Qwen4:
                 for i in range(batch.num_rows)
             }
         )
-        width = max(m.widths(max(lane_of.values())))
+        width = max(self.engine.widths(max(lane_of.values())))
         entries: dict[int, Entry] = {}
         prompts = {}
         bs = BLOCK_SIZE
@@ -444,7 +443,7 @@ class Qwen4:
             start, end = int(batch.starts[i]), int(batch.ends[i])
             row = batch.tokens[i][:end]
             table = batch.page_tables[0, i]
-            m.set_table(lane, table[: -(-end // bs) + 1].tolist())
+            m.lanes[lane].table = table[: -(-end // bs) + 1].tolist()
             drafts = draft_tokens[i] if draft_tokens else []
             self.sampling[lane] = _sampling(batch, i)
             if drafts:
@@ -503,7 +502,7 @@ class Qwen4:
         while first or prompts:
             step = dict(entries) if first else {}
             first = False
-            width = max(m.widths(max([*prompts, *step], default=0)))
+            width = max(self.engine.widths(max([*prompts, *step], default=0)))
             for lane, (_, tokens, stop, _) in list(prompts.items()):
                 s = m.lanes[lane]
                 if s.position >= stop:
@@ -546,7 +545,7 @@ class Qwen4:
         while prompts:
             step: dict[int, Entry] = {}
             ends: list[int] = []
-            width = max(m.widths(max(prompts)))
+            width = max(self.engine.widths(max(prompts)))
             for lane, (_, tokens, stop, _) in list(prompts.items()):
                 s = m.lanes[lane]
                 end = min(stop, s.position + width)
@@ -557,7 +556,7 @@ class Qwen4:
             self._run(step)
             for lane in ends:
                 if lane in sampled:
-                    last[lane] = m.logits(lane)[-1:]
+                    last[lane] = self.engine.logits(lane)[-1:]
         self._log(batch, t0)
         order = sorted(last, key=lambda lane: rows[lane])
         if not order:
@@ -586,14 +585,14 @@ class Qwen4:
             i = rows[lane]
             got[i] = tokens if lane in entries else tokens[-1:]
             nxt[i] = drafts
-        held = sorted(self.model.host_rows, key=lambda lane: rows[lane])
+        held = sorted(self.engine.host_rows, key=lambda lane: rows[lane])
         self.held_rows = {rows[lane]: lane for lane in held}
         self._log(batch, t0)
         return SpecStepOutput(
             got,
             nxt,
             [rows[lane] for lane in held],
-            [self.model.host_rows[lane] for lane in held],
+            [self.engine.host_rows[lane] for lane in held],
         )
 
     def finish_speculative(
@@ -604,7 +603,7 @@ class Qwen4:
         m = self.model
         lanes = [self.held_rows[i] for i in rows]
         before = {b: m.lanes[b].position for b in lanes}
-        drafts = m.finish(dict(zip(lanes, tokens, strict=True)), self.depth)
+        drafts = self.engine.finish(dict(zip(lanes, tokens, strict=True)), self.depth)
         self._mark(before)
         self.held_rows = {}
         return [drafts[b] for b in lanes]

@@ -70,7 +70,15 @@ The suite flags higher KL against the BF16 checkpoint, lower top-1 agreement, a 
 
 ## Architecture
 
-`src/tt_models/models/qwen4/tenstorrent.py` implements vllm-tenstorrent's model interface for `Qwen4MoeForConditionalGeneration`. It drives the device decoder in `model.py`.
+`src/tt_models/models/qwen4/tenstorrent.py` implements vllm-tenstorrent's model interface for `Qwen4MoeForConditionalGeneration`. It drives the engine:
+
+| File                      | Owns                                                            |
+| ------------------------- | --------------------------------------------------------------- |
+| `engine.py`               | Running target steps, verifying drafts and making the next ones |
+| `model.py`                | Weights, KV caches, traces and prefill passes                   |
+| `steps.py`                | The inputs of steps and prefill passes, which the host writes   |
+| `lanes.py`                | Each sequence's tokens, GDN and PLE states, and their snapshots |
+| `layers.py`, `drafter.py` | The decoder layer and the MTP layer                             |
 
 ### Decoder
 

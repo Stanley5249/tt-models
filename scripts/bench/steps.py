@@ -79,7 +79,8 @@ def qwen4(mesh: Any, args: argparse.Namespace, length: int) -> Step:
     from huggingface_hub import snapshot_download
 
     from tt_models.models.qwen4.checkpoint import cache_revision
-    from tt_models.models.qwen4.model import Entry, Qwen4TT
+    from tt_models.models.qwen4.engine import Engine, Entry
+    from tt_models.models.qwen4.model import Qwen4TT
 
     if args.lanes > 1 and args.rows > 1:
         raise SystemExit("Qwen4 takes several rows per lane only for its own drafts")
@@ -93,14 +94,15 @@ def qwen4(mesh: Any, args: argparse.Namespace, length: int) -> Step:
         mtp=False,
     )
     model.prepare(target=(args.rows,))
+    engine = Engine(model)
     ids = texts(root / "tokenizer-compat/tokenizer.json", args.lanes, length)
     for lane, text in enumerate(ids):
-        model.prefill(text, args.start, lane=lane)
+        engine.prefill(text, args.start, lane=lane)
 
     def step() -> list[list[int]]:
         at = [model.lanes[i].position for i in range(args.lanes)]
         rows = {i: Entry(t[at[i] : at[i] + args.rows]) for i, t in enumerate(ids)}
-        out = model.run(rows, 0)
+        out = engine.run(rows, 0)
         return [out[i][0] for i in rows]
 
     return step

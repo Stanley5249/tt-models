@@ -10,7 +10,7 @@ last T positions of a long text, and `--attention dense` replaces QSA by dense a
 
 `device` runs the reference ids through the decoder in steps of each `--widths` rows and prints
 the mean KL(reference || device) in nats, in FP64 over the whole vocabulary, and the top-1
-agreement. With `--prefill N`, `Qwen4TT.prefill` commits the first N tokens of every text first
+agreement. With `--prefill N`, `Engine.prefill` commits the first N tokens of every text first
 (prefill passes and a last step), and the comparison starts after them; `--prefill 0 N` compares
 both on the same positions, and `--prefill 70,150` prefills to 70, then on to 150 (a rewind and a
 pass that starts within an attention grid row).
@@ -155,7 +155,9 @@ def reference(args: argparse.Namespace) -> None:
 def device(args: argparse.Namespace) -> None:
     from tt_models.common.mesh import open_n300
     from tt_models.models.qwen4.checkpoint import cache_revision
-    from tt_models.models.qwen4.model import STEP_ROWS, Qwen4TT
+    from tt_models.models.qwen4.engine import Engine
+    from tt_models.models.qwen4.model import Qwen4TT
+    from tt_models.models.qwen4.steps import STEP_ROWS
 
     root = snapshot()
     entries = torch.load(args.path)
@@ -173,6 +175,7 @@ def device(args: argparse.Namespace) -> None:
             idx_dtype=args.idx_dtype,
         )
         model.prepare(target=STEP_ROWS, write_logits=True)
+        engine = Engine(model)
         prefills = {
             spec: [n for n in map(int, spec.split(",")) if n] for spec in args.prefill
         }
@@ -187,17 +190,16 @@ def device(args: argparse.Namespace) -> None:
                 # the position of the first reference row
                 base = len(ids) - (len(e["logits"]) if "logits" in e else e["tail"])
                 first = max(base, skip)  # the first compared position
-                model.reset()
+                model.lanes.reset(0)
                 for stop in prefills[prefill]:
-                    model.prefill(ids, stop)
+                    engine.prefill(ids, stop)
                 rows = []
-                while model.position < len(ids) - 1:
-                    p = model.position
+                while (p := model.lanes[0].position) < len(ids) - 1:
                     n = min(width, len(ids) - 1 - p)
                     n = max(r for r in STEP_ROWS if r <= n)
-                    model.advance(ids[p : p + n])
+                    engine.advance(ids[p : p + n])
                     if p + n > first:
-                        rows.append(model.logits()[max(first - p, 0) :])
+                        rows.append(engine.logits()[max(first - p, 0) :])
                 dev = torch.cat(rows)
                 if save:
                     # Match the unused last position in the reference file.
