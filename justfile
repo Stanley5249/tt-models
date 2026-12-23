@@ -74,10 +74,6 @@ serve-inkling2 seqs="4" checkpoint="thinkingmachines/Inkling-2-Mini" *args:
         --shutdown-timeout 0 \
         {{ args }}
 
-# Start the Pi coding agent on a served model, configured by scripts/serve/pi.
-pi-agent model="qwen4":
-    pi --agent-dir scripts/serve/pi --model "tt-vllm/{{ model }}"
-
 # Format every source file.
 [parallel]
 fmt: _oxfmt (_ruff "format") _just-fmt

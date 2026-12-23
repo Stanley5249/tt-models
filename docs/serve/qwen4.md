@@ -29,7 +29,7 @@ For a single 256K request, store values in BFP4 and keys in BFP8. The recipe ins
 
 ## Run a coding agent
 
-Run `just pi-agent qwen4` as described in [Run a coding agent](../../README.md#run-a-coding-agent). The [Pi provider](../../scripts/serve/pi/models.json) sets `contextWindow` to the recipe's default `--max-model-len` of 163840 for four sequences, so change it when you choose [another context length](#choose-a-context-length-and-draft-count). The server parses reasoning and automatic tool calls. See [limits](#limits) for streamed requests that require a tool call.
+Run `pi --agent-dir scripts/serve/pi --model tt-vllm/qwen4` as described in [Run a coding agent](../../README.md#run-a-coding-agent). The [Pi provider](../../scripts/serve/pi/models.json) sets `contextWindow` to the recipe's default `--max-model-len` of 163840 for four sequences, so change it when you choose [another context length](#choose-a-context-length-and-draft-count). The server parses reasoning and automatic tool calls. See [limits](#limits) for streamed requests that require a tool call.
 
 Pi sends its thinking level as the chat template's `reasoning_effort`. The [model card](https://huggingface.co/Qwen/Qwen4-35B-A3B) accepts `off`, `low`, `high` and `xhigh`, so the provider hides Pi's `minimal`, `medium` and `max`. With thinking off, the provider uses the card's non-thinking temperature 0.7 and top-p 0.8. It leaves out the card's presence penalty of 1.5 because penalties need full logits, as described below.
 

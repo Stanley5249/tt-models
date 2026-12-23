@@ -55,14 +55,10 @@ Look for `gemma4`, `qwen4` or `inkling2`. Use that name in requests to `/v1/chat
 [Pi](https://pi.dev) is the coding agent the checks use. Install Pi, start a server, then start Pi on the same model.
 
 ```sh
-just pi-agent qwen4
+pi --agent-dir scripts/serve/pi --model tt-vllm/qwen4
 ```
 
-The recipe uses [scripts/serve/pi](scripts/serve/pi/models.json) as Pi's configuration directory, which holds the `tt-vllm` provider and ignores the state Pi writes there. For other Pi options, such as a one-shot prompt, call Pi with the same directory.
-
-```sh
-pi --agent-dir scripts/serve/pi --model tt-vllm/gemma4 -p "Summarize README.md"
-```
+[scripts/serve/pi](scripts/serve/pi/models.json) holds the `tt-vllm` provider and ignores the state Pi writes there. Add Pi's own options as usual, such as `-p "Summarize README.md"` for a one-shot prompt.
 
 To use your own Pi setup, copy the `tt-vllm` provider into `~/.pi/agent/models.json`. Keep its `compat` settings, because Pi's defaults would drop thinking control:
 

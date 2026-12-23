@@ -25,7 +25,7 @@ The step times hold at a few hundred tokens of context, and [longer contexts](#l
 
 ## Run a coding agent
 
-Run `just pi-agent inkling2` as described in [Run a coding agent](../../README.md#run-a-coding-agent).
+Run `pi --agent-dir scripts/serve/pi --model tt-vllm/inkling2` as described in [Run a coding agent](../../README.md#run-a-coding-agent).
 
 Pi sends its thinking level as the chat template's `reasoning_effort`, which the template turns into a number from 0 to 0.99. The model may still think for a few sentences at `none`. Leave room for that when you limit the output of a request.
 
