@@ -10,9 +10,9 @@ highest moves down.
 vLLM's prefix cache hands a request the blocks of a cached prefix of its tokens, but the GDN and
 PLE states of that prefix are not in blocks. The model keeps snapshots of lane states at block
 boundaries: before the last token of the four latest prompts, rounded down to a block, and at
-positions 1024, 2048, 4096, ... of a prompt, in free device slots or else in host memory. A request whose prefix hit covers a snapshot restores
-it and computes from there; otherwise it computes the whole prompt again, which rewrites the
-cached blocks with the same values.
+positions 1024, 2048, 4096, ... of a prompt, in free device slots or else in host memory. The
+scheduler asks `reusable_prefix` how much of a prefix hit such a state covers and counts only that
+much as computed, so it schedules the rest as ordinary prompt chunks.
 
 With `--speculative-config '{"method":"mtp","num_speculative_tokens":N}'` (N = 1, 3 or 7) a step
 verifies the last token and N drafts of the MTP layer per lane. The target head keeps each row's 64
@@ -26,6 +26,7 @@ works.
 
 import time
 from array import array
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Self
@@ -287,19 +288,45 @@ class Qwen4:
 
     # -- sequence state ------------------------------------------------------
 
-    def _resume(self, lane: int, tokens: torch.Tensor, limit: int) -> None:
-        """Make the lane hold a committed prefix of `tokens` of at most `limit` tokens, whose
-        attention caches the lane's table holds: its own sequence, a snapshot, or none."""
-        m = self.model
-        s = m.lanes[lane]
-        if _matches(s.tokens, tokens, limit):
-            return
+    def _longest(
+        self, tokens: torch.Tensor, limit: int, first: int = 0
+    ) -> tuple[int, int | Snapshot | None]:
+        """The longest prefix of `tokens` of at most `limit` tokens whose state the model has: its
+        length, and the lane or the snapshot that holds it. Of equal ones, lane `first` wins."""
+        lanes = self.model.lanes
+        order = sorted(range(len(lanes)), key=lambda b: b != first)
+        states: list[tuple[array[int], int | Snapshot]]
+        states = [(lanes[b].tokens, b) for b in order]
         snaps = [x.snap for x in self.saved] + list(self.marks.values())
-        for snap in sorted(snaps, key=lambda x: len(x.tokens), reverse=True):
-            if _matches(snap.tokens, tokens, limit):
-                m.lanes.restore(snap, lane)
-                return
-        m.lanes.reset(lane)
+        states += [(snap.tokens, snap) for snap in snaps]
+        for held, state in sorted(states, key=lambda x: len(x[0]), reverse=True):
+            if len(held) and _matches(held, tokens, limit):
+                return len(held), state
+        return 0, None
+
+    def reusable_prefix(self, tokens: Sequence[int], limit: int) -> int:
+        """How many of the `limit` tokens of a prefix cache hit the model can continue from. The
+        scheduler counts only those as computed (`PrefixBound` in vllm-tenstorrent)."""
+        row = torch.frombuffer(array("i", tokens[:limit]), dtype=torch.int32)
+        n, _ = self._longest(row, limit)
+        # an unsampled chunk leaves its last token for the next one (see `_rows`)
+        return limit if n == limit - 1 else n
+
+    def _resume(self, lane: int, tokens: torch.Tensor, limit: int) -> None:
+        """Make the lane hold the longest committed prefix of `tokens` of at most `limit` tokens,
+        whose attention caches vLLM's blocks hold: its own sequence, another lane's, a snapshot,
+        or none."""
+        lanes = self.model.lanes
+        own = lanes[lane].tokens
+        if len(own) == limit and _matches(own, tokens, limit):  # a decode row
+            return
+        _, state = self._longest(tokens, limit, first=lane)
+        if state is None:
+            lanes.reset(lane)
+        elif isinstance(state, Snapshot):
+            lanes.restore(state, lane)
+        elif state != lane:
+            lanes.move(state, lane)
 
     def _save(self, lane: int, end: bool) -> None:
         m = self.model
@@ -437,10 +464,17 @@ class Qwen4:
         entries: dict[int, Entry] = {}
         prompts = {}
         bs = BLOCK_SIZE
+        # Every lane first: running a prompt changes the states that `reusable_prefix` counted on.
+        for i in range(batch.num_rows):
+            end = int(batch.ends[i])
+            drafts = len(draft_tokens[i]) if draft_tokens else 0
+            # the token before the drafts always runs
+            limit = min(int(batch.starts[i]), end - drafts - 1)
+            self._resume(lane_of[int(batch.slots[i])], batch.tokens[i][:end], limit)
         for i in range(batch.num_rows):
             slot = int(batch.slots[i])
             lane = lane_of[slot]
-            start, end = int(batch.starts[i]), int(batch.ends[i])
+            end = int(batch.ends[i])
             row = batch.tokens[i][:end]
             table = batch.page_tables[0, i]
             m.lanes[lane].table = table[: -(-end // bs) + 1].tolist()
@@ -448,7 +482,6 @@ class Qwen4:
             self.sampling[lane] = _sampling(batch, i)
             if drafts:
                 last = end - len(drafts) - 1  # the token the drafts follow
-                self._resume(lane, row, min(start, last))
                 if m.lanes[lane].position < last:
                     self._prefill(
                         lane, row[: last + 1].tolist(), last, min(self.depth, 1)
@@ -461,7 +494,6 @@ class Qwen4:
             # The drafter reads each token with the next one, so an unsampled chunk leaves its last
             # token for the next chunk.
             stop = end if sample or not self.depth else end - 1
-            self._resume(lane, row, min(start, end - 1))
             tokens = row.tolist()
             s = m.lanes[lane]
             if not sample:
