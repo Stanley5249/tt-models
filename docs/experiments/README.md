@@ -38,6 +38,7 @@ The [device decoder](2026-12-08-qwen4-consolidation.md) replaced the hybrid mode
 | What limited decode speed? | [4. Step costs](2026-12-09-qwen4-decode-bounds.md), [5. Fewer programs](2026-12-09-qwen4-round-5.md), [6. Shorter turns](2026-12-09-qwen4-round-6.md) |
 | What fit in memory? | [7. Sparse prefill](2026-12-10-qwen4-round-7.md), [8. Tracing and chunks](2026-12-10-qwen4-round-8.md), [9. Smaller KV entries](2026-12-11-qwen4-round-9.md) |
 | What limited prefill speed? | [10. Sparse attention](2026-12-12-qwen4-round-10.md), [11. Work outside attention](2026-12-12-qwen4-round-11.md) |
+| Why did a prefix hit stall other requests? | [Recompute in chunks](2026-12-23-qwen4-prefix-recompute.md) |
 
 ## Inkling 2 Mini
 

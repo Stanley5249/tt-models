@@ -105,13 +105,15 @@ The target verifies the last token and its drafts together. The model commits ro
 
 ### Sequence state and prefix reuse
 
-Each lane holds one request's GDN states and PLE history, 56 MB per chip. The attention caches are vLLM's paged KV blocks, so vLLM's prefix cache tells the model how many tokens of a request are already computed. Running requests keep lanes 0 to n - 1, because a step costs as much as its highest lane. A new request takes the lane whose sequence it continues, as the next turn of a conversation does. Otherwise the model restores the longest snapshot that the request starts with, or starts over.
+Each lane holds one request's GDN states and PLE history, 56 MB per chip. The attention caches are vLLM's paged KV blocks, so vLLM's prefix cache tells the model how many tokens of a request are already computed. Running requests keep lanes 0 to n - 1, because a step costs as much as its highest lane. A new request takes the lane whose sequence it continues, as the next turn of a conversation does. Otherwise the model copies the longest state that the request starts with from another lane or a snapshot, or starts over.
 
 A KV hit alone cannot restore GDN state or PLE history. vLLM can recycle a slot immediately, so [check the entire committed prefix](../../src/tt_models/models/qwen4/tenstorrent.py) before reusing a lane. Only the new tokens need conversion to a Python list.
 
+The scheduler asks `reusable_prefix` how much of a hit the model can continue, and counts only that much as computed. It then schedules the rest as ordinary prompt chunks of at most `--max-num-batched-tokens` tokens, and other requests decode between them. The recomputed chunks write new KV blocks, so a repeated prompt can hold some of its blocks twice. `vllm:prefix_cache_hits_total` counts only the tokens that the model did not recompute.
+
 The prefix cache stores whole 64-token blocks. Each lane saves its state at the last boundary it crossed. The first `device_marks` lanes (default 1) use device slots if enough DRAM remains after allocating a minimal KV cache. Saving a boundary on the host instead stalls the device for about 20 ms per 64 tokens.
 
-The model also saves state before the last token of the four most recent prompts and at positions 1024, 2048, 4096 and so on. These [snapshots](../experiments/2026-12-09-qwen4-agent-serving-round-2.md) help when a conversation changes or two requests share a system prompt. A host snapshot takes about 1 ms to save in command-queue order with reused buffers and 9 ms to restore. In `additional_config.tenstorrent`, `host_snapshots` defaults to 8 and `snapshots` adds device slots (default 0).
+The model also saves state before the last token of the four most recent prompts and at positions 1024, 2048, 4096 and so on. These [snapshots](../experiments/2026-12-09-qwen4-agent-serving-round-2.md) help when a conversation changes or two requests share a system prompt. A host snapshot takes about 1 ms to save in command-queue order with reused buffers and 9 ms to restore. In `additional_config.tenstorrent`, `host_snapshots` defaults to 8 and `snapshots` adds device slots (default 0). When these are full, a new prompt end replaces the oldest one. If there is none, it replaces the deepest snapshot. A few new prompts can therefore remove the deep states of an older document, and its next hit recomputes more.
 
 ### Attention
 
@@ -129,6 +131,8 @@ Routed experts are BFP4. Projections, the LM head and the MTP layer's dense weig
 Compare a batched request with its solo run up to the first differing token. The [check](../../tests/serve/test_serve.py) accepts that token only if it ranks in the solo top five and falls less than 2 nats below the best. It stops there.
 
 Changing step width moved the margin between the top two tokens by up to 2.4 nats on the KL texts. In the [validation runs](../experiments/2026-12-13-validation-suite.md#isolation), the first differing tokens scored 0.09 to 0.46 nats below the solo best.
+
+A prefix hit repeats the bits of a cold run if the same cuts between prefill passes produced its state and KV blocks. This holds for a repeated prompt on an idle server, and [`test_recompute`](../../tests/serve/test_serve.py) checks it. The next turn of a conversation can differ, because it reads KV blocks that the last turn computed with other cuts and in decode steps. So can a cold prompt next to a stream, because decode rows leave room for chunks of only 960 tokens. The [record](../experiments/2026-12-23-qwen4-prefix-recompute.md#when-a-hit-repeats-the-cold-output) has the measurements.
 
 ### Prefill program reuse
 
