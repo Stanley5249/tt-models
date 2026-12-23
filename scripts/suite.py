@@ -4,8 +4,8 @@ server with request checks and Pi replays, compared against a baseline run.
     pixi run python scripts/suite.py quick artifacts/suite/<label> [--baseline artifacts/suite/<base>]
     pixi run python scripts/suite.py full artifacts/suite/<label> [--baseline ...] [-- <serve args>]
 
-- kl, about 30 seconds: only the KL step of quick, for changes that must keep the numerics;
-- quick, about 2.5 minutes: KL of the four short texts at width 4, then `just serve-qwen4`, the
+- kl, about 1 minute: only the KL step of quick, for changes that must keep the numerics;
+- quick, 4 to 5 minutes: KL of the four short texts at width 4, then `just serve-qwen4`, the
   lifecycle checks and one replay of the Pi fix-bug session;
 - full, about 26 minutes: KL of the short texts at widths 1, 2, 4 and 8 and of the long text,
   every lifecycle check, quality with three seeds, three alternating replays of both Pi sessions,

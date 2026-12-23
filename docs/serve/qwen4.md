@@ -61,7 +61,7 @@ Use a fresh output directory for each run. The suite keeps the baseline logits. 
 
 | Tier | Approximate time | Coverage |
 | --- | --: | --- |
-| `quick` | 2.5 min | Teacher-forced KL on the four short texts, request lifecycle and one Pi fix-bug replay |
+| `quick` | 4 to 5 min | Teacher-forced KL on the four short texts, request lifecycle and one Pi fix-bug replay |
 | `full` | 26 min | KL on the short texts at widths 1, 2, 4 and 8 and on the 6K text at width 4, lifecycle, quality, three alternating replays of both Pi sessions, a 32K prompt next to a stream and retrieval at 161K |
 
 The quality check uses three seeds. It covers 48 facts and six variable chains in 32K and 112K excerpts of a novel, MATH-500 level 5 with thinking, coding and tool calls.
