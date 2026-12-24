@@ -451,13 +451,16 @@ class Qwen4TT:
 
     def compile_prefill(self):
         """Run a prefill pass of every size once, so that a request does not wait for the programs.
-        A pass's attention grid holds T rows plus up to 63 earlier ones, in three sizes."""
+        A pass's attention grid holds T rows plus up to 63 earlier ones, in three sizes. Two of the
+        leads are odd, so that the pass starts and ends inside a group of the indexer, as most do."""
         for rows in PREFILL_ROWS:
-            for lead in (0, TILE // 2, TILE + TILE // 2):
+            for lead in (0, TILE // 2 + 1, TILE + TILE // 2 + 1):
                 self.lanes.reset(0)
                 self.lanes[0].tokens = array("i", [0]) * lead
                 self.prefill_pass([0] * rows, [0] * rows if self.drafter else None)
         self.lanes.reset(0)
+        if self.lanes.saved:  # the copies of a snapshot, which nobody restores
+            self.lanes.snapshot(0, 0)
         if len(self.variants()) > 1:
             self._compile_sparse_prefill()
         ttnn.synchronize_device(self.mesh)
