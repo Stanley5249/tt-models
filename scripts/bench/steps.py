@@ -1,7 +1,7 @@
 """Time decode steps of Inkling 2 Mini or Qwen4 on a fixed text.
 
     pixi run python scripts/bench/steps.py inkling2 --lanes 4 --rows 4
-    tt-warm compare --grid 'reader.cpp:DEPTH = 3=>DEPTH = {}' 2 4 -- scripts/bench/steps.py qwen4 --rows 4
+    pixi run tt-pilot compare --grid 'reader.cpp:DEPTH = 3=>DEPTH = {}' 2 4 -- scripts/bench/steps.py qwen4 --rows 4
 
 Every step reads the next `rows` tokens of a text, as if all drafts had been accepted. So the steps and their inputs do
 not depend on the output, and every version of the model does the same work. Every lane has a text of its own, because

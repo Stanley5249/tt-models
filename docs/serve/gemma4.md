@@ -122,13 +122,13 @@ The default checkpoint is Google's original BF16 one, which stays closer to the 
 
 Set `LAUNCHER` to wrap the server inside the Pixi environment. For example, `LAUNCHER="/usr/bin/time -v" just serve-gemma4` reports resource use when the server exits. Leave it unset for a normal run.
 
-The pinned TTNN wheel includes the [Flight Recorder](https://github.com/Stanley5249/tt-metal/blob/v0.83.0-conda.5/fork/flight-recorder.md). Record the server with [tt-warm](https://github.com/Stanley5249/tt-warm/blob/main/docs/usage.md#servers) and stop it with Ctrl+C to finish the recording:
+The pinned TTNN wheel includes the [Flight Recorder](https://github.com/Stanley5249/tt-metal/blob/v0.83.0-conda.5/fork/flight-recorder.md). Record the server with [tt-pilot](https://github.com/Stanley5249/tt-pilot/blob/main/docs/usage.md#record) and stop it with Ctrl+C to finish the recording:
 
-    pixi run tt-warm record --name gemma4 -- just serve-gemma4
+    tt-pilot record --note gemma4 -- just serve-gemma4
 
 [`scope`](../../src/tt_models/common/timeline.py) names the decoder layers and the head in the recording. Wrap new model code in a scope when you need its ops under their own name.
 
-Use [`agents.py`](../../scripts/serve/agents.py) to load the server as several Pi agents do. Set `RECORDER` to the `spool` folder of the recording that `record` printed:
+Use [`agents.py`](../../scripts/serve/agents.py) to load the server as several Pi agents do. Set `RECORDER` to the `spool` folder of the [flight](https://github.com/Stanley5249/tt-pilot/blob/main/docs/usage.md#folders-of-flights) that `record` printed:
 
     pixi run python scripts/serve/agents.py --model gemma4 --agents 4 --turns 12 --events "$RECORDER"
 

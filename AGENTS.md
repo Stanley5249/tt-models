@@ -4,12 +4,12 @@ Use the [`tenstorrent` skill](https://github.com/Stanley5249/tt-skills/blob/main
 
 ## Checks
 
-While you iterate, let tt-warm keep the model loaded. On Qwen4 the first run takes about 45 s and the next ones 4 to 7 s. `scripts/accuracy/qwen4_kl.py` works the same way.
+While you iterate, let the global [tt-pilot](https://github.com/Stanley5249/tt-pilot#install) keep the model loaded. On Qwen4 the first run takes about 45 s and the next ones 4 to 7 s. `scripts/accuracy/qwen4_kl.py` works the same way.
 
-    pixi run tt-warm run scripts/bench/steps.py qwen4
-    pixi run tt-warm stop
+    pixi run tt-pilot run scripts/bench/steps.py qwen4
+    pixi run tt-pilot stop
 
-When the change is ready, run the checks that match it once. Each device check needs the N300 to itself, so stop tt-warm and any server first. `py` stands for `pixi run python`.
+When the change is ready, run the checks that match it once. Each device check needs the N300 to itself, so stop tt-pilot and any server first. `py` stands for `pixi run python`.
 
 | Change | Check | Time |
 | --- | --- | --- |
